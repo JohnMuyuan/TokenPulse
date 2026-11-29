@@ -1,6 +1,38 @@
-# 当前接手入口 · `v0.4.7`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.8`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.7` · 2026-11-28 · 修复 Antigravity 对话多时桌宠扫描卡死主进程
+## 最新已发布版本 · `v0.4.8` · 2026-11-29 · 校准 Gemini 4 官方定价与 Antigravity 家庭组周额度折算
+
+- **Git 与发布**。[TokenPulse v0.4.8](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.8) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `462454998`，发布时间 `2026-11-29T15:36:27Z`）。发布提交 `4aa55031b1c1f78902f2aa67ef52b44c7f079190` 与签注标签 `v0.4.8`（`a9fb06b35d66af039fe792e8a2e9c8811c74f3a6`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
+- **起因与根因核查**：用户反馈 30TB Google AI Ultra 账号在 TokenPulse 中折算出的 Antigravity Gemini 周额度不足 `$1,000`。只读排查确认四项叠加根因（并同步实证 `pi` 的 `google-ai-plan` 并不扣除 Antigravity 额度池——同账号 143 次请求 / 35.51M tokens 期间 Antigravity 17 次采样 `5h=0%、wk=0%`，故 `AntigravityQuota.recentRows()` 保持仅统计 `source: "Antigravity"`）：
+  1. 内置知识库缺少 Gemini 4（`carbon`/`argon`/`neon`/`hydrogen`）与 `gemini-3.6/3.7/3.8-flash` 规则，全系误落回旧 `$1.25 / $10 / $0.31` 兜底价，且 Gemini 3.1 / 2.5 Pro 缺少 `>200K` 长上下文阶梯计费，造成不同模型间约 2.5 倍折算失真。
+  2. 周窗口并发去噪沿用 5 小时窗口的 `>= 1.0%` 步长门槛且未利用 5 小时窗口的细粒度外部区间信号，漏掉了家庭组成员每 10 分钟 `0.3%–1.3%` 的小步长并发扣除。
+  3. 家庭组连续多个窗口出现并发时，`soloRefFullCost` 近窗 P60 参考基线被并发样本向下拉垮，进而放大后续周/5h 折算低估。
+  4. 上游偶发持续 1–2 小时、`0%–1.5%` 的假重置抖动把单个周周期劈成两段，挤掉历史干净周样本。
+- **发布内容**：
+  1. **补齐 Gemini 4 全系与 3.x / 2.5 Pro 官方标准定价及 `>200K` 长上下文阶梯计费**（[knowledge/manual.json](file:///d:/CodePorject/Tools/TokenPulse/knowledge/manual.json)、[knowledge/models.json](file:///d:/CodePorject/Tools/TokenPulse/knowledge/models.json)、[knowledge.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/knowledge.ts)、[model-pricing.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/model-pricing.ts)、[request-log.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/request-log.ts)、[report.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/report.ts)、[sessions.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/sessions.ts)、[update-knowledge.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/update-knowledge.cjs)）：
+     - 知识库升级至 `2026.11.29`（`updatedAt: 2026-11-29T15:25:00.000Z`），补齐 `gemini-4-carbon`/`argon`（含 Orchestrator 变体，官方标准价 `$4 / $20 / $0.20`）、`gemini-4-neon`（`$3 / $15 / $0.15`）、`gemini-4-hydrogen`（`$1.50 / $7.50 / $0.075`）、`gemini-3.6/3.7/3.8-flash`（`$0.75 / $3.75 / $0.075`）、`gemini-3.5-flash` / `flash-lite`、`gemini-3-flash`、`gemini-3.1-pro` 与 `gemini-2.5-pro` 定价，并更新通用 `gemini` 兜底规则。
+     - `PriceRule` / `estimateCost()` / `cacheSavings()` 新增可选 `longContext` 阶梯价与 `{ perRequest, requests }` 参数：单次请求 `input > 200K` 自动切换长上下文单价，日/会话/容量聚合桶按均值 `input / requests > threshold` 判定，避免累计小请求误触发高阶梯。
+  2. **修复 Antigravity 家庭组周额度与 5 小时整窗折算三项算法缺陷**（[antigravity-quota.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/antigravity-quota.ts)）：
+     - `agyWindowSegments()`：当前后采样回到同一 `resetAt`（前段 `used > 0`，3 组内回归）时，跳过中间夹着的瞬时脏组或 `< 4h` 且 `used <= 1.5%` 的低值假重置脏组。
+     - `buildWindowInsight()` `soloRefFullCost`：在 `familyShared || mode === "family"` 模式下扩大 30 天参考视野（最多 30 个 5h 段 / 8 个周段）、优先采信扎实区间（周 `>= 0.8%` / 5h `>= 1.5%`）、封顶单段权重 15 并改用 P80 分位，避免连续家庭并发压垮独享基线；非家庭组 `auto` 模式保留原有近窗 P60 快速适应逻辑。
+     - `buildWindowInsight()` 周窗口并发去噪与 `5h → week` 跨窗口联动：返回 5h 已确认外部区间（`allExternalIntervals`）作为 `externalHints` 传入周窗口，并按窗口类型与模式细化阈值（周窗口 `minExcessPct = 0.25`、`minKeepExpectedPct = 0.4`、家庭组 `ratioCutoff = 0.55`），命中 5h 外部重叠且隐含满窗 `< 0.72 × soloRefFullCost`、超额 `>= 0.15%` 即剥离。
+  3. **测试与版本说明**（[test-antigravity-capacity.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-antigravity-capacity.cjs)、[test-antigravity-sessions.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-antigravity-sessions.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：`test-antigravity-capacity.cjs` 扩充至 12/12（新增 78 分钟低值假重置吞并、家庭组周小步长并发 + 5h 跨窗口联动 + 30 天独享基线、Gemini 4 分型号定价与 `>200K` 阶梯计费防误触）；更新 `test-antigravity-sessions.cjs` 中 `gemini-4-argon` 费用断言；补齐 `0.4.8` 中英文更新说明。
+- **验证结果**：
+  - `npm test` 退出 `0`（`tsc` + **79/79** Node 套件，含 `test-antigravity-capacity.cjs` 12/12、`test-antigravity-sessions.cjs`、`test-antigravity-timeline.cjs` 7/7、`test-antigravity-accounts.cjs` 10/10、`test-antigravity-usage.cjs` 15/15、`test-knowledge-update.cjs`、`test-features.cjs` 46/46 英文零漏翻、`test-audit-frontend.cjs` 9/9、`test-memory-optimizations.cjs` 5/5）。
+  - `npx electron --lang=zh-CN scripts/test-antigravity-ui.cjs`（8/8）与 `npx electron --lang=zh-CN scripts/test-intro-ui.cjs`（3/3）均退出 `0`。
+  - 本机只读实测对照（未改写任何用户数据，仅验证折算口径）：两套独立 30TB Ultra 家庭组账号的 Gemini 周额度分别由 `$827.30` / `$1,194.42` 校准至 `$2,201.48` / `$2,089.31`（5h 由 `$189.93` / `$169.42` 校准至 `$466.48` / `$448.29`，两账号周/5h 比例稳定收敛在 ~4.6–4.7×）；独享 Ultra Lite 账号由周 `$394.32` / 5h `$105.18` 校准至周 `$429.90` / 5h `$111.66`。
+  - 未执行项：`npm run test:ui` 中其余无关子页脚本及 `npm run test:update`；未做真实上游在线联调；未触碰用户已安装版软件。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本为 `0.4.8.0`（FileVersion `0.4.8`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.8`；`dist/latest.yml`（349 B）SHA512 与大小同 `TokenPulse-0.4.8-Setup.exe` 完全一致（`YML_VERSION=0.4.8`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.8.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.8.md)。4 项附件均已上传至 Release `462454998`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致）：
+  - `dist/latest.yml`：`349` B，SHA256 `e5d74884010e951d38574e7b58c193a95e72f31f1c8468f6f9f7277227c28181`
+  - `dist/TokenPulse-0.4.8-Setup.exe`：`113,032,877` B，SHA256 `da8483faf8604c67642c098b8228efe64612f1009aff2c901de30b5703f34aa1`
+  - `dist/TokenPulse-0.4.8-Setup.exe.blockmap`：`119,807` B，SHA256 `6f933dc944a376a044f5708d41da427ff177d883c7598dbccc9e77acba72c663`
+  - `dist/TokenPulse-0.4.8-Portable.exe`：`112,775,724` B，SHA256 `20b79a74fc0cb005e51a06d5ea5466c779a2c2d1edf62db92f1baded7f1ed938`
+- **占用与收尾**：打包与发布后本仓库关联进程 `REPO_PROCS=0`；`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}`、4 项 `v0.4.8` 发行产物及 4 项 `build/` 核心产物共 10 项非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知限制**：`gemini-4-carbon`/`argon` 按官方标准价 `$4 / $20 / $0.20` 折算（与 Antigravity 内部多模型额度权重实测一致）；日/会话等聚合桶在无法区分单次步长时按请求均值 `input / requests > 200K` 判定 `longContext`。
+
+---
+
+## 历史已发布版本 · `v0.4.7` · 2026-11-28 · 修复 Antigravity 对话多时桌宠扫描卡死主进程
 
 - **Git 与发布**。[TokenPulse v0.4.7](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.7) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `461613012`，发布时间 `2026-11-28T14:24:24Z`）。发布提交 `b1760e9ee87bfef761744b50329cabccabf01fdb` 与签注标签 `v0.4.7`（`4b9de54a3031b770c1a21f1087813ff53c1bb734`）已 `git push --atomic` 至 `origin/main`（经 `127.0.0.1:7890` 代理）。本 HANDOFF 收尾另有一条 docs 提交。原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
 - **起因与核实**：用户反馈（基于 v0.4.4，3,341 个对话库，两小时内命中 429 个）开启桌宠后主进程持续 85%+ 单核、100 MB/s+ 读盘、整个软件卡顿。核实属实且 0.4.4～0.4.6 代码未变：`src/core/antigravity.ts` 的 `phaseCache` 上限 128、满了整表 `clear()`，两小时内动过的主对话多于 128 个时命中率恒为 0，桌宠每 0.9～1.5 s 一轮的扫描（`ActivityScanner.scan()` → 同步 `readAntigravityActivity`，在 Electron 主线程）都把所有对话库 `DatabaseSync` 重开一遍；`staleDbCache`（2048）同样整表清空。合成基准（3,341 摘要行 / 450 近期对话，脚本 `bench-agy.cjs` 在当次会话 scratchpad，未入库）修复前每轮 ~260 ms、450 次 SQLite 打开。
