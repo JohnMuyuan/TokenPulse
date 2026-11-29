@@ -15,6 +15,14 @@
 
 import { priceRules } from "./knowledge";
 
+export type LongContextTier = {
+  threshold: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+};
+
 export type ModelPrice = {
   /** 每百万 token 多少美元。 */
   input: number;
@@ -22,6 +30,14 @@ export type ModelPrice = {
   cacheRead: number;
   cacheWrite: number;
   note: string;
+  longContext?: LongContextTier;
+};
+
+export type EstimateCostOptions = {
+  /** true 表示传入的是单次请求（直接拿 tokens.input 和 longContext.threshold 比较）。 */
+  perRequest?: boolean;
+  /** 聚合桶时的请求条数（按平均每次请求输入 tokens.input / requests 判定，避免 500 条小请求汇总后误触 >200K）。 */
+  requests?: number;
 };
 
 /** 单价表在 knowledge/models.json 里（见 knowledge.ts），这里只负责匹配。 */
@@ -52,14 +68,26 @@ export type TokenCounts = {
   cacheWrite: number;
 };
 
+function activePriceTier(price: ModelPrice, input: number, opts?: EstimateCostOptions) {
+  if (!price.longContext) return price;
+  const perReqInput =
+    opts?.requests && opts.requests > 0
+      ? input / opts.requests
+      : opts?.perRequest
+        ? input
+        : 0;
+  return perReqInput > price.longContext.threshold ? price.longContext : price;
+}
+
 /** 相比全部按输入价计费，缓存读写净省下的美元；未知型号不估价。 */
-export function cacheSavings(modelId: string, tokens: TokenCounts): number | null {
+export function cacheSavings(modelId: string, tokens: TokenCounts, opts?: EstimateCostOptions): number | null {
   const price = priceOf(modelId);
   if (!price) return null;
-  const writePrice = price.cacheWrite > 0 ? price.cacheWrite : price.input;
+  const tier = activePriceTier(price, tokens.input, opts);
+  const writePrice = tier.cacheWrite > 0 ? tier.cacheWrite : tier.input;
   return (
-    tokens.cacheRead * (price.input - price.cacheRead) -
-    tokens.cacheWrite * (writePrice - price.input)
+    tokens.cacheRead * (tier.input - tier.cacheRead) -
+    tokens.cacheWrite * (writePrice - tier.input)
   ) / 1_000_000;
 }
 
@@ -69,9 +97,10 @@ export function cacheSavings(modelId: string, tokens: TokenCounts): number | nul
  * 注意口径：`input` 一律含缓存读和缓存写（Codex / Grok 本来就含，Claude 在扫描时补齐），
  * 所以要先把这两部分扣掉再按全价算，否则那几十万缓存 token 会被当成全价输入。
  */
-export function estimateCost(modelId: string, tokens: TokenCounts): number {
+export function estimateCost(modelId: string, tokens: TokenCounts, opts?: EstimateCostOptions): number {
   const price = priceOf(modelId);
   if (!price) return 0;
+  const tier = activePriceTier(price, tokens.input, opts);
   // `input` 含缓存读和缓存写（见 electron/usage-scan.ts 的口径说明），两个都要扣掉再按全价算。
   const fresh = Math.max(0, tokens.input - tokens.cacheRead - tokens.cacheWrite);
   /*
@@ -80,11 +109,11 @@ export function estimateCost(modelId: string, tokens: TokenCounts): number {
    * 2026-09-24 起新版 Codex（gpt-5.6-sol-excel）开始报 `cache_write_input_tokens`，
    * 实测一条 78,824 输入、56,692 缓存写入的请求只算了 $0.0115（应为约 $0.29），当天 Codex 费用少算一大截。
    */
-  const writePrice = price.cacheWrite > 0 ? price.cacheWrite : price.input;
+  const writePrice = tier.cacheWrite > 0 ? tier.cacheWrite : tier.input;
   return (
-    (fresh * price.input +
-      tokens.output * price.output +
-      tokens.cacheRead * price.cacheRead +
+    (fresh * tier.input +
+      tokens.output * tier.output +
+      tokens.cacheRead * tier.cacheRead +
       tokens.cacheWrite * writePrice) /
     1_000_000
   );
