@@ -418,10 +418,104 @@ try {
       try { fs.rmSync(uRoot, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
+
+  // 10. 持续 1–2 小时、带 0%–0.3% 噪声的远端假重置抖动：前后回到同一个 weekResetAt 时必须合并成同一周，不劈裂周段
+  {
+    const gNow = Date.UTC(2026, 10, 18, 12, 0, 0);
+    const wReset = iso(Date.UTC(2026, 10, 21, 1, 53, 7));
+    const fakeReset = iso(Date.UTC(2026, 10, 23, 10, 8, 32));
+    const gHistory = [
+      { at: Date.UTC(2026, 10, 14, 2, 0, 0), groups: [{ key: KEY, used: 0, resetAt: iso(Date.UTC(2026, 10, 14, 7, 0, 0)), weekUsed: 0, weekResetAt: wReset }] },
+      { at: Date.UTC(2026, 10, 16, 10, 5, 0), groups: [{ key: KEY, used: 0, resetAt: iso(Date.UTC(2026, 10, 16, 15, 0, 0)), weekUsed: 17.2, weekResetAt: wReset }] },
+      // 持续 78 分钟、8 条含 0%/0.3% 噪声的假重置脏组
+      ...[8, 11, 23, 35, 41, 53, 65, 77].map((m, idx) => ({
+        at: Date.UTC(2026, 10, 16, 10, 0, 0) + m * 60_000,
+        groups: [{ key: KEY, used: idx % 3 === 1 ? 1 : 0, resetAt: iso(Date.UTC(2026, 10, 16, 15, 0, 0)), weekUsed: idx % 3 === 1 ? 0.3 : 0, weekResetAt: fakeReset }],
+      })),
+      // 回到同一个 wReset 且延续 17.2% -> 27%
+      { at: Date.UTC(2026, 10, 16, 11, 26, 0), groups: [{ key: KEY, used: 0, resetAt: iso(Date.UTC(2026, 10, 16, 16, 0, 0)), weekUsed: 17.2, weekResetAt: wReset }] },
+      { at: Date.UTC(2026, 10, 17, 12, 37, 0), groups: [{ key: KEY, used: 0, resetAt: iso(Date.UTC(2026, 10, 17, 17, 0, 0)), weekUsed: 27, weekResetAt: wReset }] },
+    ];
+    const segs = mod.agyWindowSegments('week', KEY, gHistory, { used: 27, resetAt: wReset }, gNow, 'Gemini Models');
+    assert.equal(segs.length, 1, `78 分钟 0%/0.3% 抖动夹在同一个 weekResetAt 中间应合并成 1 段（实际 ${segs.length}）`);
+    assert.equal(segs[0].points.at(-1).used, 27);
+    pass('multi-sample 78-minute 0%/0.3% glitch between identical weekResetAt merges into a single unbroken week');
+  }
+
+  // 11. 家庭组周额度小步长并发去噪（0.4%–1.3%/步）+ 5h 跨窗口外部区间联动 + 连续多段并发不压垮 soloRefFullCost
+  {
+    const fRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-agy-famweek-'));
+    const prevDir = process.env.TOKENPULSE_DATA_DIR;
+    process.env.TOKENPULSE_DATA_DIR = fRoot;
+    try {
+      const fNow = Date.UTC(2026, 10, 29, 15, 0, 0);
+      const w1Reset = fNow - 7 * 24 * H;
+      const w2Reset = fNow + 4 * 24 * H;
+      const w2Start = w2Reset - 7 * 24 * H;
+      const mkHist = (at, five, fReset, wk, wRes) => ({ at, groups: [{ key: KEY, used: five, resetAt: iso(fReset), weekUsed: wk, weekResetAt: iso(wRes) }] });
+      const mkG = (at, cost) => ({ at, model: 'gemini-4-neon', effort: 'high', tokens: Math.round(cost * 2e6), input: Math.round(cost * 1.98e6), output: Math.round(cost * 2e4), cacheRead: Math.round(cost * 1.8e6), cacheWrite: 0, reasoning: 0, costUsd: cost, calls: 10, requests: 10, source: 'Antigravity', kind: 'antigravity' });
+      const fHist = [];
+      const fRows = [];
+      // 10 个干净独享的 5h 窗口（每 5h ≈ $500，周 ≈ $2000）
+      for (let i = 0; i < 10; i++) {
+        const s = w1Reset - (12 - i) * 6 * H;
+        const r = s + 5 * H;
+        fHist.push(mkHist(s + 5 * 60_000, 0, r, i * 2.5, w1Reset));
+        fHist.push(mkHist(s + 2 * H, 10, r, i * 2.5 + 2.5, w1Reset));
+        fRows.push(mkG(s + H, 50)); // $50 / 10% = $500 (5h), $50 / 2.5% = $2000 (week)
+      }
+      // 随后 5 个连续被家庭组重度合用的 5h 窗口（本机只花 $1.5–$2，但 5h 涨 5–10%，周涨 0.8–1.2% / 步）
+      let wkCur = 0;
+      for (let i = 0; i < 5; i++) {
+        const s = w2Start + (i + 1) * 6 * H;
+        const r = s + 5 * H;
+        fHist.push(mkHist(s + 5 * 60_000, 0, r, wkCur, w2Reset));
+        // 4 个小步（每步 5h +1.0%，wk +0.8%，本机只花 $0.5 → 远低于 soloRef）
+        for (let step = 1; step <= 4; step++) {
+          wkCur = Math.round((wkCur + 0.8) * 10) / 10;
+          fHist.push(mkHist(s + step * 30 * 60_000, step * 2.0, r, wkCur, w2Reset));
+          fRows.push(mkG(s + step * 30 * 60_000 - 10 * 60_000, 0.5));
+        }
+      }
+      fs.writeFileSync(path.join(fRoot, 'antigravity-quota.json'), JSON.stringify({
+        last: { at: fNow - 60_000, ok: true, plan: 'Ultra', groups: [{ key: KEY, title: 'Gemini Models', models: ['Gemini 4 Neon', 'Gemini 4 Carbon'], used: 8, resetAt: iso(w2Start + 5 * 6 * H + 5 * H), week: { used: wkCur, resetAt: iso(w2Reset) } }] },
+        history: fHist,
+        notified: {},
+      }));
+      const qF = new mod.AntigravityQuota({ now: () => fNow, fetcher: async () => null });
+      qF.recentRows = () => fRows;
+      const insF = qF.buildInsight(fNow, 'antigravity', undefined, fRows, { mode: 'family', familyShared: true, familyPeers: [] });
+      const gemF = insF.groups[0];
+      assert.ok(gemF.week.shared.coUsedPoints >= 10, `周窗口小步长并发被准确剥离（coUsedPoints=${gemF.week.shared.coUsedPoints}）`);
+      assert.ok(gemF.week.capacity.fullCostUsd >= 1700 && gemF.week.capacity.fullCostUsd <= 2300, `周额度不被并发家庭组拉垮到 $300（实际 $${gemF.week.capacity.fullCostUsd}）`);
+      assert.ok(gemF.five.capacity.fullCostUsd >= 400 && gemF.five.capacity.fullCostUsd <= 600, `连续 5 段并发不压垮 5h 独享基准（实际 $${gemF.five.capacity.fullCostUsd}）`);
+      pass('family-mode weekly small-step co-usage filter and 30d solo baseline protect 5h & week capacity from collapse');
+    } finally {
+      process.env.TOKENPULSE_DATA_DIR = prevDir;
+      try { fs.rmSync(fRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  // 12. Gemini 4 官方定价区分（Carbon/Argon $4/$20, Neon $3/$15, Hydrogen $1.5/$7.5, 3.8 Flash $0.75/$3.75）及 >200K 长上下文阶梯计费（聚合桶不误触发）
+  {
+    const pricing = require('../build/core/model-pricing');
+    assert.deepEqual([pricing.priceOf('gemini-4-carbon').input, pricing.priceOf('gemini-4-carbon').output, pricing.priceOf('gemini-4-carbon').cacheRead], [4, 20, 0.2]);
+    assert.deepEqual([pricing.priceOf('gemini-4-argon').input, pricing.priceOf('gemini-4-argon').output, pricing.priceOf('gemini-4-argon').cacheRead], [4, 20, 0.2]);
+    assert.deepEqual([pricing.priceOf('gemini-4-neon').input, pricing.priceOf('gemini-4-neon').output, pricing.priceOf('gemini-4-neon').cacheRead], [3, 15, 0.15]);
+    assert.deepEqual([pricing.priceOf('gemini-4-hydrogen').input, pricing.priceOf('gemini-4-hydrogen').output, pricing.priceOf('gemini-4-hydrogen').cacheRead], [1.5, 7.5, 0.075]);
+    assert.deepEqual([pricing.priceOf('gemini-3.8-flash-tiered').input, pricing.priceOf('gemini-3.8-flash-tiered').output, pricing.priceOf('gemini-3.8-flash-tiered').cacheRead], [0.75, 3.75, 0.075]);
+    const shortPro = pricing.estimateCost('gemini-3.1-pro-preview', { input: 100_000, output: 10_000, cacheRead: 0, cacheWrite: 0 }, { perRequest: true });
+    const longPro = pricing.estimateCost('gemini-3.1-pro-preview', { input: 300_000, output: 10_000, cacheRead: 0, cacheWrite: 0 }, { perRequest: true });
+    const aggSmallPro = pricing.estimateCost('gemini-3.1-pro-preview', { input: 10_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 }, { requests: 500 });
+    assert.ok(Math.abs(shortPro - (0.1 * 2 + 0.01 * 12)) < 1e-6, `<=200K 按标准价算（${shortPro}）`);
+    assert.ok(Math.abs(longPro - (0.3 * 4 + 0.01 * 18)) < 1e-6, `>200K 单次请求按翻倍长上下文价算（${longPro}）`);
+    assert.ok(Math.abs(aggSmallPro - (10 * 2 + 1 * 12)) < 1e-6, `500 条 20K 小请求汇总不误触 >200K 档（${aggSmallPro}）`);
+    pass('Gemini 4 per-model pricing and >200K tiered long-context pricing (without false triggers on aggregated buckets)');
+  }
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
 } finally {
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ }
 }
-console.log(`\n${checks}/9 antigravity capacity & family-group checks`);
+console.log(`\n${checks}/12 antigravity capacity & family-group checks`);

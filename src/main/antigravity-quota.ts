@@ -664,7 +664,7 @@ function rowEffectiveCost(r: RequestRow): number {
     output: r.output || 0,
     cacheRead: r.cacheRead || 0,
     cacheWrite: r.cacheWrite || 0,
-  });
+  }, { requests: r.calls ?? 1 });
 }
 
 function groupMatchesModel(group: { models: string[]; title?: string }, model: string): boolean {
@@ -862,7 +862,14 @@ export function agyWindowSegments(
     const next = groups[i + 1];
     const spanMs = group.list[group.list.length - 1].at - group.list[0].at;
     const isShortGlitch = group.list.length <= 3 && spanMs < GLITCH_SPAN_MS;
-    if (prev && next && Math.abs(prev.resetAt - next.resetAt) < SAME_WINDOW_MS && isShortGlitch) {
+    const isLowTransient = spanMs < 4 * HOUR && group.list.every((p) => p.used <= 1.5);
+    const nextSameReset = prev
+      ? groups
+          .slice(i + 1, i + 4)
+          .find((g) => Math.abs(prev.resetAt - g.resetAt) < SAME_WINDOW_MS && (g.list.some((p) => p.used > 0) || g === next))
+      : undefined;
+    // 前后回到同一个 resetAt 时，中间夹着的瞬时短抖动或持续数小时内的 0%/极低值脏组都不可能是真实重置，直接跳过合并
+    if (prev && nextSameReset && (isShortGlitch || (isLowTransient && prev.list.some((p) => p.used > 0)))) {
       continue;
     }
     if (
@@ -1158,10 +1165,12 @@ function buildWindowInsight(
   now: number,
   groupTitle?: string,
   shareCtx: ShareContext = DEFAULT_SHARE_CONTEXT,
+  externalHints?: { from: number; to: number }[],
 ): {
   insight: AgyWindowInsight;
   capacityHistory: AgyCapacityPoint[];
   currentAttribution?: SegmentAttribution & { coUsedPoints: number; coUsedIntervals: AgyOffInterval[] };
+  allExternalIntervals: { from: number; to: number }[];
 } {
   const periodMs = windowKind === "five" ? FIVE_MS : WEEK_MS;
   const resetMs = quota.resetAt ? Date.parse(quota.resetAt) || 0 : 0;
@@ -1194,26 +1203,40 @@ function buildWindowInsight(
   }));
 
   // 第 2 步：确定近期独享等效整窗成本基准 B_ref（用于识别「同一时段本机与家庭成员并发使用」导致的单点坍缩）
+  const isFamily = shareCtx.familyShared || shareCtx.mode === "family";
   const recentLimit = windowKind === "five" ? RECENT_CAPACITY_FIVE : RECENT_CAPACITY_WEEK;
-  const recentAnalyses = segAnalyses.slice(-Math.max(recentLimit + 2, 4));
-  const candidateCostRates: [number, number][] = [];
+  // 家庭组共享模式下连续数个 5 小时窗口都可能被并发污染：扩大参考视野（30 天内最多 30 个 5h 段 / 8 个周段）并用 P80 稳健锚定纯本机独享基线；
+  // 非家庭组 auto 模式保持近窗视野，避免旧用法切换（如 Flash → Argon）被误判成并发外部消耗。
+  const refWindowCount = isFamily
+    ? (windowKind === "five" ? 30 : 8)
+    : Math.max(recentLimit + 2, 4);
+  const recentAnalyses = segAnalyses
+    .filter(({ segment }) => segment.endAt >= now - KEEP_MS)
+    .slice(-refWindowCount);
+  const solidFloor = windowKind === "week" ? 0.8 : 1.5;
+  const solidRates: [number, number][] = [];
+  const allRates: [number, number][] = [];
   if (!soloMode) {
     for (const { attr } of recentAnalyses) {
       if (!attr) continue;
       for (const iv of attr.localIntervals) {
         if (iv.deltaPct >= 0.5 && iv.effectiveCostUsd > 0) {
-          candidateCostRates.push([(iv.effectiveCostUsd / iv.deltaPct) * 100, iv.deltaPct]);
+          const pair: [number, number] = [(iv.effectiveCostUsd / iv.deltaPct) * 100, Math.min(iv.deltaPct, 15)];
+          allRates.push(pair);
+          if (iv.deltaPct >= solidFloor) solidRates.push(pair);
         }
       }
     }
   }
-  // 家庭组并发只会向下压低 apparentCostRate（分母多了家人的消耗），用 P65 分位数稳健锚定纯本机独享成本率
+  const candidateCostRates = solidRates.length >= 3 ? solidRates : allRates;
+  // 家庭组并发只会向下压低 apparentCostRate（分母多了家人的消耗），用偏高分位稳健锚定纯本机独享成本率
   const soloRefFullCost =
     candidateCostRates.length >= 2
-      ? weightedQuantile(candidateCostRates, shareCtx.familyShared || shareCtx.mode === "family" ? 0.7 : 0.6)
+      ? weightedQuantile(candidateCostRates, isFamily ? 0.8 : 0.6)
       : 0;
 
   const capacityHistory: AgyCapacityPoint[] = [];
+  const allExternalIntervals: { from: number; to: number }[] = [];
   let curAttrResult: (SegmentAttribution & { coUsedPoints: number; coUsedIntervals: AgyOffInterval[] }) | undefined;
 
   for (const { segment, attr } of segAnalyses) {
@@ -1254,22 +1277,36 @@ function buildWindowInsight(
     }
 
     // 共享 / 家庭组防偏移模式：逐个本机区间检验是否存在「同期家庭成员并发高消耗」
+    // 周窗口每个采样步长仅为 5 小时窗口的 ~1/4，须使用分窗口阈值并叠加 5h 窗口已确认的并发外部区间提示
     let cleanPct = 0;
     let cleanTokens = 0;
     let cleanCost = 0;
     let coUsedPoints = 0;
     const coUsedIntervals: AgyOffInterval[] = [];
+    const minExcessPct = windowKind === "week" ? 0.25 : isFamily ? 0.25 : 1.0;
+    const minKeepExpectedPct = windowKind === "week" ? 0.4 : 1.5;
+    const ratioCutoff = isFamily ? 0.55 : 0.45;
+
+    for (const offIv of attr.offIntervals) {
+      allExternalIntervals.push({ from: offIv.from, to: offIv.to });
+    }
 
     for (const iv of attr.localIntervals) {
       const impliedFullCost = iv.deltaPct > 0 && iv.effectiveCostUsd > 0 ? (iv.effectiveCostUsd / iv.deltaPct) * 100 : 0;
+      const rawExpectedPct = soloRefFullCost > 0 ? (iv.effectiveCostUsd / soloRefFullCost) * 100 : 0;
+      const overlapsHint =
+        windowKind === "week" &&
+        Boolean(externalHints?.some((h) => h.from < iv.to && h.to > iv.from));
       const isCoUsedOutlier =
         soloRefFullCost > 0 &&
         impliedFullCost > 0 &&
-        impliedFullCost < soloRefFullCost * 0.45 &&
-        iv.deltaPct - (iv.effectiveCostUsd / soloRefFullCost) * 100 >= 1.0;
+        (
+          (impliedFullCost < soloRefFullCost * ratioCutoff && iv.deltaPct - rawExpectedPct >= minExcessPct) ||
+          (overlapsHint && impliedFullCost < soloRefFullCost * 0.72 && iv.deltaPct - rawExpectedPct >= 0.15)
+        );
 
       if (isCoUsedOutlier) {
-        const expectedLocalPct = Math.max(0.1, (iv.effectiveCostUsd / soloRefFullCost) * 100);
+        const expectedLocalPct = Math.max(0.1, rawExpectedPct);
         const excessPct = Math.max(0, iv.deltaPct - expectedLocalPct);
         coUsedPoints += excessPct;
         coUsedIntervals.push({
@@ -1278,8 +1315,9 @@ function buildWindowInsight(
           points: Math.round(excessPct * 10) / 10,
           kind: "co-used",
         });
+        allExternalIntervals.push({ from: iv.from, to: iv.to });
         // 剥离并发外部涨幅后，若本机自身估计消耗够明显仍可按还原后的净点数温和计入，否则直接跳过污染区间
-        if (expectedLocalPct >= 1.5) {
+        if (expectedLocalPct >= minKeepExpectedPct) {
           cleanPct += expectedLocalPct;
           cleanTokens += iv.tokens;
           cleanCost += iv.costUsd;
@@ -1486,6 +1524,7 @@ function buildWindowInsight(
     },
     capacityHistory: capacityHistory.slice(-30),
     ...(curAttrResult ? { currentAttribution: curAttrResult } : {}),
+    allExternalIntervals,
   };
 }
 
@@ -1627,7 +1666,7 @@ function buildModelCapacities(
       cacheWrite: baseSummary.cacheWrite,
     };
     const scaledTotal = scaledMix.input + scaledMix.output;
-    const costForMix = scaledTotal > 0 ? estimateCost(cand.model, scaledMix) : 0;
+    const costForMix = scaledTotal > 0 ? estimateCost(cand.model, scaledMix, { requests: baseSummary.requests > 0 ? baseSummary.requests : 1 }) : 0;
     const usdPerMTokens = costForMix > 0 && scaledTotal > 0 ? Math.round(((costForMix / scaledTotal) * 1e6) * 1000) / 1000 : null;
 
     // 单次调用大小：优先同一型号自身的代表性基线（按思考档位等比折算，确保同型号不同档位单调一致），否则回退到同池基线
@@ -2340,7 +2379,7 @@ export class AntigravityQuota {
           return undefined;
         })();
       const weekRes = weekQuota
-        ? buildWindowInsight("week", weekQuota, group.key, slot.history, gRows, now, group.title, shareCtx)
+        ? buildWindowInsight("week", weekQuota, group.key, slot.history, gRows, now, group.title, shareCtx, fiveRes.allExternalIntervals)
         : null;
 
       const rawItems = lastModels.filter(

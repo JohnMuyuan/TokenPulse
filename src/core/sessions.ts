@@ -401,7 +401,7 @@ class Builder {
     if (costUsd > 0) {
       entry.reportedCostUsd += costUsd;
     } else {
-      entry.unreportedEstCostUsd += estimateCost(key, { input, output, cacheRead, cacheWrite });
+      entry.unreportedEstCostUsd += estimateCost(key, { input, output, cacheRead, cacheWrite }, { requests: requests > 0 ? requests : 1 });
     }
     this.usageByModel.set(key, entry);
   }
@@ -418,14 +418,14 @@ class Builder {
         output: b.output,
         cacheRead: b.cacheRead,
         cacheWrite: b.cacheWrite,
-      });
+      }, { requests: b.requests });
       const actualCost = b.reportedCostUsd > 0 ? b.reportedCostUsd + b.unreportedEstCostUsd : estCost;
       const uncachedEst = estimateCost(model, {
         input: b.input,
         output: b.output,
         cacheRead: 0,
         cacheWrite: 0,
-      });
+      }, { requests: b.requests });
       const uncachedCost = Math.max(actualCost, uncachedEst);
       const cacheSaved = Math.max(0, uncachedCost - actualCost);
       return {

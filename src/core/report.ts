@@ -98,9 +98,9 @@ function relativeDay(now: number, offset: number) {
 /** 花费：自己报过的优先，没有的按型号估（Claude / Codex 的会话文件里没有钱）；混合桶两段相加。 */
 function costOf(model: string, bucket: UsageBucket) {
   if (bucket.costUsd > 0) {
-    return bucket.unreported ? bucket.costUsd + estimateCost(model, bucket.unreported) : bucket.costUsd;
+    return bucket.unreported ? bucket.costUsd + estimateCost(model, bucket.unreported, { requests: bucket.requests }) : bucket.costUsd;
   }
-  return estimateCost(model, bucket);
+  return estimateCost(model, bucket, { requests: bucket.requests });
 }
 
 const ACCOUNT_OF_KIND: Record<string, AccountKind> = {

@@ -16,7 +16,9 @@ import { dataFile, readJson, writeJson } from "./paths";
  */
 
 type Price4 = { input: number; output: number; cacheRead: number; cacheWrite: number };
+export type LongContextPrice = Price4 & { threshold: number };
 export type PriceRule = Price4 & { match: string; note: string;
+  /** 可选长上下文阶梯价（如 Gemini 2.5 / 3.1 Pro 超过 200K 输入时输入/输出/缓存读提档）。 */ longContext?: LongContextPrice;
   /** 自动同步的规则对应的型号 id（0.3.12 起用来列「添加模型」的候选）。 */ auto?: string;
   /** 0.3.13：两个价格来源对不上（按 LiteLLM 用），OpenRouter 的价格。 */ dispute?: { openrouter: { input: number; output: number } };
   /** 0.3.13：单价哪天变的、变之前是多少（从家族兜底换成逐个型号的价格也算）。 */ changedAt?: string; previous?: Price4;
@@ -86,6 +88,10 @@ export function parseKnowledge(value: unknown): Knowledge | null {
     if (dispute) extra.dispute = { openrouter: dispute };
     const previous = four(rule.previous);
     if (previous && isDay(rule.changedAt)) { extra.previous = previous; extra.changedAt = rule.changedAt as string; if (rule.previousFallback === true) extra.previousFallback = true; }
+    const lcRaw = rule.longContext as Record<string, unknown> | null | undefined;
+    const lcThreshold = finite(lcRaw?.threshold);
+    const lcPrices = four(lcRaw);
+    if (lcThreshold !== null && lcThreshold > 0 && lcPrices) extra.longContext = { threshold: lcThreshold, ...lcPrices };
     if (isDay(rule.until)) extra.until = rule.until as string;
     if (rule.promo === true) extra.promo = true;
     prices.push({ match, input: inputPrice, output, cacheRead, cacheWrite, note: text(rule.note), ...(auto ? { auto } : {}), ...extra });

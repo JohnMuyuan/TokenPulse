@@ -295,6 +295,11 @@ function validate(k) {
     if (typeof r.match !== 'string' || r.match.length > 200) errors.push('规则太长：' + r.match);
     try { new RegExp(r.match, 'i'); } catch { errors.push('正则编译不过：' + r.match); }
     for (const f of ['input', 'output', 'cacheRead', 'cacheWrite']) if (!(typeof r[f] === 'number' && Number.isFinite(r[f]) && r[f] >= 0)) errors.push(`${r.match} 的 ${f} 不对`);
+    if (r.longContext !== undefined) {
+      const lc = r.longContext;
+      if (!lc || typeof lc !== 'object' || !(typeof lc.threshold === 'number' && Number.isFinite(lc.threshold) && lc.threshold > 0)) errors.push(`${r.match} 的 longContext.threshold 不对`);
+      else for (const f of ['input', 'output', 'cacheRead', 'cacheWrite']) if (!(typeof lc[f] === 'number' && Number.isFinite(lc[f]) && lc[f] >= 0)) errors.push(`${r.match} 的 longContext.${f} 不对`);
+    }
   }
   for (const a of k.aliases || []) { try { new RegExp(a.match, 'i'); } catch { errors.push('别名正则编译不过'); } }
   for (const l of k.labels || []) if (typeof l.model !== 'string' || !l.model || l.model.length > MAX_ID || (l.until && !/^\d{4}-\d{2}-\d{2}$/.test(l.until))) errors.push('标签不对：' + JSON.stringify(l));
