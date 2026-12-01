@@ -97,6 +97,14 @@ export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPe
 type Account = Snapshot["accounts"][number];
 export type PetAccountKind = Account["kind"] | "antigravity";
 export type PetQuotaWindow = Pick<WindowReport, "used" | "resetAt" | "etaAt" | "pressure" | "elapsedH" | "leftH">;
+export type PetQuotaPool = {
+  /** 额度池标识（如 pool:gemini、pool:3p）。 */
+  id: string;
+  /** 简洁池名（如 Gemini、Claude / GPT）。 */
+  label: string;
+  five: PetQuotaWindow | null;
+  week: PetQuotaWindow | null;
+};
 export type PetAccount = {
   kind: PetAccountKind;
   accountId?: string;
@@ -108,9 +116,12 @@ export type PetAccount = {
   quiet?: boolean;
   five: PetQuotaWindow | null;
   week: PetQuotaWindow | null;
+  /** 拥有多个独立额度池的账号（如 Antigravity 的 Gemini 与 Claude / GPT）携带各池独立窗口。 */
+  pools?: PetQuotaPool[];
 };
 export type PetMood = "ok" | "tight" | "empty";
-export type PetQuota = { quota: number | null; mood: PetMood; account: string; accountId: string };
+export type PetQuotaPoolSummary = { id: string; label: string; quota: number; mood: PetMood };
+export type PetQuota = { quota: number | null; mood: PetMood; account: string; accountId: string; pools?: PetQuotaPoolSummary[] };
 export const accountKey = (account: Pick<PetAccount, "key" | "accountId" | "kind">) => account.key || account.accountId || account.kind;
 
 /**
@@ -124,7 +135,7 @@ export type PetUsing = { kinds: PetAccountKind[]; current: Partial<Record<PetAcc
  * 按 kinds 的顺序找那家当前登录的账号，没登录的取那家第一个；都不知道就用排第一的账号（也优先它那家当前登录的）。
  */
 export function pickPetAccount(accounts: PetAccount[], pick: string, using: PetUsing = { kinds: [], current: {} }): PetAccount | undefined {
-  const list = accounts.filter((account) => account.five || account.week);
+  const list = accounts.filter((account) => account.five || account.week || account.pools?.some((pool) => pool.five || pool.week));
   const chosen = pick ? list.find((item) => accountKey(item) === pick) : undefined;
   if (chosen) return chosen;
   const ofKind = (kind: PetAccountKind) => list.find((item) => item.kind === kind && !!using.current[kind] && item.accountId === using.current[kind]) ?? list.find((item) => item.kind === kind);
@@ -132,14 +143,41 @@ export function pickPetAccount(accounts: PetAccount[], pick: string, using: PetU
   return list[0] ? ofKind(list[0].kind) : undefined;
 }
 
-/** 宠物跟的额度。剩余 = 100 − 两个窗口里用得多的那个；用完是 empty，压力高或剩不到 15% 是 tight。 */
+function summarizeWindows(five: PetQuotaWindow | null, week: PetQuotaWindow | null): { quota: number; mood: PetMood } | null {
+  const windows = [five, week].filter((item): item is NonNullable<typeof item> => !!item);
+  if (!windows.length) return null;
+  const quota = Math.round(100 - Math.max(...windows.map((item) => clamp(item.used, 0, 100))));
+  const mood: PetMood = quota <= 0 ? "empty" : windows.some((item) => item.pressure === "high") || quota < 15 ? "tight" : "ok";
+  return { quota, mood };
+}
+
+/**
+ * 宠物跟的额度。单池账号取两个窗口里用得多的那个；多独立额度池账号（如 Antigravity 的 Gemini 与 Claude / GPT）
+ * 各自保留独立剩余与状态，整体剩余取可用最多的池子，仅所有池子均耗尽时才判 empty。
+ */
 export function petQuota(snapshot: { accounts?: PetAccount[] } | null, pick: string, title: (account: PetAccount) => string, using?: PetUsing): PetQuota {
   const account = pickPetAccount(snapshot?.accounts ?? [], pick, using);
   if (!account) return { quota: null, mood: "ok", account: "", accountId: "" };
-  const windows = [account.five, account.week].filter((item): item is NonNullable<typeof item> => !!item);
-  const quota = Math.round(100 - Math.max(...windows.map((item) => clamp(item.used, 0, 100))));
-  const mood: PetMood = quota <= 0 ? "empty" : windows.some((item) => item.pressure === "high") || quota < 15 ? "tight" : "ok";
-  return { quota, mood, account: title(account), accountId: accountKey(account) };
+  const rawPools = Array.isArray(account.pools) ? account.pools : [];
+  if (rawPools.length > 1) {
+    const pools: PetQuotaPoolSummary[] = [];
+    for (const pool of rawPools) {
+      const summary = summarizeWindows(pool.five, pool.week);
+      if (summary) pools.push({ id: pool.id, label: pool.label, quota: summary.quota, mood: summary.mood });
+    }
+    if (pools.length > 1) {
+      const quota = Math.max(...pools.map((item) => item.quota));
+      const mood: PetMood = pools.every((item) => item.mood === "empty")
+        ? "empty"
+        : pools.some((item) => item.mood === "ok")
+          ? "ok"
+          : "tight";
+      return { quota, mood, account: title(account), accountId: accountKey(account), pools };
+    }
+  }
+  const summary = summarizeWindows(account.five, account.week);
+  if (!summary) return { quota: null, mood: "ok", account: "", accountId: "" };
+  return { quota: summary.quota, mood: summary.mood, account: title(account), accountId: accountKey(account) };
 }
 
 /** 电脑这么久没人动、也没有任务在跑：宠物去睡觉。 */

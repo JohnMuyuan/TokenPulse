@@ -51,6 +51,10 @@ assert.equal(agyCard.name, 'antigravity · 主号');
 assert.equal(agyCard.plan, 'Pro');
 assert.equal(agyCard.five.used, 72, '5h 选最紧张的分组');
 assert.equal(agyCard.week.used, 45, '周窗口选最紧张的分组');
+assert.deepEqual(agyCard.pools?.map(p => [p.id, p.label, p.five?.used, p.week?.used]), [
+  ['pool:gemini', 'Gemini', 15, 12],
+  ['pool:3p', 'Claude', 72, 45],
+], '托盘面板保留 Antigravity 各独立额度池的 5h 与周窗口');
 console.log('PASS tray panel: data picked from the snapshot, clamped, accounts without quota skipped, background accounts marked, Antigravity multi-account merged');
 
 const size = { width: 340, height: 400 }, work = { x: 0, y: 0, width: 1920, height: 1040 };

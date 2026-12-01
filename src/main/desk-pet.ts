@@ -25,7 +25,7 @@ import { invalidateAntigravitySwarmCache, noteAntigravityFileChanged } from "../
 import { listPetSounds } from "../core/pet-sound-file";
 import { accountIdOf } from "../core/accounts";
 import { authFile, claudeProfileFile, readCliAccounts } from "../core/credentials";
-import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetMood, type PetUsing } from "../core/desk-pet-model";
+import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
 import { deskPackData, listDeskPacks } from "../core/desk-pack";
 import { petPackImages } from "../core/pet-pack";
 import { DeskPetInputMonitor, type DeskPetInputEvent } from "./desk-pet-input";
@@ -39,6 +39,7 @@ type TaskBrief = Pick<AgentTask, "key" | "kind" | "agent" | "title" | "project" 
 export type AskCard = Pick<AgentTask, "key" | "kind" | "agent" | "title" | "project"> & { ask: AgentAsk };
 export type DeskPetAskData = { now: number; theme: "light" | "dark"; cards: AskCard[]; more: number };
 type BubbleWindow = { used: number; resetAt: number; high: boolean };
+type BubblePool = { id: string; label: string; quota: number; mood: PetMood; five: BubbleWindow | null; week: BubbleWindow | null };
 export type BubbleView = "quota" | "tasks";
 export type DeskPetBubbleData = {
   now: number; theme: "light" | "dark"; view: BubbleView;
@@ -46,8 +47,8 @@ export type DeskPetBubbleData = {
   opened: number;
   place: Pick<BubblePlace, "side" | "at">;
   /** quiet：后台账号（「后台账号少查一点」，半小时才查一次），过期的判断放宽。 */
-  account: { kind: string; name: string; plan: string; checkedAt: number; quiet?: boolean; five: BubbleWindow | null; week: BubbleWindow | null } | null;
-  quota: number | null; mood: PetMood;
+  account: { kind: string; name: string; plan: string; checkedAt: number; quiet?: boolean; five: BubbleWindow | null; week: BubbleWindow | null; pools?: BubblePool[] } | null;
+  quota: number | null; mood: PetMood; pools?: PetQuotaPoolSummary[];
   tasks: { running: TaskBrief[]; recent: TaskBrief[] }; scanned: boolean;
 };
 type Options = {
@@ -391,7 +392,7 @@ export function deskPetView() {
     // 换成自己音频的提示音：种类 → 导入时间（变了宠物窗口重新要一次数据）
     sounds: Object.fromEntries(Object.entries(listPetSounds()).map(([kind, item]) => [kind, item!.at])),
     mini: prefs.deskPetMini ? miniPose(prefs.deskPetEdge) : null,
-    quota: quota.quota, mood: quota.mood, account: quota.account,
+    quota: quota.quota, mood: quota.mood, account: quota.account, ...(quota.pools ? { pools: quota.pools } : {}),
     mode: petMode(activity, idleSeconds()), phase: petPhase(activity), tasks: running.length, waiting: running.filter((task) => task.status === "waiting").length, asking: running.filter((task) => task.ask).length,
     // 在跑的子代理一共几个（主题包宠物按它换「同时忙好几件」的姿势）
     subagents: running.reduce((sum, task) => sum + (task.subagents ?? 0), 0),
@@ -660,6 +661,22 @@ function brief(task: AgentTask): TaskBrief {
 function bubbleWindow(window: Account["five"]): BubbleWindow | null {
   return window ? { used: clamp(window.used, 0, 100), resetAt: window.resetAt ?? 0, high: window.pressure === "high" } : null;
 }
+function bubblePools(account: Account | undefined, summaries: PetQuotaPoolSummary[] | undefined): BubblePool[] | undefined {
+  if (!account?.pools || account.pools.length <= 1) return undefined;
+  const byId = new Map((summaries ?? []).map((item) => [item.id, item]));
+  const list: BubblePool[] = [];
+  for (const pool of account.pools) {
+    const five = bubbleWindow(pool.five);
+    const week = bubbleWindow(pool.week);
+    if (!five && !week) continue;
+    const sum = byId.get(pool.id);
+    const usedMax = Math.max(five?.used ?? 0, week?.used ?? 0);
+    const left = sum ? sum.quota : Math.round(100 - usedMax);
+    const mood: PetMood = sum ? sum.mood : left <= 0 ? "empty" : (five?.high || week?.high || left < 15) ? "tight" : "ok";
+    list.push({ id: pool.id, label: pool.label, quota: left, mood, five, week });
+  }
+  return list.length > 1 ? list : undefined;
+}
 export function deskPetBubbleData(): DeskPetBubbleData | null {
   if (!options) return null;
   const prefs = options.prefs();
@@ -667,11 +684,12 @@ export function deskPetBubbleData(): DeskPetBubbleData | null {
   const using = prefs.deskPetAccount ? undefined : petUsing();
   const account = pickPetAccount(accounts, prefs.deskPetAccount, using);
   const quota = petQuota({ accounts }, prefs.deskPetAccount, options.title, using);
+  const pools = bubblePools(account, quota.pools);
   return {
     now: Date.now(), theme: prefs.theme, view: bubbleView, opened: bubbleOpened,
     place: { side: bubblePlace?.side ?? "down", at: bubblePlace?.at ?? Math.round(bubbleBox.width / 2) },
-    account: account ? { kind: account.kind, name: options.title(account), plan: account.plan ?? "", checkedAt: account.lastCheckedAt ?? account.lastSampleAt ?? 0, ...(account.quiet ? { quiet: true } : {}), five: bubbleWindow(account.five), week: bubbleWindow(account.week) } : null,
-    quota: quota.quota, mood: quota.mood,
+    account: account ? { kind: account.kind, name: options.title(account), plan: account.plan ?? "", checkedAt: account.lastCheckedAt ?? account.lastSampleAt ?? 0, ...(account.quiet ? { quiet: true } : {}), five: bubbleWindow(account.five), week: bubbleWindow(account.week), ...(pools ? { pools } : {}) } : null,
+    quota: quota.quota, mood: quota.mood, ...(quota.pools ? { pools: quota.pools } : {}),
     tasks: { running: (activity?.running ?? []).map(brief), recent: (activity?.recent ?? []).map(brief) }, scanned: !!activity,
   };
 }

@@ -101,6 +101,27 @@ app.whenReady().then(async () => {
       const send = count => panel.webContents.send('tray-panel', { now: Date.now(), theme: 'light', today: { tokens: 1, costUsd: 0 }, accounts: Array.from({ length: count }, (_, i) => one('A' + i, 10 + i, i === 1 ? 'antigravity' : 'claude')) , agents: [] });
       send(3); await until(() => js("document.querySelectorAll('.tp-card').length === 3"), '三个账号'); await until(fits, '三个账号的高度');
       assert.equal(await js("!!document.querySelector('.tp-card[data-kind=antigravity] .tp-avatar.antigravity path')"), true, 'Antigravity 卡片画出品牌图标');
+      // Antigravity 双池卡片：Gemini 与 Claude / GPT 分别独立展示进度条
+      panel.webContents.send('tray-panel', {
+        now: Date.now(), theme: 'light', today: { tokens: 1, costUsd: 0 },
+        accounts: [{
+          kind: 'antigravity', name: 'Antigravity · Ultra', plan: 'Ultra', checkedAt: Date.now(),
+          five: { used: 100, resetAt: Date.now() + 1800e3, etaAt: 0, runsOut: false, pace: 80 },
+          week: { used: 100, resetAt: Date.now() + 86400e3, etaAt: 0, runsOut: false, pace: 50 },
+          pools: [
+            { id: 'pool:gemini', label: 'Gemini', five: { used: 10, resetAt: Date.now() + 3600e3, etaAt: 0, runsOut: false, pace: 20 }, week: { used: 15, resetAt: Date.now() + 5 * 86400e3, etaAt: 0, runsOut: false, pace: 30 } },
+            { id: 'pool:3p', label: 'Claude / GPT', five: { used: 100, resetAt: Date.now() + 1800e3, etaAt: 0, runsOut: false, pace: 80 }, week: { used: 100, resetAt: Date.now() + 3 * 86400e3, etaAt: 0, runsOut: false, pace: 50 } },
+          ],
+        }],
+        agents: [],
+      });
+      await until(() => js("document.querySelectorAll('.tp-pool').length === 2"), '托盘面板 Antigravity 卡片分池展示');
+      assert.deepEqual(await js("[...document.querySelectorAll('.tp-pool')].map(p => [p.dataset.pool, p.querySelector('.tp-pool-head').textContent, [...p.querySelectorAll('.tp-line b')].map(b => b.textContent)])"), [
+        ['pool:gemini', 'Gemini', ['10%', '15%']],
+        ['pool:3p', 'Claude / GPT', ['100%', '100%']],
+      ]);
+      assert.equal(await js('document.documentElement.scrollWidth <= window.innerWidth'), true, '双池托盘卡片不横向溢出');
+      send(3); await until(() => js("document.querySelectorAll('.tp-card').length === 3"), '恢复三个账号'); await until(fits, '恢复三个账号的高度');
       const three = panel.getBounds().height;
       send(6); await until(() => js("document.querySelectorAll('.tp-card').length === 6"), '六个账号'); await delay(200);
       assert.ok(Math.abs(panel.getBounds().height - three) <= 3, `六个账号和三个一样高（${panel.getBounds().height} / ${three}）`);

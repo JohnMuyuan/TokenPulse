@@ -44,10 +44,29 @@
   function say(data) {
     const q = data.quota, pick = list => list[data.opened % list.length];
     if (q == null || !data.account) return pick([L('还没拿到额度数据呢', 'No quota data yet'), L('额度数据还在路上～', 'Quota data is on its way~')]);
+    const pools = Array.isArray(data.account.pools) && data.account.pools.length > 1 ? data.account.pools : null;
     if (data.mood === 'empty') {
-      const back = [data.account.five, data.account.week].filter(w => w && w.used >= 100 && w.resetAt > data.now).sort((a, b) => b.resetAt - a.resetAt)[0];
-      const when = back ? until(back.resetAt, data.now) : '';
+      let backAt = 0;
+      if (pools) {
+        const poolBacks = pools
+          .map(pool => [pool.five, pool.week].filter(w => w && w.used >= 100 && w.resetAt > data.now).sort((a, b) => b.resetAt - a.resetAt)[0]?.resetAt || 0)
+          .filter(at => at > data.now)
+          .sort((a, b) => a - b);
+        backAt = poolBacks[0] || 0;
+      } else {
+        backAt = [data.account.five, data.account.week].filter(w => w && w.used >= 100 && w.resetAt > data.now).sort((a, b) => b.resetAt - a.resetAt)[0]?.resetAt || 0;
+      }
+      const when = backAt ? until(backAt, data.now) : '';
       return when ? L(`额度用完啦，${when}恢复`, `All used up, back ${when}`) : L('额度用完啦，歇一会儿吧', 'All used up, time for a break');
+    }
+    if (pools) {
+      const emptyPools = pools.filter(p => p.mood === 'empty');
+      const livePools = pools.filter(p => p.mood !== 'empty');
+      if (emptyPools.length && livePools.length) {
+        const best = [...livePools].sort((a, b) => b.quota - a.quota)[0];
+        const emptyNames = emptyPools.map(p => p.label).join(L('、', ', '));
+        return L(`${best.label} 还剩 ${best.quota}%，${emptyNames} 已用完`, `${best.label} ${best.quota}% left, ${emptyNames} used up`);
+      }
     }
     if (data.mood === 'tight') return pick([L('额度有点紧了，省着点用～', 'Running low, go easy~'), L(`只剩 ${q}% 了，悠着点哦`, `Only ${q}% left, take it slow`)]);
     if (q >= 60) return pick([L('额度还很充足～', 'Plenty of quota left~'), L(`还剩 ${q}%，放心用！`, `${q}% left, go for it!`)]);
@@ -88,15 +107,39 @@
     return line;
   }
 
+  function poolSection(pool, now) {
+    const mood = pool.mood === 'empty' || pool.mood === 'tight' ? pool.mood : 'ok';
+    const tag = mood === 'empty'
+      ? el('span', { class: 'bb-pool-tag empty', text: L('已用完', 'Used up') })
+      : mood === 'tight'
+        ? el('span', { class: 'bb-pool-tag tight', text: L('偏紧', 'Low') })
+        : null;
+    return el('div', { class: 'bb-pool', 'data-pool': pool.id }, [
+      el('div', { class: 'bb-pool-head' }, [
+        el('i', { class: 'bb-pool-dot ' + mood, 'aria-hidden': 'true' }),
+        el('span', { class: 'bb-pool-name', text: pool.label }),
+        tag,
+      ]),
+      ...meter('five', L('5 小时', '5-hour'), pool.five, now),
+      ...meter('week', L('周', 'Weekly'), pool.week, now),
+    ]);
+  }
+
   function quotaView(data) {
     const account = data.account, now = data.now;
     // 后台账号（「后台账号少查一点」）半小时才查一次：45 分钟没更新才算过期
     const limit = account?.quiet ? 45 : 30;
     const stale = account?.checkedAt && now - account.checkedAt > limit * 60000;
+    const pools = Array.isArray(account?.pools) && account.pools.length > 1 ? account.pools : null;
+    const meters = !account
+      ? [el('p', { class: 'bb-note', text: L('在 TokenPulse 里登录 Claude、ChatGPT、Grok 或 Antigravity 官方账号后，这里会显示额度。', 'Sign in to an official Claude, ChatGPT, Grok, or Antigravity account in TokenPulse to see quota here.') })]
+      : pools
+        ? [el('div', { class: 'bb-pools' }, pools.map(pool => poolSection(pool, now)))]
+        : [...meter('five', L('5 小时', '5-hour'), account.five, now), ...meter('week', L('周', 'Weekly'), account.week, now)];
     return [
       el('p', { class: 'bb-say' + (data.mood === 'ok' || !account ? '' : ' ' + data.mood), text: say(data) }),
       account ? el('div', { class: 'bb-acc' }, [el('i', { class: 'bb-kind ' + account.kind }), el('b', { text: account.name, title: account.name }), account.plan ? el('span', { class: 'bb-plan', text: account.plan }) : null]) : null,
-      ...(account ? [...meter('five', L('5 小时', '5-hour'), account.five, now), ...meter('week', L('周', 'Weekly'), account.week, now)] : [el('p', { class: 'bb-note', text: L('在 TokenPulse 里登录 Claude、ChatGPT、Grok 或 Antigravity 官方账号后，这里会显示额度。', 'Sign in to an official Claude, ChatGPT, Grok, or Antigravity account in TokenPulse to see quota here.') })]),
+      ...meters,
       stale ? el('p', { class: 'bb-note', text: L(`额度超过 ${limit} 分钟没有更新`, `Quota not updated for over ${limit} minutes`) }) : null,
       taskLine(data),
     ];

@@ -4,6 +4,7 @@
   --dp-text: #14171c;
   --dp-muted: #697281;
   --dp-line: #e6e8ed;
+  --dp-bar-track: #d9dde5;
   --dp-accent: #14855f;
   --dp-warn: #b66d0d;
   --dp-danger: #cf3f36;
@@ -15,6 +16,7 @@
   --dp-text: #eceef2;
   --dp-muted: #8d95a3;
   --dp-line: #2f353f;
+  --dp-bar-track: #3a414d;
   --dp-accent: #3fcf8e;
   --dp-warn: #e8b04f;
   --dp-danger: #f2766c;
@@ -72,5 +74,38 @@ body:not(.mini) .dp-stage[data-desk]:not([data-desk=""]):not([data-desk="hidden"
 }
 .dp-badge.tight { color: var(--dp-warn); }
 .dp-badge.empty { color: var(--dp-danger); }
+.dp-badge.multi {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 6px; border-radius: 8px;
+  color: var(--dp-text); line-height: 12px;
+}
+.dp-pool-list { display: grid; gap: 2px; }
+.dp-pool-row {
+  display: grid; grid-template-columns: 34px 24px 26px; align-items: center; gap: 4px;
+  font-size: 9.5px; font-weight: 700; color: var(--dp-accent);
+}
+.dp-pool-row.tight { color: var(--dp-warn); }
+.dp-pool-row.empty { color: var(--dp-danger); }
+.dp-pool-name { overflow: hidden; color: var(--dp-muted); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.dp-pool-pct { text-align: right; font-variant-numeric: tabular-nums; }
+.dp-pool-tasks {
+  padding-left: 5px; border-left: 1px solid var(--dp-line); color: var(--dp-muted);
+  font-size: 10px; font-weight: 650; line-height: 14px; font-variant-numeric: tabular-nums;
+}
+.dp-bar {
+  appearance: none; display: block; width: 24px; height: 4px; border: 0 solid; border-radius: 999px;
+  background: var(--dp-bar-track); overflow: clip;
+  --progress-bar-fill: var(--dp-accent);
+  --dp-bar-transition: inline-size .2s;
+}
+.dp-pool-row.tight .dp-bar { --progress-bar-fill: var(--dp-warn); }
+.dp-pool-row.empty .dp-bar { --progress-bar-fill: var(--dp-danger); }
+.dp-bar::-webkit-progress-bar { background: transparent; }
+.dp-bar::-webkit-progress-value { background: var(--progress-bar-fill); border-radius: 999px; transition: var(--dp-bar-transition); }
+.dp-bar::-moz-progress-bar { background: var(--progress-bar-fill); border-radius: 999px; transition: var(--dp-bar-transition); }
+body.mini .dp-badge.multi .dp-bar { display: none; }
+body.mini .dp-pool-row { grid-template-columns: 34px 26px; gap: 3px; }
 
-@media (prefers-reduced-motion: reduce) { .dp-hint, body.mini .dp-stage { transition: none; animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .dp-hint, body.mini .dp-stage { transition: none; animation: none; }
+  .dp-bar { --dp-bar-transition: none; }
+}

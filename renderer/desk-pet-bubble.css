@@ -82,6 +82,16 @@ body.bb-body { position: relative; color: var(--bb-text); font-size: 12px; line-
 .bb-cells.empty i.on { background: var(--bb-danger); }
 .bb-pct { justify-self: end; font-variant-numeric: tabular-nums; font-weight: 700; }
 .bb-reset { display: block; margin: 1px 0 0 51px; color: var(--bb-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.bb-pools { display: grid; gap: 0; }
+.bb-pool + .bb-pool { margin-top: 7px; padding-top: 6px; border-top: 2px dashed var(--bb-off); }
+.bb-pool-head { display: flex; align-items: center; gap: 5px; margin-bottom: 1px; }
+.bb-pool-dot { flex: none; width: 6px; height: 6px; background: var(--bb-ok); }
+.bb-pool-dot.tight { background: var(--bb-warn); }
+.bb-pool-dot.empty { background: var(--bb-danger); }
+.bb-pool-name { flex: 1; min-width: 0; overflow: hidden; font-size: 11.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.bb-pool-tag { flex: none; padding: 0 4px; border: 1px solid currentColor; font-size: 10px; font-weight: 600; line-height: 14px; }
+.bb-pool-tag.tight { color: var(--bb-warn); }
+.bb-pool-tag.empty { color: var(--bb-danger); }
 .bb-note { margin: 7px 0 0; color: var(--bb-muted); font-size: 11px; }
 
 /* 任务：气泡里一行摘要；右键「查看任务」是整张列表 */

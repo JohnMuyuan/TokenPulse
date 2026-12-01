@@ -6,7 +6,7 @@
  */
 import { BrowserWindow, screen, type Rectangle, type Tray } from "electron";
 import path from "path";
-import type { PetQuotaWindow } from "../core/desk-pet-model";
+import type { PetQuotaPool, PetQuotaWindow } from "../core/desk-pet-model";
 import type { Snapshot } from "../core/report";
 
 export type TraySourceAccount = {
@@ -18,6 +18,14 @@ export type TraySourceAccount = {
   quiet?: boolean;
   five: PetQuotaWindow | null;
   week: PetQuotaWindow | null;
+  pools?: PetQuotaPool[];
+};
+
+export type TrayPanelPool = {
+  id: string;
+  label: string;
+  five: TrayPanelWindow | null;
+  week: TrayPanelWindow | null;
 };
 
 export type TrayPanelAccount = {
@@ -30,6 +38,8 @@ export type TrayPanelAccount = {
   quiet?: boolean;
   five: TrayPanelWindow | null;
   week: TrayPanelWindow | null;
+  /** 多独立额度池账号（如 Antigravity）的各池独立窗口。 */
+  pools?: TrayPanelPool[];
 };
 /** pace：这个窗口的时间已经过了百分之几（没法算时是 -1）。已用比它多，就是用得比时间走得快。 */
 export type TrayPanelWindow = { used: number; resetAt: number; etaAt: number; runsOut: boolean; pace: number };
@@ -66,11 +76,19 @@ export function trayPanelData(snapshot: Snapshot | null, theme: "light" | "dark"
   return {
     now: Date.now(), theme, agents,
     today: { tokens: snapshot?.totals.today.tokens ?? 0, costUsd: snapshot?.totals.today.costUsd ?? 0 },
-    accounts: allAccounts.filter((account) => account.five || account.week).map((account) => ({
-      kind: account.kind, name: title(account), plan: account.plan ?? "", checkedAt: account.lastCheckedAt ?? account.lastSampleAt ?? 0,
-      ...(account.quiet ? { quiet: true } : {}),
-      five: pick(account.five), week: pick(account.week),
-    })),
+    accounts: allAccounts.filter((account) => account.five || account.week || account.pools?.some((pool) => pool.five || pool.week)).map((account) => {
+      const pools = account.pools && account.pools.length > 1
+        ? account.pools
+            .map((pool) => ({ id: pool.id, label: pool.label, five: pick(pool.five), week: pick(pool.week) }))
+            .filter((pool) => pool.five || pool.week)
+        : [];
+      return {
+        kind: account.kind, name: title(account), plan: account.plan ?? "", checkedAt: account.lastCheckedAt ?? account.lastSampleAt ?? 0,
+        ...(account.quiet ? { quiet: true } : {}),
+        five: pick(account.five), week: pick(account.week),
+        ...(pools.length > 1 ? { pools } : {}),
+      };
+    }),
   };
 }
 
