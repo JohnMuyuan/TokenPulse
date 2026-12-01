@@ -1,6 +1,34 @@
-# 当前接手入口 · `v0.4.9`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.10`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.9` · 2026-12-01 · Antigravity 仅读本机运行中单账号 + 应用内跨版本合并更新弹窗
+## 最新已发布版本 · `v0.4.10` · 2026-12-01 · 修复 Antigravity 双池额度下桌宠误报 0%，改为独立展示两条额度条
+
+- **Git 与发布**。[TokenPulse v0.4.10](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.10) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `464723661`，发布时间 `2026-12-01T12:14:50Z`）。发布提交 `30f3b5adaf7d3a07238f6a4810cb713da203870c` 与签注标签 `v0.4.10`（`bd6a532512037c0d313a9d487a1e341047350e53`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
+- **起因与根因**：用户反馈 Antigravity 账号中 `Claude / GPT` 额度池已耗尽而 `Gemini` 额度充足时，桌宠却显示 `0%`（误报已用完）。排查确认 `slotToPetAccount()` 此前把所有分组按 `used` 降序取最紧张的一组（`entries[0]`）压平为单个 `five` / `week`，导致只要任一池子用完，桌宠（角标、悬停、像素气泡、宠物表情）与托盘面板/提示就会把整个账号显示为 `0%` / `empty`。
+- **发布内容**：
+  1. **多额度池数据模型与主进程适配**（[desk-pet-model.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/desk-pet-model.ts)、[antigravity-quota.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/antigravity-quota.ts)、[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)、[tray-panel.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/tray-panel.ts)、[index.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/index.ts)）：
+     - `PetAccount` / `PetQuota` / `DeskPetBubbleData` / `TrayPanelAccount` 新增可选 `pools`（单池账号省略，保持向后兼容），`slotToPetAccount()` 按 `Gemini` 在前、`Claude / GPT` 在后独立保留各池 5 小时与周窗口，同时将已过重置时间（`resetAt <= now`）的窗口按 `0%` 已用处理。
+     - `petQuota()` 对多池账号独立计算各池剩余与心情：整体 `quota` 取可用最多的池子，仅所有池子全部耗尽时才判 `empty`（不再因 Claude / GPT 用完误触发 `0%` 或用完告警音）。
+     - 托盘悬停提示 `updateTrayTip()` 对多池账号按 `Gemini X%  Claude/GPT Y%` 简洁列出双池用量。
+  2. **桌宠角标、气泡、设置预览与托盘小面板双池额度条渲染**（[desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)、[desk-pet.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.css)、[desk-pet-bubble.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-bubble.js)、[desk-pet-bubble.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-bubble.css)、[desk-pet-settings.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-settings.js)、[tray-panel.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/tray-panel.js)、[tray-panel.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/tray-panel.css)）：
+     - 自定义/主题桌宠角标 `#dp-badge` 在多池模式下渲染两条带原生 `<progress class="dp-bar">` 进度条与百分比的独立行（`Gemini` 与 `Claude`，状态签名记忆避免空闲帧重排，极简贴边模式隐藏进度条收紧宽度），悬停提示与设置页预览同步展示双池余量。
+     - 桌宠点击气泡分块渲染 `Gemini` 与 `Claude / GPT` 各自 5 小时 / 周像素进度条与重置倒计时，对话文案明确提示如 `Gemini 还剩 85%，Claude / GPT 已用完`，全部用完时按最早恢复的池子提示恢复时间。
+     - 托盘小面板中 Antigravity 卡片同步拆开展示两个额度池各自的 5 小时与周进度条及节奏竖线。
+  3. **测试与版本说明**（[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-tray-panel.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-tray-panel.cjs)、[test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)、[test-tray-panel-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-tray-panel-ui.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：新增双池核心单测、重置过期窗口单测、桌宠双池气泡与角标 UI 断言、托盘双池 UI 断言及 `0.4.10` 中英文更新说明。
+- **验证结果**：
+  - 升版 `0.4.10` 后全量 `npm test` 退出 `0`（`tsc` + **80/80** Node 套件，含 `test-desk-pet.cjs`、`test-tray-panel.cjs`、`test-audit-frontend.cjs` 9/9、`test-features.cjs` 46/46 英文零漏翻、`test-memory-optimizations.cjs` 5/5）。
+  - Electron UI 测试：`npx electron --lang=zh-CN scripts/test-desk-pet-ui.cjs`（**23/23**，在升版前紧邻最新代码完整通过）、`npx electron --lang=zh-CN scripts/test-intro-ui.cjs`（**3/3**）、`npx electron --lang=zh-CN scripts/test-antigravity-ui.cjs`（**8/8**）；`test-tray-panel-ui.cjs` 在 `npx` 下撞已知偶发离屏高度竞态（line 53），通过 `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-tray-panel-ui.cjs` 独立直跑 **4/4** 退出 `0`。
+  - 未执行项：`npm run test:ui` 中其余无关子页脚本及 `npm run test:update`；未在用户已安装正式软件上实机覆盖安装验证。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本为 `0.4.10.0`（FileVersion `0.4.10`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.10`；`dist/latest.yml`（352 B）SHA512 与字节数同 `TokenPulse-0.4.10-Setup.exe` 完全一致（`YML_VERSION=0.4.10`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.10.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.10.md)。4 项附件均已上传至 Release `464723661`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致）：
+  - `dist/latest.yml`：`352` B，SHA256 `fe0edca9889bac571d854ab789ef7228c9eb790270047b2348450dc0bce43d2c`
+  - `dist/TokenPulse-0.4.10-Setup.exe`：`113,047,153` B，SHA256 `ef13338251c277b6340033dba5670c38d8308b6b30a1021c851bc9a6b4b573d0`
+  - `dist/TokenPulse-0.4.10-Setup.exe.blockmap`：`120,256` B，SHA256 `6301369e9e3d6fa070f05f77e57aa65822545d91b9f8d31a15eb80049b9fd6b2`
+  - `dist/TokenPulse-0.4.10-Portable.exe`：`112,789,926` B，SHA256 `0122661e527f0ed882400ed649d66fe86d49ebea6cf96c23d58fab78e9d4a1c2`
+- **占用与收尾**：打包与发布后本仓库关联进程 `REPO_PROCS=0`；`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}`、4 项 `v0.4.10` 发行产物及 4 项 `build/` 核心产物共 10 项非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知限制**：内置像素宠物（松鼠/仓鼠/章鱼）本身不叠加外部角标，画布上的道具数量与心情按可用最多的额度池表现（不再因单池用完而归零），双池精确百分比与双额度条可在悬停提示或点击弹出的气泡中查看。
+
+---
+
+## 历史已发布版本 · `v0.4.9` · 2026-12-01 · Antigravity 仅读本机运行中单账号 + 应用内跨版本合并更新弹窗
 
 - **Git 与发布**。[TokenPulse v0.4.9](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.9) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `464339476`，发布时间 `2026-12-01T05:54:45Z`）。发布提交 `be6298dbf0f84d370eafa46f885cb51b8d9d8c46` 与签注标签 `v0.4.9`（`8f66e28609ba1d7cf3474feb3d31aafdcf03d6f`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异秘密扫描零真实敏感项（仅命中 2 处测试脚本合成 `.test` 占位邮箱，无真实凭据/令牌/邮箱）。
 - **发布内容**：
