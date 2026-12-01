@@ -187,7 +187,7 @@
     }
   }
   function sig(data) {
-    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.thinking, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass]);
+    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.thinking, p.supportsImage, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass]);
   }
 
   /* ---------------- 整体结构 ---------------- */
@@ -1000,7 +1000,7 @@
     if (app === 'claude') return JSON.stringify({ cli: 'Claude Code', provider: common, env: { ANTHROPIC_BASE_URL: common.baseUrl, [editor?.keyField || 'ANTHROPIC_AUTH_TOKEN']: common.apiKey, ANTHROPIC_MODEL: common.model, roles: models }, advanced: { headers: data.requestHeaders || '{}', body: data.requestBody || '{}', envOverrides: data.envOverrides || '{}' } }, null, 2);
     if (app === 'desktop') return JSON.stringify({ cli: 'Claude Desktop', provider: common, profile: { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: common.baseUrl, inferenceGatewayApiKey: common.apiKey, inferenceModels: models.map(row => ({ name: row.role === 'catalog' ? row.model : 'claude-' + row.role + '-5', labelOverride: row.displayName, supports1m: row.oneM })) }, mode: editor?.desktopMode || 'map' }, null, 2);
     if (app === 'codex') return JSON.stringify({ cli: 'Codex', provider: common, config: { model_provider: 'tokenpulse_route', model: common.model, model_reasoning_effort: models[0]?.defaultReasoningLevel || 'auto', ...(editor?.codexContextWindow ? { model_context_window: editor.codexContextWindow } : {}), ...(editor?.codexAutoCompact ? { model_auto_compact_token_limit: editor.codexAutoCompact } : {}), model_catalog: models, model_providers: { tokenpulse_route: { base_url: common.baseUrl, wire_api: editor?.upstream === 'openai-chat' ? 'chat' : 'responses', experimental_bearer_token: common.apiKey, requires_openai_auth: false } } } }, null, 2);
-    if (app === 'pi') return JSON.stringify({ cli: 'pi', models: { providers: { tokenpulse_route: { baseUrl: common.baseUrl, apiKey: common.apiKey, api: editor.upstream === 'anthropic' ? 'anthropic-messages' : editor.upstream === 'openai-responses' ? 'openai-responses' : 'openai-completions', models: [{ id: common.model }] } } }, settings: { defaultProvider: 'tokenpulse_route', defaultModel: common.model } }, null, 2);
+    if (app === 'pi') return JSON.stringify({ cli: 'pi', models: { providers: { tokenpulse_route: { baseUrl: common.baseUrl, apiKey: common.apiKey, api: editor.upstream === 'anthropic' ? 'anthropic-messages' : editor.upstream === 'openai-responses' ? 'openai-responses' : 'openai-completions', models: [{ id: common.model, reasoning: !!editor?.thinking?.supportsThinking, input: editor?.supportsImage === false ? ['text'] : ['text', 'image'], ...(editor?.contextWindow ? { contextWindow: editor.contextWindow } : {}) }] } } }, settings: { defaultProvider: 'tokenpulse_route', defaultModel: common.model } }, null, 2);
     if (app === 'deepseek') return JSON.stringify({ cli: 'DeepSeek Harness', provider: common, config: { defaultModel: common.model, api: editor?.upstream || 'openai-chat', baseUrl: common.baseUrl, apiKey: common.apiKey, models: models.map(row => ({ id: row.model, name: row.displayName, contextWindow: row.contextWindow })) } }, null, 2);
     return JSON.stringify({ cli: 'Grok CLI', provider: common, config: { models: { default: 'tokenpulse_route' }, model: { tokenpulse_route: { model: common.model, base_url: common.baseUrl, api_backend: editor?.upstream === 'openai-chat' ? 'chat' : 'responses', context_window: editor?.contextWindow || contextPreset('grok') } } } }, null, 2);
   }
@@ -1174,6 +1174,11 @@
         const b = el('button', { type: 'button', class: 'pv-level' + (editor.thinking[key] ? ' on' : ''), text: label, 'aria-pressed': String(editor.thinking[key]) });
         b.addEventListener('click', () => { editor.thinking[key] = !editor.thinking[key]; b.classList.toggle('on', editor.thinking[key]); b.setAttribute('aria-pressed', String(editor.thinking[key])); });
         thinking.append(b);
+      }
+      if (app === 'pi') {
+        const imgBtn = el('button', { type: 'button', class: 'pv-level' + (editor.supportsImage ? ' on' : ''), text: '支持图片', 'data-capability': 'image', 'aria-pressed': String(editor.supportsImage) });
+        imgBtn.addEventListener('click', () => { editor.supportsImage = !editor.supportsImage; imgBtn.classList.toggle('on', editor.supportsImage); imgBtn.setAttribute('aria-pressed', String(editor.supportsImage)); });
+        thinking.append(imgBtn);
       }
       box.append(thinking, el('div', { class: 'pv-fetched' }));
       return box;
@@ -1350,7 +1355,7 @@
     if (pending) return;
     const isPool = !!provider?.pool || newPool;
     editorPane = pane;
-    editor = { app, provider, pool: isPool ? { strategy: provider?.pool?.strategy || 'round-robin', members: (provider?.pool?.members || []).map(m => ({ type: m.type, id: m.id })), reasoningEffort: provider?.pool?.reasoningEffort || '' } : null, icon: provider?.icon || '', avatar: provider?.avatar || '', accounts: null, upstream: provider?.upstream || NATIVE[app], keyField: provider?.apiKeyField || 'ANTHROPIC_AUTH_TOKEN', desktopMode: provider?.desktopMode || (app === 'desktop' ? 'map' : 'direct'), contextWindow: provider?.contextWindow || (app === 'grok' ? contextPreset('grok') : null), codexContextWindow: provider?.codexContextWindow || null, codexAutoCompact: provider?.codexAutoCompact || null, thinking: { supportsThinking: !!provider?.thinking?.supportsThinking, supportsEffort: !!provider?.thinking?.supportsEffort }, slots: seedSlots(app, provider), fetched: [], fetching: false };
+    editor = { app, provider, pool: isPool ? { strategy: provider?.pool?.strategy || 'round-robin', members: (provider?.pool?.members || []).map(m => ({ type: m.type, id: m.id })), reasoningEffort: provider?.pool?.reasoningEffort || '' } : null, icon: provider?.icon || '', avatar: provider?.avatar || '', accounts: null, upstream: provider?.upstream || NATIVE[app], keyField: provider?.apiKeyField || 'ANTHROPIC_AUTH_TOKEN', desktopMode: provider?.desktopMode || (app === 'desktop' ? 'map' : 'direct'), contextWindow: provider?.contextWindow || (app === 'grok' ? contextPreset('grok') : null), codexContextWindow: provider?.codexContextWindow || null, codexAutoCompact: provider?.codexAutoCompact || null, thinking: { supportsThinking: !!provider?.thinking?.supportsThinking, supportsEffort: !!provider?.thinking?.supportsEffort }, supportsImage: provider ? provider.supportsImage !== false : true, slots: seedSlots(app, provider), fetched: [], fetching: false };
     render(true);
     window.PulseScroll?.top();
     editor.initial = editorFingerprint();
@@ -1380,7 +1385,7 @@
   function editorFingerprint() {
     const form = root.querySelector('.pv-editor');
     if (!editor || !form) return '';
-    return JSON.stringify([Object.fromEntries(new FormData(form)), editor.upstream, editor.keyField, editor.desktopMode, editor.contextWindow, editor.codexContextWindow, editor.codexAutoCompact, editor.thinking, editor.slots, editor.icon, editor.avatar, editor.pool]);
+    return JSON.stringify([Object.fromEntries(new FormData(form)), editor.upstream, editor.keyField, editor.desktopMode, editor.contextWindow, editor.codexContextWindow, editor.codexAutoCompact, editor.thinking, editor.supportsImage, editor.slots, editor.icon, editor.avatar, editor.pool]);
   }
   function closeDrawer(force = false) {
     if (pending) return;
@@ -1543,7 +1548,7 @@
       const envOverrides = parseJson('envOverrides'); const requestHeaders = parseJson('requestHeaders'); const requestBody = parseJson('requestBody');
       if (!envOverrides || !requestHeaders || !requestBody) return;
       if (editor.slots[0] && data.model) editor.slots[0].model = data.model;
-      const input = { app, name: data.name, baseUrl: data.baseUrl, apiKey: data.apiKey, model: data.model, notes: data.notes, upstream: editor.upstream, apiKeyField: editor.keyField, slots: editor.slots, desktopMode: editor.desktopMode, contextWindow: editor.contextWindow, ...(app === 'codex' ? { codexContextWindow: editor.codexContextWindow, codexAutoCompact: editor.codexAutoCompact } : {}), thinking: editor.thinking, websiteUrl: data.websiteUrl, category: data.category, icon: editor.icon, avatar: editor.avatar, iconColor: provider?.iconColor || '', endpointAutoSelect: data.endpointAutoSelect === 'on', commonConfigEnabled: data.commonConfigEnabled === 'on', isFullUrl: data.isFullUrl === 'on', promptCacheKey: data.promptCacheKey, promptCacheRouting: data.promptCacheRouting, codexFastMode: data.codexFastMode === 'on', dailyLimitUsd: data.dailyLimitUsd, monthlyLimitUsd: data.monthlyLimitUsd, envOverrides, requestHeaders, requestBody, ...(provider ? { id: provider.id, keepKey: !data.apiKey } : {}) };
+      const input = { app, name: data.name, baseUrl: data.baseUrl, apiKey: data.apiKey, model: data.model, notes: data.notes, upstream: editor.upstream, apiKeyField: editor.keyField, slots: editor.slots, desktopMode: editor.desktopMode, contextWindow: editor.contextWindow, ...(app === 'codex' ? { codexContextWindow: editor.codexContextWindow, codexAutoCompact: editor.codexAutoCompact } : {}), thinking: editor.thinking, supportsImage: editor.supportsImage, websiteUrl: data.websiteUrl, category: data.category, icon: editor.icon, avatar: editor.avatar, iconColor: provider?.iconColor || '', endpointAutoSelect: data.endpointAutoSelect === 'on', commonConfigEnabled: data.commonConfigEnabled === 'on', isFullUrl: data.isFullUrl === 'on', promptCacheKey: data.promptCacheKey, promptCacheRouting: data.promptCacheRouting, codexFastMode: data.codexFastMode === 'on', dailyLimitUsd: data.dailyLimitUsd, monthlyLimitUsd: data.monthlyLimitUsd, envOverrides, requestHeaders, requestBody, ...(provider ? { id: provider.id, keepKey: !data.apiKey } : {}) };
       saving = true;
       const draft = editor;
       try {

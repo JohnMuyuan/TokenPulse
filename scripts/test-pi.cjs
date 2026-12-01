@@ -106,11 +106,35 @@ async function runPi(cli) {
       await sw.activateProvider(id);
       const p = read(modelsFile).providers.tokenpulse_route;
       assert.equal(p.api, api); assert.equal(p.models[0].id, 'fake-model'); assert.equal(p.apiKey, 'sk-fake-pi-only');
+      assert.deepEqual(p.models[0].input, ['text', 'image'], '默认写入 text + image 声明，支持识图');
       assert.equal(read(settingsFile).defaultProvider, 'tokenpulse_route'); assert.equal(read(settingsFile).theme, 'dark');
       assert.equal(read(modelsFile).providers.original.apiKey, 'fake-original-key'); assert.deepEqual(read(path.join(pi, 'auth.json')), auth);
       assert.equal(sw.agentView().providers.find(p => p.id === id).cross, false);
+      assert.equal(sw.agentView().providers.find(p => p.id === id).supportsImage, true);
     }
-    pass('all three APIs switch directly, preserve other providers/settings/auth, and appear active');
+    pass('all three APIs switch directly, declare image input by default, preserve other providers/settings/auth, and appear active');
+    // 显式关闭 supportsImage 时写入 ["text"]；重新开启后恢复 ["text", "image"]
+    sw.saveProvider({ id: ids['openai-chat'], app: 'pi', name: 'Fake pi text-only', baseUrl: `http://127.0.0.1:${port}/v1`, keepKey: true, model: 'fake-model', upstream: 'openai-chat', contextWindow: 64000, supportsImage: false });
+    await sw.activateProvider(ids['openai-chat']);
+    assert.deepEqual(read(modelsFile).providers.tokenpulse_route.models[0].input, ['text'], '显式关闭 supportsImage 时只写 text');
+    assert.equal(sw.agentView().providers.find(p => p.id === ids['openai-chat']).supportsImage, false);
+    sw.saveProvider({ id: ids['openai-chat'], app: 'pi', name: 'Fake pi openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, keepKey: true, model: 'fake-model', upstream: 'openai-chat', contextWindow: 64000, supportsImage: true });
+    assert.deepEqual(read(modelsFile).providers.tokenpulse_route.models[0].input, ['text', 'image'], '当前供应商打开 supportsImage 后同步写回 models.json');
+    // 模拟旧版 v0.4.10 写死 ["text"] 的遗留 models.json → repairAgentConfigs 自动补齐 ["text", "image"]
+    {
+      const legacy = read(modelsFile);
+      legacy.providers.tokenpulse_route.models[0].input = ['text'];
+      write(modelsFile, legacy);
+      // 同步 owned 快照模拟就是旧版 TokenPulse 自己写出来的状态
+      const storePath = path.join(process.env.TOKENPULSE_DATA_DIR, 'agent-switch.json');
+      const rawStore = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+      rawStore.owned.pi[modelsFile] = fs.readFileSync(modelsFile, 'utf8');
+      fs.writeFileSync(storePath, JSON.stringify(rawStore));
+      const fixed = sw.repairAgentConfigs();
+      assert.ok(fixed.some(item => item.includes('pi')), 'repairAgentConfigs 自动修复旧版 pi 缺失图片声明');
+      assert.deepEqual(read(modelsFile).providers.tokenpulse_route.models[0].input, ['text', 'image']);
+    }
+    pass('supportsImage toggle and legacy ["text"] startup auto-repair work safely');
     if (process.env.TOKENPULSE_TEST_PI_CLI) {
       for (const protocol of ['openai-chat', 'anthropic', 'openai-responses']) {
         await sw.activateProvider(ids[protocol]);
@@ -122,12 +146,26 @@ async function runPi(cli) {
     await sw.activateProvider(ids['anthropic']);
     await sw.setAppProxy('pi', true);
     assert.equal(read(modelsFile).providers.tokenpulse_route.api, 'openai-completions');
+    assert.deepEqual(read(modelsFile).providers.tokenpulse_route.models[0].input, ['text', 'image'], '本地路由模式同样保留 image 输入声明');
     const base = read(modelsFile).providers.tokenpulse_route.baseUrl;
     assert.ok(base.startsWith('http://127.0.0.1:'));
     if (process.env.TOKENPULSE_TEST_PI_CLI) assert.match(await runPi(process.env.TOKENPULSE_TEST_PI_CLI), /pi test ok/);
     else {
-      const response = await fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer PROXY_MANAGED' }, body: JSON.stringify({ model: 'fake-model', stream: true, messages: [{ role: 'user', content: 'test only' }] }) });
+      const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const response = await fetch(base + '/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer PROXY_MANAGED' },
+        body: JSON.stringify({
+          model: 'fake-model', stream: true,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'describe image' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,' + tinyPng } }] }],
+        }),
+      });
       assert.equal(response.status, 200); assert.match(await response.text(), /pi test ok/);
+      const sentContent = received.at(-1).body.messages[0].content;
+      assert.deepEqual(sentContent, [
+        { type: 'text', text: 'describe image' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: tinyPng } },
+      ], 'pi 本地路由 Chat -> Anthropic 跨协议转换完整保留图片');
     }
     assert.equal(received.at(-1).path, '/v1/messages'); assert.equal(received.at(-1).auth, 'sk-fake-pi-only');
     const prefs = read(settingsFile); prefs.theme = 'light'; write(settingsFile, prefs);
