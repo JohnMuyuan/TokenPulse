@@ -351,7 +351,7 @@ function renderOfficialAccounts(statuses = []) {
   }));
 }
 
-/** Google Antigravity 的多账号管理卡片（独立挂载在 #antigravity-accounts，保持 #official-accounts 仅放三家 CLI）。 */
+/** Google Antigravity 的多账号管理与一键切换卡片（独立挂载在 #antigravity-accounts，保持 #official-accounts 仅放三家 CLI）。 */
 function renderAgyAccounts(agyStatus) {
   const host = $('antigravity-accounts');
   if (!host) return;
@@ -360,12 +360,10 @@ function renderAgyAccounts(agyStatus) {
   const liveById = new Map((liveState?.accounts || []).map(item => [item.id, item]));
   const visible = (agyStatus.accounts || []).filter(account => !account.hidden);
   const visibleCount = visible.length;
-  const poolIds = new Set(visible.map(a => liveById.get(a.id)?.familyGroupId || a.id));
-  const hasFamily = poolIds.size < visibleCount || visible.some(a => liveById.get(a.id)?.familyShared);
   const poolSummary = visibleCount > 1
     ? el('span', {
         class: 'oauth-pool-summary',
-        text: hasFamily ? `${visibleCount} 个账号 · ${poolIds.size} 份额度池（家庭组自动防偏移）` : `${visibleCount} 个账号 · 独立直连查询`,
+        text: `${visibleCount} 个已保存账号 · 仅查本机运行中账号额度`,
       })
     : null;
   const add = el('button', {
@@ -391,7 +389,7 @@ function renderAgyAccounts(agyStatus) {
     const liveGroups = (liveLast?.groups || []).filter(g => !(g?.resetAt && Date.parse(g.resetAt) <= Date.now()) || (g?.week && !(g.week.resetAt && Date.parse(g.week.resetAt) <= Date.now())));
     let quotaText = '';
     let exhausted = false;
-    if (!account.hidden && liveLast?.ok && liveGroups.length) {
+    if (!account.hidden && account.inLocal && liveLast?.ok && liveGroups.length) {
       const minLeft = Math.min(...liveGroups.map(g => {
         const u5 = g.resetAt && Date.parse(g.resetAt) <= Date.now() ? 0 : (g.used || 0);
         const uw = g.week && !(g.week.resetAt && Date.parse(g.week.resetAt) <= Date.now()) ? (g.week.used || 0) : 0;
@@ -400,19 +398,21 @@ function renderAgyAccounts(agyStatus) {
       exhausted = minLeft <= 0;
       quotaText = [tierText, exhausted ? '额度已用完' : `剩余 ${minLeft.toFixed(1)}%`].filter(Boolean).join(' · ');
       if (live.familyShared) quotaText += ' · 家庭组共享';
+    } else if (!account.hidden && account.inLocal) {
+      quotaText = [tierText, agyStatus.running ? '本机运行中' : 'Antigravity 未运行'].filter(Boolean).join(' · ');
     } else if (!account.hidden) {
-      quotaText = [tierText, '暂无额度数据'].filter(Boolean).join(' · ');
+      quotaText = '切换登录后读取额度';
     }
+    const canSwitch = Boolean(account.canSwitch ?? (account.autoRenew && !account.needsLogin));
     const stateText = account.hidden ? '已隐藏'
-      : account.needsLogin ? '需重新登录'
-      : account.waitLocal ? '等本机登录'
-      : !account.usable ? (account.autoRenew ? '等待自动续期' : '凭据已过期')
-      : account.inLocal && account.cloudAuth ? '本机当前 + 已保存'
-      : account.inLocal ? '本机当前登录' : '本软件已保存';
+      : account.needsLogin ? '需重新授权'
+      : account.inLocal && canSwitch ? '本机当前 · 已授权'
+      : account.inLocal ? '本机当前登录'
+      : canSwitch ? '可一键切换' : '仅登记本机';
     const stateTitle = account.hidden ? ''
       : account.needsLogin ? 'Google 拒绝了续期，请点「重新授权」' + (account.renewError ? `（${account.renewError}）` : '')
-      : account.waitLocal ? '只登记了本机 Antigravity 的登录，未保存独立凭据；点「重新授权」后关着 Antigravity 也能直连查询额度。'
-      : account.renewError ? `上次续期没成功，会继续重试（${account.renewError}）`
+      : !canSwitch ? '只登记了本机身份，未保存独立 OAuth 凭据；点「重新授权」后即可一键切换登录。'
+      : account.renewError ? `上次续期没成功，切换时会自动重试（${account.renewError}）`
       : '';
     const tool = (action, iconName, label, extra = {}) => el('button', {
       type: 'button',
@@ -426,7 +426,7 @@ function renderAgyAccounts(agyStatus) {
     }, [icon(iconName)]);
     const actions = account.hidden
       ? [
-          el('button', { type: 'button', class: 'btn oauth-restore', 'data-account-action': 'restore', 'data-account-kind': 'antigravity', 'data-account-id': account.id, title: '重新查询并显示这个账号的额度' }, [icon('restore'), '恢复']),
+          el('button', { type: 'button', class: 'btn oauth-restore', 'data-account-action': 'restore', 'data-account-kind': 'antigravity', 'data-account-id': account.id, title: '恢复在账号列表中的显示' }, [icon('restore'), '恢复']),
           tool('reauthorize', 'refresh', '重新授权'),
           tool('purge', 'trash', '完全删除 TokenPulse 记录'),
         ]
@@ -457,11 +457,10 @@ function renderAgyAccounts(agyStatus) {
         account.alias && email ? el('small', { class: 'oauth-account-email', text: email, title: email, translate: 'no' }) : null,
         quotaText ? el('small', { class: 'oauth-account-quota' + (exhausted ? ' exhausted' : ''), text: quotaText }) : null,
       ]),
-      account.autoRenew && !account.hidden ? el('span', { class: 'oauth-renew', text: '自动续期', title: '在过期前自动续期，关着 Antigravity 也能直连查询额度' }) : null,
       shareSelect,
-      el('span', { class: 'oauth-card-state' + (account.hidden ? '' : account.usable ? ' ok' : ' warn'), text: stateText, ...(stateTitle ? { title: stateTitle } : {}) }),
+      el('span', { class: 'oauth-card-state' + (account.hidden ? '' : (account.inLocal || canSwitch) ? ' ok' : ' warn'), text: stateText, ...(stateTitle ? { title: stateTitle } : {}) }),
       !account.hidden && !account.inLocal
-        ? (account.cloudAuth && account.autoRenew
+        ? (canSwitch
             ? el('button', {
                 type: 'button',
                 class: 'btn oauth-switch',
@@ -484,8 +483,8 @@ function renderAgyAccounts(agyStatus) {
     ]);
   });
   const emptyText = agyStatus.running
-    ? '当前按零配置读取本机开着的 Antigravity；点「添加账号」可登录多个 Google 账号，关着客户端也能同时查看额度，并自动识别家庭组共享池。'
-    : '点「添加账号」在浏览器里登录 Google 账号后，即使不打开 Antigravity 也能自动续期并查看多个账号的额度。';
+    ? '额度仅读取本机运行中的 Antigravity；点「添加账号」可保存多个 Google 账号，方便一键切换本机登录并按账号区分历史用量。'
+    : '点「添加账号」在浏览器里登录多个 Google 账号后，可一键切换本机 Antigravity 登录；打开 Antigravity 后会自动读取当前账号额度。';
   host.replaceChildren(el('div', { class: 'oauth-card', 'data-agy-oauth-card': '' }, [
     el('div', { class: 'oauth-card-head' }, [avatar('antigravity'), el('span', { class: 'oauth-card-title', text: 'Antigravity' }), poolSummary, add]),
     rows.length ? el('div', { class: 'oauth-account-list', 'data-kind': 'antigravity' }, rows) : el('p', { class: 'oauth-empty', text: emptyText }),
@@ -2240,7 +2239,7 @@ function renderQuota() {
   if (!layoutEdit) {
     const agyTabs = window.AntigravityQuota?.tabs() || [];
     const keys = orderQuotaTabs([...slots.map(slot => ({ key: slot.key, kind: slot.kind })), ...[...agyTabs, ...(window.DeepSeekBalance?.tabs() || []), ...(window.PoolQuota?.tabs() || [])].map(tab => ({ key: tab.key, kind: tab.kind }))]).map(item => item.key);
-    const selected = keys.includes(state.account) ? state.account : slots.find(item => item.kind === state.account)?.key || (state.account === 'antigravity' ? agyTabs[0]?.key : undefined);
+    const selected = keys.includes(state.account) ? state.account : slots.find(item => item.kind === state.account)?.key || ((state.account === 'antigravity' || String(state.account).startsWith('antigravity:')) ? agyTabs[0]?.key : undefined);
     const open = keys.filter(key => !tabHidden(key));
     if (selected && tabHidden(selected) && open.length) state.account = open[0];
   }
@@ -3870,38 +3869,349 @@ function prefRow(row, prefs) {
   const options = row.options.some(option => option.value === value) || !row.custom ? row.options : [...row.options, { value, label: row.custom(value), hint: '当前自定义值' }];
   return settingRow(row.title, row.hint, optionSelect({ id: 'pref-' + row.key, label: row.title, value, options, onChange: next => savePref(row.key, next) }), tipOpt);
 }
-/* ---------------- 软件更新（关于页） ---------------- */
+/* ---------------- 软件更新（关于页 + 应用内更新弹窗） ---------------- */
 
 const RELEASES_URL = 'https://github.com/JohnMuyuan/TokenPulse/releases/latest';
 let updateInfo = null;
+let snoozedUpdateVersion = '';
+let pendingUpdatePrompt = false;
+let pendingUpdateTimer = 0;
+let lastModalNotesSig = '';
+
+/** 把单行 Markdown（反引号代码、**加粗**、[链接](https://...)）安全转为纯 DOM 节点，绝不走 innerHTML。 */
+function renderInlineMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > lastIdx) frag.append(document.createTextNode(text.slice(lastIdx, m.index)));
+    const token = m[0];
+    if (token.startsWith('`')) {
+      frag.append(el('code', { class: 'update-md-code', translate: 'no', text: token.slice(1, -1) }));
+    } else if (token.startsWith('**')) {
+      frag.append(el('strong', { text: token.slice(2, -2) }));
+    } else if (m[2] && m[3]) {
+      frag.append(el('a', { class: 'update-md-link', href: m[3], target: '_blank', rel: 'noreferrer', text: m[2] }));
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < text.length) frag.append(document.createTextNode(text.slice(lastIdx)));
+  return frag;
+}
+
+/** 安全渲染 GitHub Release Markdown 正文为 DOM 结构（支持标题、多级无序列表与段落）。 */
+function renderUpdateMarkdown(body) {
+  const frag = document.createDocumentFragment();
+  const lines = String(body || '').replace(/\r\n?/g, '\n').split('\n');
+  let listNode = null;
+  const flushList = () => { if (listNode) { frag.append(listNode); listNode = null; } };
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) { flushList(); continue; }
+    const heading = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (heading) {
+      flushList();
+      frag.append(el('h3', { class: 'update-md-h' }, [renderInlineMarkdown(heading[1].trim())]));
+      continue;
+    }
+    const bullet = rawLine.match(/^(\s*)(?:[-*•]|\d+\.)\s+(.+)$/);
+    if (bullet) {
+      if (!listNode) listNode = el('ul', { class: 'update-md-list' });
+      const isSub = bullet[1].length >= 2;
+      listNode.append(el('li', isSub ? { class: 'is-sub' } : {}, [renderInlineMarkdown(bullet[2].trim())]));
+      continue;
+    }
+    flushList();
+    frag.append(el('p', { class: 'update-md-p' }, [renderInlineMarkdown(trimmed)]));
+  }
+  flushList();
+  return frag;
+}
+
+function formatReleaseDate(iso) {
+  const ms = Date.parse(iso || '');
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())}`;
+}
+
+function syncUpdateModal(info = updateInfo) {
+  const dialog = $('update-modal');
+  if (!dialog || !info || !info.version) return;
+  const cur = `v${info.currentVersion}`;
+  const next = `v${info.version}`;
+  const canInstall = info.canInstall !== false;
+  const notes = Array.isArray(info.releaseNotes) ? info.releaseNotes : [];
+  const count = notes.length || info.skippedCount || 0;
+
+  $('update-modal-title').textContent = `发现新版本 ${next}`;
+  $('update-modal-versions').textContent = `${cur} → ${next}`;
+  const countNode = $('update-modal-count');
+  if (count > 1) {
+    countNode.textContent = info.notesTruncated
+      ? `已合并最近 ${count} 个版本，更多见 GitHub`
+      : `共跨越 ${count} 个版本，已合并更新日志`;
+    countNode.hidden = false;
+  } else {
+    countNode.hidden = true;
+  }
+
+  const notesHost = $('update-modal-notes');
+  const notesSig = `${info.version}|${canInstall}|${Boolean(info.notesLoading)}|${Boolean(info.notesTruncated)}|${notes.map(n => `${n.version}:${(n.body || '').length}`).join(',')}`;
+  if (notesSig !== lastModalNotesSig) {
+    lastModalNotesSig = notesSig;
+    const blocks = [];
+    if (info.notesLoading && !notes.length) {
+      blocks.push(el('div', { class: 'update-notes-loading' }, [
+        el('span', { text: '正在从 GitHub 汇总跨版本更新日志…' }),
+      ]));
+    } else if (notes.length) {
+      for (const entry of notes) {
+        const releaseDate = formatReleaseDate(entry.publishedAt);
+        const url = entry.url || info.releaseUrl || RELEASES_URL;
+        const bodyNodes = entry.body
+          ? [renderUpdateMarkdown(entry.body)]
+          : [el('p', { class: 'update-md-p muted', text: '该版本未填写详细更新说明。' })];
+        blocks.push(el('section', { class: 'update-release-block', 'data-release-version': entry.version }, [
+          el('div', { class: 'update-release-head' }, [
+            el('div', { class: 'update-release-head-left' }, [
+              el('h2', { class: 'update-release-ver', translate: 'no', text: `v${entry.version}` }),
+              releaseDate ? el('span', { class: 'update-release-date', translate: 'no', text: releaseDate }) : null,
+            ]),
+            el('a', { class: 'update-release-link', href: url, target: '_blank', rel: 'noreferrer' }, [
+              el('span', { text: '发布页' }),
+              icon('external'),
+            ]),
+          ]),
+          ...bodyNodes,
+        ]));
+      }
+      if (info.notesTruncated) {
+        blocks.push(el('div', { class: 'update-notes-truncated' }, [
+          el('span', { text: '中间跨越的版本较多，以上为最近的合并记录。' }),
+          el('a', { class: 'text-btn', href: info.releaseUrl || RELEASES_URL, target: '_blank', rel: 'noreferrer' }, ['查看全部历史版本', icon('external')]),
+        ]));
+      }
+    } else {
+      blocks.push(el('div', { class: 'update-notes-fallback' }, [
+        el('span', { text: canInstall ? '未能加载详细更新日志，仍可直接点击下方「下载并更新」。' : '未能加载详细更新日志，请前往 GitHub 查看发布说明并下载。' }),
+        el('a', { class: 'text-btn', href: info.releaseUrl || RELEASES_URL, target: '_blank', rel: 'noreferrer' }, ['前往 GitHub 查看完整发布说明', icon('external')]),
+      ]));
+    }
+    notesHost.replaceChildren(...blocks);
+  }
+
+  const progressBox = $('update-modal-progress');
+  const actionBtn = $('update-modal-action');
+  const actionText = $('update-modal-action-text');
+  const actionIcon = actionBtn?.querySelector('use');
+  const dismissBtn = $('update-modal-dismiss');
+
+  if (canInstall && info.status === 'downloading') {
+    const pct = Math.max(0, Math.min(100, Number(info.progress ?? 0)));
+    progressBox.className = 'update-modal-progress';
+    progressBox.hidden = false;
+    progressBox.replaceChildren(
+      el('div', { class: 'update-modal-progress-head' }, [
+        el('span', { text: `正在下载 ${next}… 完成后将自动安装并重启` }),
+        el('strong', { class: 'num', translate: 'no', text: `${pct}%` }),
+      ]),
+      track(pct, false, '下载进度', 'five'),
+    );
+    actionBtn.disabled = true;
+    actionText.textContent = `正在下载 ${pct}%`;
+    actionIcon?.setAttribute('href', '#i-download');
+  } else if (canInstall && info.status === 'downloaded') {
+    progressBox.className = 'update-modal-progress';
+    progressBox.hidden = false;
+    progressBox.replaceChildren(
+      el('div', { class: 'update-modal-progress-head' }, [
+        el('span', { text: `${next} 已下载完成，点击即可立即安装并重启` }),
+        el('strong', { class: 'num', translate: 'no', text: '100%' }),
+      ]),
+      track(100, false, '下载进度', 'five'),
+    );
+    actionBtn.disabled = false;
+    actionText.textContent = '立即安装并重启';
+    actionIcon?.setAttribute('href', '#i-update');
+  } else if (canInstall && info.status === 'error') {
+    progressBox.className = 'update-modal-progress is-error';
+    progressBox.hidden = false;
+    progressBox.replaceChildren(
+      el('div', { class: 'update-modal-progress-head' }, [
+        el('span', { text: info.error || '下载失败，请重试' }),
+      ]),
+    );
+    actionBtn.disabled = false;
+    actionText.textContent = '重试下载';
+    actionIcon?.setAttribute('href', '#i-refresh');
+  } else {
+    progressBox.hidden = true;
+    progressBox.replaceChildren();
+    actionBtn.disabled = false;
+    if (canInstall) {
+      actionText.textContent = '下载并更新';
+      actionIcon?.setAttribute('href', '#i-download');
+    } else {
+      actionText.textContent = '前往 GitHub 下载';
+      actionIcon?.setAttribute('href', '#i-external');
+    }
+  }
+  if (dismissBtn) dismissBtn.disabled = Boolean(canInstall && info.status === 'downloading');
+}
+
+function shouldAutoPromptUpdate(info) {
+  if (!info || !info.version) return false;
+  if (info.updateMode === 'auto') return false;
+  if (info.status !== 'available' && info.status !== 'downloaded') return false;
+  if (info.dismissedVersion && info.dismissedVersion === info.version) return false;
+  if (snoozedUpdateVersion && snoozedUpdateVersion === info.version) return false;
+  return true;
+}
+
+function canShowUpdateModalNow() {
+  if (document.hidden) return false;
+  if (api.isDemo?.()) return false;
+  const boot = $('boot');
+  if (boot && !boot.classList.contains('done')) return false;
+  if ($('settings') && !$('settings').hidden) return false;
+  if ($('agy-switch-modal') && !$('agy-switch-modal').hidden) return false;
+  if ($('whatsnew')) return false;
+  if (window.PulseIntro?.active?.()) return false;
+  if ($('update-modal')?.open) return false;
+  return true;
+}
+
+function openUpdateModal(info = updateInfo) {
+  const dialog = $('update-modal');
+  if (!dialog || !info || !info.version) return false;
+  pendingUpdatePrompt = false;
+  if (pendingUpdateTimer) { clearTimeout(pendingUpdateTimer); pendingUpdateTimer = 0; }
+  syncUpdateModal(info);
+  if (!dialog.open) dialog.showModal();
+  return true;
+}
+window.openUpdateModal = openUpdateModal;
+
+function maybeShowPendingUpdateModal() {
+  if (!pendingUpdatePrompt) return;
+  if (!shouldAutoPromptUpdate(updateInfo)) {
+    pendingUpdatePrompt = false;
+    if (pendingUpdateTimer) { clearTimeout(pendingUpdateTimer); pendingUpdateTimer = 0; }
+    return;
+  }
+  if (canShowUpdateModalNow()) {
+    openUpdateModal(updateInfo);
+    return;
+  }
+  if (!pendingUpdateTimer) {
+    pendingUpdateTimer = setTimeout(() => {
+      pendingUpdateTimer = 0;
+      maybeShowPendingUpdateModal();
+    }, 800);
+  }
+}
+
+function snoozeCurrentUpdate() {
+  if (!updateInfo?.version) return;
+  snoozedUpdateVersion = updateInfo.version;
+  if (updateInfo.installAfterDownload) {
+    updateInfo = { ...updateInfo, installAfterDownload: false };
+    api.snoozeUpdate?.().catch(() => {});
+  }
+}
+$('update-modal')?.addEventListener('cancel', () => {
+  snoozeCurrentUpdate();
+});
+$('update-modal')?.addEventListener('close', () => {
+  const dialog = $('update-modal');
+  const reason = dialog.returnValue;
+  // 按现代 Dialog 规范每次关闭后清空 returnValue，避免 Esc 关闭读到上次残留值
+  dialog.returnValue = '';
+  if (reason !== 'dismiss') snoozeCurrentUpdate();
+});
+$('update-modal-close')?.addEventListener('click', () => {
+  snoozeCurrentUpdate();
+  const dialog = $('update-modal');
+  if (dialog?.open) dialog.close('later');
+});
+$('update-modal-later')?.addEventListener('click', () => {
+  snoozeCurrentUpdate();
+  const dialog = $('update-modal');
+  if (dialog?.open) dialog.close('later');
+});
+$('update-modal-dismiss')?.addEventListener('click', async () => {
+  const dialog = $('update-modal');
+  const ver = updateInfo?.version;
+  if (ver) {
+    snoozedUpdateVersion = ver;
+    try {
+      const next = await api.dismissUpdate?.(ver);
+      if (next) renderUpdate(next);
+    } catch { /* 忽略 */ }
+  }
+  if (dialog?.open) dialog.close('dismiss');
+});
+$('update-modal-action')?.addEventListener('click', async () => {
+  if (!updateInfo?.version) return;
+  if (updateInfo.canInstall === false) {
+    const url = updateInfo.releaseUrl || RELEASES_URL;
+    window.open(url, '_blank', 'noopener,noreferrer');
+    snoozedUpdateVersion = updateInfo.version;
+    const dialog = $('update-modal');
+    if (dialog?.open) dialog.close('external');
+    return;
+  }
+  if (updateInfo.status === 'downloaded') {
+    await api.installUpdate?.();
+    return;
+  }
+  try {
+    const next = await api.downloadAndInstallUpdate?.();
+    if (next) renderUpdate(next);
+  } catch { /* 错误状态由主进程推送 */ }
+});
+
 /** 更新状态卡片：一个图标 + 一句话 + 一行说明 + 进度 / 按钮。状态由主进程推送（updater.ts）。 */
 function renderUpdate(info = updateInfo) {
   updateInfo = info;
   if (!info) return;
-  const current = `v${info.currentVersion}`;
+  const canInstall = info.canInstall !== false;
+  const currentVer = `v${info.currentVersion}`;
   const next = info.version ? `v${info.version}` : '';
   const checked = info.checkedAt ? `上次检查 ${date(info.checkedAt)}` : '';
+  const mode = info.updateMode || (info.autoUpdate ? 'auto' : 'prompt');
   const view = {
-    unsupported: ['info', `当前版本 ${current}`, info.reason, 'muted'],
-    idle: ['update', `当前版本 ${current}`, info.autoUpdate ? '会在后台定期检查新版本' : '自动更新已关闭，可以手动检查', ''],
+    unsupported: ['info', `当前版本 ${currentVer}`, info.reason, 'muted'],
+    idle: ['update', `当前版本 ${currentVer}`, !canInstall ? (info.reason || '便携版：发现新版本会在软件内弹窗提醒') : mode === 'auto' ? '会在后台自动检查并下载新版本' : '会在后台定期检查新版本并弹窗提醒', ''],
     checking: ['update', '正在检查更新…', '连接 GitHub 发布页', 'busy'],
-    latest: ['check', `已是最新版本 ${current}`, checked, 'ok'],
-    available: ['download', `发现新版本 ${next}`, '自动更新已关闭，点「下载更新」获取', 'accent'],
+    latest: ['check', `已是最新版本 ${currentVer}`, checked, 'ok'],
+    available: ['download', `发现新版本 ${next}`, !canInstall ? '便携版请前往 GitHub 下载新版本' : '点「查看更新内容」预览更新日志，或直接「下载并更新」', 'accent'],
     downloading: ['download', `正在下载 ${next}`, `${info.progress ?? 0}% · 在后台进行，可以继续使用`, 'busy'],
-    downloaded: ['check', `新版本 ${next} 已下载`, info.autoUpdate ? '窗口收进托盘或最小化后会自动安装并重启，也可以现在就更新' : '点「立即重启并更新」完成安装', 'accent'],
+    downloaded: ['check', `新版本 ${next} 已下载`, mode === 'auto' ? '窗口收进托盘或最小化后会自动安装并重启，也可以现在就更新' : '点「立即重启并更新」完成安装', 'accent'],
     error: ['alert', '检查更新失败', info.error || '稍后会自动重试', 'warn']
-  }[info.status] || ['update', `当前版本 ${current}`, '', ''];
+  }[info.status] || ['update', `当前版本 ${currentVer}`, '', ''];
   const [iconName, title, sub, tone] = view;
   const actions = [];
   const action = (text, handler, primary = false, iconId) => {
-    const button = el('button', { class: 'btn' + (primary ? ' btn-accent' : '') }, [iconId ? icon(iconId) : null, text]);
-    button.addEventListener('click', async () => { button.disabled = true; try { renderUpdate(await handler()); } catch { /* 状态由主进程推送 */ } finally { button.disabled = false; } });
+    const button = el('button', { type: 'button', class: 'btn' + (primary ? ' btn-accent' : '') }, [iconId ? icon(iconId) : null, text]);
+    button.addEventListener('click', async () => { button.disabled = true; try { const res = await handler(); if (res) renderUpdate(res); } catch { /* 状态由主进程推送 */ } finally { button.disabled = false; } });
     return button;
   };
-  if (info.status === 'unsupported') actions.push(el('a', { class: 'btn', href: RELEASES_URL, target: '_blank', rel: 'noreferrer' }, [icon('external'), '前往 GitHub 下载']));
-  else if (info.status === 'downloaded') actions.push(action('立即重启并更新', () => api.installUpdate(), true, 'update'));
-  else if (info.status === 'available') actions.push(action('下载更新', () => api.downloadUpdate(), true, 'download'));
-  if (['idle', 'latest', 'error', 'available'].includes(info.status)) actions.push(action(info.status === 'error' ? '重试' : '检查更新', () => api.checkForUpdates(), false, 'refresh'));
+  if (info.status === 'unsupported') {
+    actions.push(el('a', { class: 'btn', href: RELEASES_URL, target: '_blank', rel: 'noreferrer' }, [icon('external'), '前往 GitHub 下载']));
+  } else if (info.status === 'downloaded' && canInstall) {
+    actions.push(action('立即重启并更新', () => api.installUpdate(), true, 'update'));
+  } else if (info.status === 'available') {
+    actions.push(action('查看更新内容', () => { closeModal('settings'); openUpdateModal(info); }, false, 'update'));
+    if (canInstall) actions.push(action('下载并更新', () => { closeModal('settings'); openUpdateModal(info); return api.downloadAndInstallUpdate(); }, true, 'download'));
+    else actions.push(el('a', { class: 'btn btn-accent', href: info.releaseUrl || RELEASES_URL, target: '_blank', rel: 'noreferrer' }, [icon('external'), '前往 GitHub 下载']));
+  }
+  if (['idle', 'latest', 'error', 'available'].includes(info.status)) {
+    actions.push(action(info.status === 'error' ? '重试' : '检查更新', () => api.checkForUpdates(), false, 'refresh'));
+  }
   $('update-card').className = `update-card ${tone}`.trim();
   // replaceChildren 会把 null 当成文字「null」渲染出来，先滤掉。只有「检查中」的刷新图标转圈，下载箭头转起来是倒的。
   $('update-card').replaceChildren(...[
@@ -3913,16 +4223,27 @@ function renderUpdate(info = updateInfo) {
     ]),
     actions.length ? el('div', { class: 'update-actions' }, actions) : null
   ].filter(Boolean));
-  // 不支持自动更新的版本（便携版 / 免安装版）不显示开关，免得误以为打开就能更新。
-  if (info.status === 'unsupported') { $('update-auto').replaceChildren(); return; }
-  if (!$('pref-autoUpdate')) {
-    $('update-auto').replaceChildren(settingRow('自动更新方式', '决定发现新版本后的更新策略', optionSelect({
-      id: 'pref-autoUpdate', label: '自动更新', value: info.autoUpdate,
+
+  // 同步正在打开的软件内更新弹窗，或按需触发自动弹窗（绝不发系统通知）
+  const modal = $('update-modal');
+  if (modal?.open) {
+    if (info.version) syncUpdateModal(info);
+    else modal.close('done');
+  } else if (shouldAutoPromptUpdate(info)) {
+    pendingUpdatePrompt = true;
+    maybeShowPendingUpdateModal();
+  }
+
+  // 不支持原地自动安装的版本（便携版 / 免安装版 / 开发模式）不显示静默自动更新开关。
+  if (!canInstall || info.status === 'unsupported') { $('update-auto').replaceChildren(); return; }
+  if (!$('pref-updateMode')) {
+    $('update-auto').replaceChildren(settingRow('更新方式', '决定发现新版本后的提醒与安装策略', optionSelect({
+      id: 'pref-updateMode', label: '更新方式', value: mode,
       options: [
-        { value: true, label: '自动更新（推荐）', hint: '后台下载，窗口收起时静默安装并重启' },
-        { value: false, label: '只提醒', hint: '发现新版本时在这里提示，由你决定何时安装' }
+        { value: 'prompt', label: '弹窗提醒（推荐）', hint: '发现新版本时在软件内弹窗展示更新日志，点「下载并更新」再安装' },
+        { value: 'auto', label: '后台静默更新', hint: '后台自动下载，窗口收进托盘或最小化时静默安装并重启' }
       ],
-      onChange: next => savePref('autoUpdate', next)
+      onChange: next => savePref('updateMode', next)
     })));
   }
 }
@@ -4782,6 +5103,7 @@ function openAgySwitchConfirm(info) {
   modal.hidden = false;
   $('agy-switch-confirm').focus();
 }
+window.openAgySwitchConfirm = openAgySwitchConfirm;
 function closeAgySwitchConfirm(restoreFocus = true) {
   const modal = $('agy-switch-modal');
   const trigger = pendingAgySwitch?.button;
@@ -4804,8 +5126,8 @@ $('antigravity-accounts')?.addEventListener('click', event => {
   if (button.dataset.accountAction === 'add') {
     disarmRemove();
     openOptionMenu(button, '添加 Antigravity 账号', [
-      { value: 'add-cli', label: '用本机 Antigravity 已登录的账号', hint: '不在 TokenPulse 里保存凭据：直接登记当前打开的 Antigravity 登录账号' },
-      { value: 'login', label: '登录一个新账号', hint: '在浏览器里完成 Google 授权，由 TokenPulse 保存凭据并自动续期；关着 Antigravity 也能查额度，可添加多个' },
+      { value: 'add-cli', label: '用本机 Antigravity 已登录的账号', hint: '不在 TokenPulse 里保存凭据：直接登记当前打开的 Antigravity 账号（用于区分历史用量）' },
+      { value: 'login', label: '登录一个新账号', hint: '在浏览器里完成 Google 授权，保存凭据用于一键切换本机 Antigravity 登录（可添加多个）' },
     ], null, value => runAccountAction(value, kind, id, button));
     return;
   }
@@ -4837,24 +5159,28 @@ async function runAccountAction(action, kind, id, button) {
   disarmRemove();
   const isPi = kind === 'pi' || String(id || '').startsWith('pi:');
   const isAgy = kind === 'antigravity' || String(id || '').startsWith('antigravity:');
+  const inSettings = !$('settings').hidden;
   const buttons = [
     ...$('official-accounts').querySelectorAll('button'),
     ...($('antigravity-accounts')?.querySelectorAll('button') || []),
     ...($('pi-accounts')?.querySelectorAll('button') || []),
+    ...(button && !inSettings ? [button] : []),
   ];
   const disabledBefore = new Set(buttons.filter(item => item.disabled));
   buttons.forEach(item => { item.disabled = true; });
-  $('prefs-status').textContent = action === 'pi-sync'
+  const pendingMsg = action === 'pi-sync'
     ? '正在同步 pi 账号…'
     : action === 'switch-cli'
     ? '正在切换 CLI 的登录…'
     : action === 'switch-agy'
-      ? (button?.dataset?.agyRunning === '1' ? '正在切换 Antigravity 登录并重启客户端…' : '正在切换 Antigravity 登录…')
+      ? ((button?.dataset?.agyRunning === '1' || window.AntigravityQuota?.state?.()?.running) ? '正在切换 Antigravity 登录并重启客户端…' : '正在切换 Antigravity 登录…')
       : action === 'login' || action === 'reauthorize'
         ? '已在浏览器打开授权页面，完成后会自动返回…'
         : action === 'add-cli'
           ? (isAgy ? '正在读取本机 Antigravity 的登录…' : '正在读取 CLI 的登录…')
           : '正在保存…';
+  $('prefs-status').textContent = pendingMsg;
+  if (!inSettings && action === 'switch-agy') showStatus(pendingMsg);
   try {
     if (isPi) {
       if (action === 'pi-sync') {
@@ -4868,7 +5194,8 @@ async function runAccountAction(action, kind, id, button) {
       if (action === 'switch-agy') {
         const result = await api.antigravityQuota.switchLocal(id);
         renderAgyAccounts(result.status);
-        settingsDone(result.message);
+        if (inSettings) settingsDone(result.message);
+        else { showStatus(result.message); toast(result.message, { kind: 'ok' }); }
         api.antigravityQuota.state().then(s => window.AntigravityQuota?.apply?.(s)).catch(() => {});
         api.refresh().then(render).catch(() => {});
       } else if (action === 'add-cli') {
@@ -4881,12 +5208,12 @@ async function runAccountAction(action, kind, id, button) {
         if (!result?.ok) throw new Error(result?.error || 'Google OAuth 登录失败');
         let latestStatus = result.status;
         try {
-          const fresh = await api.antigravityQuota.refresh();
+          const fresh = await api.antigravityQuota.state();
           window.AntigravityQuota?.apply?.(fresh);
           latestStatus = await api.antigravityQuota.accounts();
-        } catch { /* 登录已经成功，额度稍后再刷 */ }
+        } catch { /* 登录已经成功 */ }
         renderAgyAccounts(latestStatus);
-        settingsDone(action === 'reauthorize' ? '重新授权成功，Antigravity 凭据已更新并刷新额度' : '登录成功，已添加 Antigravity 账号并刷新额度');
+        settingsDone(action === 'reauthorize' ? '重新授权成功，Antigravity 凭据已更新' : '登录成功，已添加 Antigravity 账号（可用于一键切换）');
       } else {
         renderAgyAccounts(await api.antigravityQuota.manage(action, id));
         const fresh = await api.antigravityQuota.state();
@@ -4917,7 +5244,9 @@ async function runAccountAction(action, kind, id, button) {
       settingsDone(ACCOUNT_DONE[hiding ? 'hide' : action]);
     }
   } catch (error) {
-    $('prefs-status').textContent = cleanRemoteError(error, '账号操作失败，请重试');
+    const errText = cleanRemoteError(error, '账号操作失败，请重试');
+    $('prefs-status').textContent = errText;
+    if (!inSettings && action === 'switch-agy') { showStatus(errText, true); toast(errText, { kind: 'error' }); }
   } finally {
     // 列表重画过的话这些按钮已经不在了；没重画（出错）就恢复原来的可用状态
     for (const item of buttons) if (item.isConnected) item.disabled = disabledBefore.has(item);
@@ -4942,6 +5271,7 @@ $('data-trim-cache')?.addEventListener('click', async () => {
   }
 });
 document.addEventListener('keydown', event => {
+  if ($('update-modal')?.open) return;
   if (event.key === 'Escape' && layoutEdit && !menuOwner && $('settings').hidden && $('range-popover').hidden) {
     event.preventDefault();
     setLayoutEdit(false);
@@ -4971,7 +5301,10 @@ document.addEventListener('keydown', event => {
 });
 watchChartHost($('daily-chart'), () => syncDailyChartWidth(false));
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) requestAnimationFrame(() => syncDailyChartWidth(false));
+  if (!document.hidden) {
+    requestAnimationFrame(() => syncDailyChartWidth(false));
+    maybeShowPendingUpdateModal();
+  }
 });
 window.addEventListener('resize', () => { moveIndicator(); syncSegs(); layoutAccountTabBar(); closeOptionMenu(); syncDailyChartWidth(false); });
 /*
@@ -5033,9 +5366,11 @@ api.onWindowAway?.(away => {
   } else {
     if (state.page === 'sessions') window.PulseSessions?.show?.();
     requestAnimationFrame(() => syncDailyChartWidth(false));
+    maybeShowPendingUpdateModal();
   }
 });
 api.snapshot().then(receive).catch(() => { bootFailed(); showStatus('本地数据读取失败，请点击刷新重试。', true); });
+loadUpdateState();
 hydrateInlineTips(document);
 
 function updateRelativeTimes() {

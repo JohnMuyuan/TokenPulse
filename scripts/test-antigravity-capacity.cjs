@@ -199,19 +199,26 @@ try {
   const qMulti = new mod.AntigravityQuota({ now: () => famNow, fetcher: async () => null });
   qMulti.recentRows = () => [];
   const multiState = qMulti.state();
-  assert.equal(multiState.multiAccount, true);
-  assert.equal(multiState.accounts.length, 3);
-  const stA = multiState.accounts.find((a) => a.id === idFamA);
-  const stB = multiState.accounts.find((a) => a.id === idFamB);
-  const stW = multiState.accounts.find((a) => a.id === idWork);
+  assert.equal(multiState.multiAccount, false, '仅展示当前本机活跃的单个账号');
+  assert.equal(multiState.accounts.length, 1);
+  assert.equal(multiState.switchAccounts.length, 3);
+  const stA = multiState.accounts[0];
+  assert.equal(stA.id, idFamA);
   assert.equal(stA.familyShared, true, '家庭号 A 自动识别为共享池');
-  assert.equal(stB.familyShared, true, '家庭号 B 自动识别为共享池');
-  assert.equal(stA.familyGroupId, stB.familyGroupId, '两个家庭号归入同一个 familyGroupId');
   assert.deepEqual(stA.familyPeers, ['member-b']);
+  qMulti.onAccountSwitched('member-b@family.test', false);
+  const stB = qMulti.state().accounts[0];
+  assert.equal(stB.id, idFamB);
+  assert.equal(stB.familyShared, true, '切到家庭号 B 时仍识别为同一共享池');
+  assert.equal(stA.familyGroupId, stB.familyGroupId, '两个家庭号归入同一个 familyGroupId');
   assert.deepEqual(stB.familyPeers, ['member-a']);
+  qMulti.onAccountSwitched('engineer@work.test', false);
+  const stW = qMulti.state().accounts[0];
+  assert.equal(stW.id, idWork);
   assert.equal(stW.familyShared, false, '独立工作号不会被误判进家庭组');
   assert.equal(stW.familyGroupId, undefined);
-  pass('multi-account detectFamilyLinks links shared family accounts while keeping independent accounts separate');
+  qMulti.stop();
+  pass('detectFamilyLinks links shared family accounts across preserved snapshots while showing only the active local account');
 
   // 7. 误归属历史自动追回与非破坏性混组清洗（即使先添加了别的账号、原本地账号后补登记，也不丢失老采样和套餐等级）
   const repairRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-agy-repair-'));
@@ -254,14 +261,19 @@ try {
     }));
     const qRepaired = new mod.AntigravityQuota({ now: () => now, fetcher: async () => null });
     const repairedState = qRepaired.state();
-    const altState = repairedState.accounts.find((a) => a.id === idAlt);
-    const origState = repairedState.accounts.find((a) => a.id === idOrig);
-    assert.equal(altState.history.length, 0, '先加的副号不再占位原本机账号的老历史采样');
+    assert.equal(repairedState.accounts.length, 1);
+    const origState = repairedState.accounts[0];
+    assert.equal(origState.id, idOrig);
     assert.equal(origState.history.length, 2, '原本机账号完整找回迁移前的历史采样');
     assert.equal(origState.last.tier, 'Google AI Ultra', '混组清洗后不抹除套餐等级');
     assert.equal(origState.last.plan, 'Ultra');
     assert.equal(origState.last.groups.length, 1);
     assert.equal(origState.last.groups[0].models.some((m) => /Gemini/i.test(m)), false, '残余混组中的跨池 Gemini 已剔除，保留干净的 Claude/GPT 组');
+    qRepaired.onAccountSwitched('alt@example.com', false);
+    const altState = qRepaired.state().accounts[0];
+    assert.equal(altState.id, idAlt);
+    assert.equal(altState.history.length, 0, '先加的副号不再占位原本机账号的老历史采样');
+    qRepaired.stop();
     pass('reconcileLegacyHistory restores pre-migration history to original local account without wiping tier/plan');
   } finally {
     process.env.TOKENPULSE_DATA_DIR = prevDataDir;

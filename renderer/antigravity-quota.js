@@ -33,6 +33,7 @@
   let capWindow = 'five';
   let capMetric = 'tokens';
   let detailResizeObs = null;
+  let cleanupQuickSwitch = null;
   const tierExpanded = new Map();
   const studyExpanded = new Map();
   const EFFORT_ORDER = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
@@ -40,16 +41,9 @@
   const demo = () => Boolean(window.tokenpulse?.isDemo?.());
   const visible = () => Boolean(quota?.installed) && !demo();
   const accountsList = () => Array.isArray(quota?.accounts) ? quota.accounts : [];
-  const resolveAccount = preferred => {
-    const list = accountsList();
-    if (!list.length) return null;
-    if (preferred && preferred !== KEY) {
-      const hit = list.find(item => item.id === preferred);
-      if (hit) return hit;
-    }
-    return list.find(item => item.id === activeId) || list[0];
-  };
-  const curAcc = () => resolveAccount(activeId);
+  const switchAccountsList = () => Array.isArray(quota?.switchAccounts) ? quota.switchAccounts : [];
+  const resolveAccount = () => accountsList()[0] || null;
+  const curAcc = () => resolveAccount();
   const last = (acc = curAcc()) => acc ? acc.last : quota?.last;
   const insight = (acc = curAcc()) => acc ? (acc.insight || null) : (quota?.insight || null);
   const historyOf = (acc = curAcc()) => acc ? (acc.history || []) : (quota?.history || []);
@@ -141,20 +135,12 @@
     if (!at) return '还没查询过';
     return `${date(at)} ${last(acc)?.ok ? '更新' : '查询失败'}`;
   };
-  /** 关着、查询失败、过期、待重新授权：说清楚现在看到的是什么。 */
+  /** 关着、查询失败、过期：说清楚现在看到的是什么（额度仅读取本机运行中的 Antigravity）。 */
   function notes(acc = curAcc()) {
     const out = [];
-    if (acc) {
-      if (acc.needsLogin) out.push('这个账号的授权已经失效，请在「设置 → 官方账号」里点「重新授权」。');
-      else if (acc.waitLocal && !acc.inLocal) out.push(last(acc)?.at ? '这个账号只登记了本机登录，现在 Antigravity 登录的不是它（或没有打开），下面是上次查到的额度。在「设置 → 官方账号」里重新授权后，关着 Antigravity 也能自动查。' : '这个账号只登记了本机登录，请打开 Antigravity 切到它，或在「设置 → 官方账号」里点「重新授权」保存独立凭据。');
-      else if (!acc.cloudAuth && !quota?.running) out.push(last(acc)?.at ? 'Antigravity 现在没有开着，下面是最后一次查到的额度。打开 Antigravity 后会自动更新。' : '打开 Antigravity 后才能查到额度：额度只能问本机开着的 Antigravity。');
-      else if (last(acc) && !last(acc).ok) out.push([last(acc).error || '查询失败', '下面是之前查到的额度。']);
-      else if (last(acc)?.ok && stale(acc)) out.push('超过 15 分钟没有查到新的额度，数字可能已经变了。');
-      return out;
-    }
-    if (!quota?.running) out.push(last()?.at ? 'Antigravity 现在没有开着，下面是最后一次查到的额度。打开 Antigravity 后会自动更新。' : '打开 Antigravity 后才能查到额度：额度只能问本机开着的 Antigravity。');
-    else if (last() && !last().ok) out.push([last().error || '查询失败', '下面是之前查到的额度。']);
-    else if (last()?.ok && stale()) out.push('超过 15 分钟没有查到新的额度，数字可能已经变了。');
+    if (!quota?.running) out.push(last(acc)?.at ? 'Antigravity 现在没有开着，下面是最后一次查到的额度。打开 Antigravity 后会自动更新。' : '打开 Antigravity 后才能查到额度：额度仅读取本机运行中的 Antigravity。');
+    else if (last(acc) && !last(acc).ok) out.push([last(acc).error || '查询失败', '下面是之前查到的额度。']);
+    else if (last(acc)?.ok && stale(acc)) out.push('超过 15 分钟没有查到新的额度，数字可能已经变了。');
     return out;
   }
   const refresh = async targetId => {
@@ -248,12 +234,13 @@
     };
   }
 
-  /** 给请求记录列表估算单次请求占所属分组 5 小时 / 周额度的比例。 */
+  /** 给请求记录列表估算单次请求占所属分组 5 小时 / 周额度的比例（仅针对当前活跃账号，绝不拿当前号容量去套历史别的账号）。 */
   function quotaShare(row) {
     if (!row || row.source !== 'Antigravity' || !(row.tokens > 0)) return null;
     const rowAccId = row.account?.id || row.accountId;
-    const matchedAcc = rowAccId ? accountsList().find(a => a.id === rowAccId) : null;
-    const gList = (matchedAcc?.insight || insight())?.groups || [];
+    const active = curAcc();
+    if (rowAccId && active?.id && rowAccId !== active.id) return null;
+    const gList = (active?.insight || insight())?.groups || [];
     const model = String(row.model || row.requested || '').toLowerCase();
     const g = gList.find(item => item.items?.some(m => m.model === model || model.startsWith(m.model + '-')) || (/gemini|orchestrator/i.test(model) && item.models.some(m => /gemini|orchestrator/i.test(m))) || (/claude|gpt/i.test(model) && item.models.some(m => /claude|gpt/i.test(m))));
     if (!g) return null;
@@ -264,7 +251,7 @@
     return five || week ? { five, week } : null;
   }
 
-  /** 给用量明细「按额度占用排序」提供当前各分组窗口容量提示。 */
+  /** 给用量明细「按额度占用排序」提供当前活跃账号各分组窗口容量提示。 */
   function quotaWindows() {
     if (!visible()) return [];
     const out = [];
@@ -284,35 +271,30 @@
         });
       }
     };
-    const list = accountsList();
-    if (list.length) {
-      for (const acc of list) pushFrom(acc.id, acc.insight);
-    } else {
-      pushFrom('antigravity', insight());
-    }
+    const active = curAcc();
+    if (active) pushFrom(active.id, active.insight);
+    else pushFrom('antigravity', insight());
     return out;
   }
 
-  /* ---------------- 额度详情顶上的标签 ---------------- */
+  /* ---------------- 额度详情顶上的标签（单账号当前运行模式） ---------------- */
 
   function tabs() {
     if (!visible()) return [];
-    const list = accountsList();
-    if (!list.length) {
+    const acc = curAcc();
+    if (!acc) {
       return [{ key: KEY, kind: KEY, who: planText(null), title: planText(null) || 'Google Antigravity' }];
     }
-    return list.map(acc => {
-      const dn = displayNameOf(acc);
-      const plan = planText(acc);
-      const who = [dn, list.length === 1 ? plan : ''].filter(Boolean).join(' · ') || plan;
-      return {
-        key: acc.id,
-        kind: KEY,
-        who,
-        familyShared: Boolean(acc.familyShared),
-        title: [acc.accountHint || dn, plan, acc.familyShared ? '家庭组共享额度' : ''].filter(Boolean).join(' · ') || 'Google Antigravity',
-      };
-    });
+    const dn = displayNameOf(acc);
+    const plan = planText(acc);
+    const who = [dn, plan].filter(Boolean).join(' · ') || plan;
+    return [{
+      key: KEY,
+      kind: KEY,
+      who,
+      familyShared: Boolean(acc.familyShared),
+      title: [acc.accountHint || dn, plan, acc.familyShared ? '家庭组共享额度' : ''].filter(Boolean).join(' · ') || 'Google Antigravity',
+    }];
   }
   function tabButton(tab) {
     return el('button', { type: 'button', 'data-account': tab.key || KEY, 'data-kind': KEY, 'data-antigravity': '', title: tab.title }, [
@@ -366,7 +348,7 @@
     const gInsight = groupInsightOf(group);
     const fiveShared = gInsight?.five?.shared || null;
     const weekShared = gInsight?.week?.shared || null;
-    const staleHint = curAcc()?.cloudAuth ? '数据不是最新的，点右上角「刷新」后再判断' : '数据不是最新的，打开 Antigravity 后再判断';
+    const staleHint = '数据不是最新的，打开 Antigravity 后再判断';
     const panel = paint(el('article', { class: 'panel window-panel agy-group', 'data-group': group.key }, [
       el('div', { class: 'panel-heading' }, [
         el('h2', {}, [el('i', { class: 'agy-dot', 'aria-hidden': 'true' }), groupName(group)]),
@@ -821,7 +803,7 @@
     const list = groups();
     const samples = historyOf();
     if (samples.length < 2) {
-      panel.append(empty(curAcc()?.cloudAuth ? '采样还不够。TokenPulse 每次定时查询都会记一条，过一阵就能看到走势。' : '采样还不够。Antigravity 开着的时候每次查询都会记一条，过一阵就能看到走势。'));
+      panel.append(empty('采样还不够。Antigravity 开着的时候每次查询都会记一条，过一阵就能看到走势。'));
       return panel;
     }
     const now = Math.max(Date.now(), last()?.at || 0, samples[samples.length - 1]?.at || 0);
@@ -1350,86 +1332,257 @@
     return panel;
   }
 
-  function accountLiveSummary(acc) {
-    const gList = acc?.last?.groups || [];
-    const live = gList.filter(g => !ended(g) || (g.week && !ended(g.week)));
-    const reporting = Boolean(acc?.last?.ok && live.length > 0);
-    const left = reporting ? Math.min(...live.map(g => Math.max(0, 100 - effectiveUsed(g)))) : null;
-    const exhausted = reporting && left != null && left <= 0;
-    return { gList, live, reporting, left, exhausted };
-  }
-
   function leadAccount() {
-    const list = accountsList();
-    if (!list.length) return null;
-    return list.find(a => a.usable && !accountLiveSummary(a).exhausted && accountLiveSummary(a).reporting)
-      || list.find(a => accountLiveSummary(a).reporting)
-      || list[0];
+    return curAcc();
   }
 
-  function accountStrip(selectedAcc) {
-    const list = accountsList();
-    if (list.length <= 1) return null;
-    const poolIds = new Set(list.map(a => a.familyGroupId || a.id));
-    const readyPools = new Set(list.filter(a => {
-      const s = accountLiveSummary(a);
-      return s.reporting && !s.exhausted;
-    }).map(a => a.familyGroupId || a.id));
-    const hasSharedPool = poolIds.size < list.length || list.some(a => a.familyShared);
-    const summaryText = hasSharedPool
-      ? `${number(list.length)} 个账号 · ${number(readyPools.size)} / ${number(poolIds.size)} 份独立额度池有余量`
-      : `${number(list.length)} 个账号 · ${number(readyPools.size)} / ${number(list.length)} 个有余量`;
+  /** 额度详情页顶部快捷「切换账号」下拉菜单（使用原生 Popover + Command Invoker + CSS Anchor Positioning 与 focusgroup 渐进增强）。 */
+  function quickSwitchControl() {
+    const list = switchAccountsList();
+    const triggerId = 'agy-quick-switch-trigger';
+    const menuId = 'agy-quick-switch-menu';
+    const supportsInvoker = typeof HTMLButtonElement !== 'undefined' && 'commandForElement' in HTMLButtonElement.prototype;
+    const supportsPopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+    const supportsFocusgroup = typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
+    const supportsAnchor = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: block-end');
 
-    const manageBtn = el('button', { type: 'button', class: 'text-btn agy-manage-btn', 'data-action': 'agy-manage-accounts' }, [
-      el('span', { text: '管理账号' }),
-      icon('arrow'),
+    const triggerAttrs = {
+      id: triggerId,
+      type: 'button',
+      class: 'btn agy-quick-switch-btn',
+      'data-action': 'agy-quick-switch',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+    };
+    if (supportsPopover) {
+      if (supportsInvoker) {
+        triggerAttrs.commandfor = menuId;
+        triggerAttrs.command = 'toggle-popover';
+      } else {
+        triggerAttrs.popovertarget = menuId;
+      }
+    }
+    const trigger = el('button', triggerAttrs, [
+      icon('refresh'),
+      el('span', { text: '切换账号' }),
+      icon('chevron', 'icon agy-switch-chevron'),
     ]);
-    manageBtn.addEventListener('click', () => { if (typeof openSettings === 'function') openSettings('accounts'); });
 
-    const items = list.map(item => {
-      const on = item.id === selectedAcc?.id;
-      const sum = accountLiveSummary(item);
-      const name = displayNameOf(item) || item.accountHint || '未命名账号';
-      const statusText = sum.exhausted ? '已用完' : sum.reporting && sum.left != null ? `剩 ${sum.left.toFixed(1)}%` : item.needsLogin ? '需重登' : '待查询';
-      const btn = el('button', {
+    const enterOnOpen = new WeakSet();
+    let pointerTrigger = null;
+    const hideMenu = (restoreFocus = false) => {
+      if (supportsPopover && popover.matches(':popover-open')) popover.hidePopover();
+      else popover.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
+    };
+
+    const showAccountRows = list.length > 1;
+    const menuItems = showAccountRows ? list.map(item => {
+      const name = item.displayName || item.email || '未命名账号';
+      const subEmail = item.email && item.email !== name ? item.email : '';
+      const statusLabel = item.inLocal ? '当前登录' : item.canSwitch ? '可切换' : item.needsLogin ? '需重登' : '需先授权';
+      const btnAttrs = {
         type: 'button',
-        class: 'agy-strip-item' + (on ? ' on' : '') + (sum.exhausted ? ' exhausted' : ''),
-        'data-agy-pick': item.id,
-        'aria-pressed': String(on),
-        'aria-label': `${name}，${statusText}${item.familyShared ? '，家庭组共享池' : ''}`,
-      }, [
-        el('div', { class: 'agy-strip-main' }, [
-          el('b', { class: 'agy-strip-name', translate: 'no', text: name }),
-          item.inLocal ? el('span', { class: 'agy-mini-tag local', text: '本机当前' }) : null,
-          item.familyShared ? el('span', { class: 'agy-mini-tag family', text: '家庭共享' }) : null,
+        class: 'agy-switch-item' + (item.inLocal ? ' is-active' : '') + (!item.inLocal && !item.canSwitch ? ' is-need-auth' : ''),
+        'data-agy-switch-id': item.id,
+      };
+      if (item.inLocal) {
+        btnAttrs.role = 'menuitemradio';
+        btnAttrs['aria-checked'] = 'true';
+      }
+      const btn = el('button', btnAttrs, [
+        el('span', { class: 'agy-switch-item-main' }, [
+          el('strong', { class: 'agy-switch-item-name', text: name, translate: 'no' }),
+          subEmail ? el('small', { class: 'agy-switch-item-email', text: subEmail, translate: 'no' }) : null,
         ]),
-        el('div', { class: 'agy-strip-meta' }, [
-          el('span', { class: 'muted', translate: 'no', text: planText(item) || 'Google' }),
-          el('span', { class: 'num agy-strip-left', text: statusText }),
-        ]),
+        el('span', { class: 'agy-switch-item-tag' + (item.inLocal ? ' local' : !item.canSwitch ? ' warn' : ''), text: statusLabel }),
       ]);
       btn.addEventListener('click', () => {
-        if (item.id === activeId && state.account === item.id) return;
-        activeId = item.id;
-        state.account = item.id;
-        keepScroll(() => window.renderQuota());
+        hideMenu(false);
+        if (item.inLocal) {
+          if (typeof showStatus === 'function') showStatus(`Antigravity 当前登录的就是 ${name}。`);
+          return;
+        }
+        if (!item.canSwitch) {
+          if (typeof openSettings === 'function') openSettings('accounts');
+          return;
+        }
+        if (typeof window.openAgySwitchConfirm === 'function') {
+          window.openAgySwitchConfirm({
+            id: item.id,
+            name,
+            email: item.email || '',
+            running: Boolean(quota?.running),
+            button: trigger,
+          });
+        } else if (typeof openSettings === 'function') {
+          openSettings('accounts');
+        }
       });
       return btn;
+    }) : [];
+
+    const manageItem = el('button', {
+      type: 'button',
+      class: 'agy-switch-item agy-switch-manage',
+      'data-action': 'agy-switch-manage',
+    }, [
+      el('span', { class: 'agy-switch-item-main' }, [
+        el('strong', { class: 'agy-switch-item-name', text: '管理账号 / 添加新账号' }),
+      ]),
+      icon('arrow', 'icon agy-switch-arrow'),
+    ]);
+    manageItem.addEventListener('click', () => {
+      hideMenu(false);
+      if (typeof openSettings === 'function') openSettings('accounts');
     });
 
-    return el('div', { class: 'panel agy-account-strip', role: 'region', 'aria-label': 'Antigravity 账号概览' }, [
-      el('div', { class: 'agy-strip-head' }, [
-        el('div', { class: 'agy-strip-title' }, [
-          el('b', { text: 'Antigravity 多账号概览' }),
-          el('span', { class: 'section-tag', text: summaryText }),
-        ]),
-        manageBtn,
+    const menuBody = el('div', {
+      class: 'agy-switch-menu',
+      focusgroup: 'menu nomemory',
+      'aria-labelledby': triggerId,
+    }, [
+      el('div', { class: 'agy-switch-menu-head' }, [
+        el('span', { text: showAccountRows ? '一键切换本机 Antigravity 登录' : '尚未保存可切换的账号' }),
       ]),
-      hasSharedPool
-        ? el('p', { class: 'agy-strip-hint muted', text: '同 Google One 家庭组的账号共用同一份 Antigravity 额度池：上方计数已自动合并同池账号，避免重复计池。' })
-        : null,
-      el('div', { class: 'agy-strip-grid' }, items),
+      ...(menuItems.length
+        ? menuItems
+        : [el('p', { class: 'agy-switch-empty muted', text: '在账号设置里添加多个授权账号后，即可在这里一键切换登录。' })]),
+      el('hr', { class: 'agy-switch-sep' }),
+      manageItem,
     ]);
+
+    const popover = el('div', {
+      id: menuId,
+      class: 'agy-switch-popover',
+      ...(supportsPopover ? { popover: 'auto' } : { hidden: '' }),
+    }, [menuBody]);
+
+    const enabledItems = () =>
+      [...menuBody.querySelectorAll('button')].filter(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true');
+
+    if (!supportsFocusgroup) {
+      menuBody.setAttribute('role', 'menu');
+      menuBody.querySelectorAll('button:not([role])').forEach(item => item.setAttribute('role', 'menuitem'));
+      menuBody.addEventListener('keydown', event => {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+        const items = enabledItems();
+        const cur = items.indexOf(document.activeElement);
+        if (cur < 0 && !items.length) return;
+        const next = event.key === 'Home' ? 0
+          : event.key === 'End' ? items.length - 1
+          : cur < 0 ? 0 : (cur + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        items[next]?.focus({ preventScroll: true });
+      }, true);
+    } else {
+      menuBody.addEventListener('keydown', event => {
+        if (event.key !== 'Home' && event.key !== 'End') return;
+        const items = enabledItems();
+        if (!items.length) return;
+        event.preventDefault();
+        (event.key === 'Home' ? items[0] : items[items.length - 1]).focus({ preventScroll: true });
+      });
+    }
+
+    const placeFallback = () => {
+      if (supportsAnchor) return;
+      const r = trigger.getBoundingClientRect();
+      const w = popover.offsetWidth || 280;
+      const h = popover.offsetHeight || 180;
+      const left = Math.max(12, Math.min(r.right - w, window.innerWidth - w - 12));
+      const below = r.bottom + 6 + h <= window.innerHeight - 12;
+      const top = below ? r.bottom + 6 : Math.max(12, r.top - 6 - h);
+      paint(popover, { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` });
+    };
+
+    const isOpen = () => (supportsPopover ? popover.matches(':popover-open') : !popover.hidden);
+
+    trigger.addEventListener('pointerdown', () => { pointerTrigger = trigger; });
+    trigger.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        if (!isOpen()) {
+          enterOnOpen.add(popover);
+          trigger.click();
+        } else {
+          enabledItems()[0]?.focus({ preventScroll: true });
+        }
+      } else if ((event.key === 'Enter' || event.key === ' ') && !isOpen()) {
+        enterOnOpen.add(popover);
+      }
+    });
+
+    if (!supportsPopover) {
+      trigger.addEventListener('click', () => {
+        const nextOpen = popover.hidden;
+        popover.hidden = !nextOpen;
+        trigger.setAttribute('aria-expanded', String(nextOpen));
+        if (nextOpen) {
+          placeFallback();
+          if (enterOnOpen.has(popover)) {
+            enterOnOpen.delete(popover);
+            enabledItems()[0]?.focus({ preventScroll: true });
+          }
+        }
+        pointerTrigger = null;
+      });
+    } else {
+      popover.addEventListener('toggle', event => {
+        const opened = event.newState === 'open';
+        trigger.setAttribute('aria-expanded', String(opened));
+        if (opened) {
+          placeFallback();
+          if (enterOnOpen.has(popover) && pointerTrigger !== trigger) {
+            enterOnOpen.delete(popover);
+            enabledItems()[0]?.focus({ preventScroll: true });
+          } else {
+            enterOnOpen.delete(popover);
+            if (pointerTrigger === trigger) trigger.focus({ preventScroll: true });
+          }
+        }
+        pointerTrigger = null;
+      });
+    }
+
+    menuBody.addEventListener('pointermove', event => {
+      const item = event.target?.closest?.('button.agy-switch-item');
+      if (!item || item.disabled || document.activeElement === item) return;
+      const hit = document.elementFromPoint(event.clientX, event.clientY);
+      if (hit && item.contains(hit)) item.focus({ preventScroll: true });
+    });
+
+    menuBody.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        hideMenu(true);
+      } else if (event.key === 'Tab') {
+        hideMenu(false);
+      }
+    });
+
+    const onOutsideFocus = event => {
+      if (!isOpen()) return;
+      if (!popover.contains(event.target) && event.target !== trigger) hideMenu(false);
+    };
+    const onOutsidePointer = event => {
+      if (supportsPopover || !isOpen()) return;
+      if (!popover.contains(event.target) && !trigger.contains(event.target)) hideMenu(false);
+    };
+    document.addEventListener('focusin', onOutsideFocus);
+    document.addEventListener('pointerdown', onOutsidePointer, true);
+    cleanupQuickSwitch = () => {
+      document.removeEventListener('focusin', onOutsideFocus);
+      document.removeEventListener('pointerdown', onOutsidePointer, true);
+      if (supportsPopover && popover.isConnected && popover.matches(':popover-open')) {
+        try { popover.hidePopover(); } catch {}
+      }
+    };
+
+    return [trigger, popover];
   }
 
   function shareModeBar(acc) {
@@ -1497,13 +1650,13 @@
 
   function renderQuota(host, keyOrTimeline, maybeTimeline) {
     if (detailResizeObs) { detailResizeObs.disconnect(); detailResizeObs = null; }
+    if (cleanupQuickSwitch) { cleanupQuickSwitch(); cleanupQuickSwitch = null; }
     const isLegacyCall = keyOrTimeline && typeof keyOrTimeline === 'object' && keyOrTimeline.nodeType === 1;
-    const requestedKey = isLegacyCall ? KEY : (typeof keyOrTimeline === 'string' ? keyOrTimeline : KEY);
     const timelineNode = isLegacyCall ? keyOrTimeline : maybeTimeline;
 
-    const acc = resolveAccount(requestedKey);
+    const acc = resolveAccount();
     activeId = acc ? acc.id : KEY;
-    const selectedKey = activeId;
+    const selectedAccId = activeId;
 
     const ins = insight(acc);
     const credits = last(acc)?.credits;
@@ -1517,9 +1670,7 @@
     const convCount = ins?.conversations ?? quota?.conversations ?? 0;
     const sampleCount = ins?.sampleCount ?? historyOf(acc).length;
     const whoParts = [acc ? displayNameOf(acc) : '', planText(acc)].filter(Boolean).join(' · ');
-    const descText = acc?.cloudAuth
-      ? '额度按型号分组：一组里的型号共用一份，包含 5 小时窗口与周额度窗口。已保存独立授权，关着 Antigravity 也能自动续期并直连查询。'
-      : '额度按型号分组：一组里的型号共用一份，包含 5 小时窗口与周额度窗口。只能问本机开着的 Antigravity。';
+    const descText = '额度按型号分组：一组里的型号共用一份，包含 5 小时窗口与周额度窗口。仅读取本机运行中的 Antigravity 当前登录账号；切换账号后保留各自历史记录。';
 
     host.append(el('div', { class: 'quota-context agy-context' }, [
       avatar('antigravity'),
@@ -1529,11 +1680,14 @@
         el('p', { class: 'muted agy-context-sub', text: [`${number(convCount)} 个本机对话`, `${number(sampleCount)} 个额度采样`, ...creditParts].join(' · ') }),
         shareModeBar(acc),
       ]),
-      el('div', { class: 'context-meta agy-context-meta' }, [el('span', { text: updatedText(acc) }), refreshButton('btn', acc?.id)]),
+      el('div', { class: 'context-meta agy-context-meta' }, [
+        el('span', { text: updatedText(acc) }),
+        el('div', { class: 'agy-context-actions' }, [
+          ...quickSwitchControl(),
+          refreshButton('btn', acc?.id),
+        ]),
+      ]),
     ]));
-
-    const strip = accountStrip(acc);
-    if (strip) host.append(strip);
 
     // 一条说明可以是几句：分开放，翻译按句对得上
     for (const note of notes(acc)) host.append(el('p', { class: 'stale-note agy-note' }, [icon('alert'), ...[].concat(note).map(text => el('span', { text: text + ' ' }))]));
@@ -1543,7 +1697,7 @@
     if (!list.length) {
       host.append(el('article', { class: 'panel empty large' }, [
         el('h3', { text: isBusy(acc) ? '正在查询额度…' : '还没有查到额度' }),
-        el('p', { text: acc?.cloudAuth ? '点右上角「刷新」立即从 Google Cloud Code 拉取最新额度。' : '打开 Antigravity，等它登录好之后点「刷新」，或在设置里登录独立账号。' }),
+        el('p', { text: '打开 Antigravity，等它登录好之后点「刷新」即可读取当前登录账号的额度。' }),
       ]));
     } else {
       host.append(markLayout(el('div', { class: 'quota-window-grid agy-groups' }, list.map((group, index) => groupPanel(group, index))), 'quota:agy-groups'));
@@ -1557,10 +1711,10 @@
     if (timelineNode) {
       delete timelineNode.dataset.layoutNatural;
       host.append(timelineNode);
-      window.PulseModelStudy?.timeline(typeof current !== 'undefined' ? current : null, selectedKey, { kind: KEY, accountId: selectedKey, lastCheckedAt: last(acc)?.at || 0 });
+      window.PulseModelStudy?.timeline(typeof current !== 'undefined' ? current : null, selectedAccId, { kind: KEY, accountId: selectedAccId, lastCheckedAt: last(acc)?.at || 0 });
     }
     if (typeof speedPanel === 'function') {
-      const speed = speedPanel({ accountId: selectedKey, accountLabel: acc ? `Antigravity · ${displayNameOf(acc) || '账号'}` : 'Antigravity' }, KEY, {
+      const speed = speedPanel({ accountId: selectedAccId, accountLabel: acc ? `Antigravity · ${displayNameOf(acc) || '账号'}` : 'Antigravity' }, KEY, {
         tag: 'Antigravity 本地记录',
         hint: '每个模型每秒输出多少 Token、首字延迟多少秒，直接从本机 Antigravity 对话数据库（gen_metadata）读取。',
         load: days => api.speed(days, acc?.id),
@@ -1596,61 +1750,10 @@
       });
       detailResizeObs.observe(host);
     }
-    return selectedKey;
+    return KEY;
   }
 
   /* ---------------- 总览里的卡片 ---------------- */
-
-  function agyQueueSection(lead) {
-    const all = accountsList();
-    if (all.length <= 1 || !lead) return null;
-    const others = all.filter(item => item.id !== lead.id);
-    const poolIds = new Set(all.map(a => a.familyGroupId || a.id));
-    const readyPools = new Set(all.filter(a => {
-      const s = accountLiveSummary(a);
-      return s.reporting && !s.exhausted;
-    }).map(a => a.familyGroupId || a.id));
-    const hasSharedPool = poolIds.size < all.length || all.some(a => a.familyShared);
-    const headRight = hasSharedPool
-      ? `${number(readyPools.size)} / ${number(poolIds.size)} 份额度池有余量`
-      : `${number(readyPools.size)} / ${number(all.length)} 个有余量`;
-
-    const MAX_ROWS = 4;
-    const rows = others.slice(0, MAX_ROWS).map(item => {
-      const sum = accountLiveSummary(item);
-      const mini = ring({
-        five: sum.live[0] ? { used: effectiveUsed(sum.live[0]) } : null,
-        week: sum.live[1] ? { used: effectiveUsed(sum.live[1]) } : null,
-      });
-      mini.classList.add('pool-mini-ring');
-      mini.removeAttribute('title');
-      const statusText = sum.exhausted ? '已用完' : !sum.reporting || sum.left == null ? '暂无数据' : `剩 ${sum.left.toFixed(1)}%`;
-      const name = displayNameOf(item) || item.accountHint || '未命名账号';
-      const row = el('button', {
-        type: 'button',
-        class: 'pool-queue-row' + (sum.exhausted ? ' exhausted' : ''),
-        title: [item.accountHint || name, planText(item)].filter(Boolean).join(' · '),
-      }, [
-        mini,
-        el('span', { class: 'pool-queue-name', text: name, translate: 'no' }),
-        item.familyShared
-          ? el('span', { class: 'agy-queue-tag', text: '同家庭组' })
-          : el('span', { 'aria-hidden': 'true' }),
-        el('span', { class: 'pool-queue-left', text: statusText }),
-      ]);
-      row.addEventListener('click', () => { activeId = item.id; state.account = item.id; navigate('quota'); });
-      return row;
-    });
-    const more = others.length > MAX_ROWS
-      ? el('button', { type: 'button', class: 'pool-queue-more' }, [`还有 ${number(others.length - MAX_ROWS)} 个账号`, icon('arrow')])
-      : null;
-    more?.addEventListener('click', () => { activeId = lead.id; state.account = lead.id; navigate('quota'); });
-    return el('div', { class: 'pool-queue agy-pool-queue' }, [
-      el('div', { class: 'pool-queue-head' }, [el('span', { text: '其他账号' }), el('small', { text: headRight })]),
-      ...rows,
-      more,
-    ]);
-  }
 
   function card() {
     const lead = leadAccount();
@@ -1660,11 +1763,9 @@
     const worstUsed = worst ? effectiveUsed(worst) : 0;
     const isStaleLead = stale(lead);
     const leadLast = last(lead);
-    const canQuery = lead ? (lead.cloudAuth || lead.inLocal || quota?.running) : Boolean(quota?.running);
+    const canQuery = Boolean(quota?.running);
     const level = !leadLast ? '' : isStaleLead ? '' : worst ? levelOf(worst) : '';
-    const badge = lead?.needsLogin ? ['需重登', 'critical']
-      : !leadLast?.at ? [isBusy(lead) ? '正在查询…' : canQuery ? '还没查询过' : '没有开着', '']
-      : !leadLast.ok && lead?.cloudAuth ? ['查询失败', 'critical']
+    const badge = !leadLast?.at ? [isBusy(lead) ? '正在查询…' : canQuery ? '还没查询过' : '没有开着', '']
       : !canQuery ? ['没有开着', ''] : !leadLast.ok ? ['查询失败', 'critical'] : isStaleLead ? ['采样已过期', '']
       : worstUsed >= 100 ? ['有一组用完了', 'critical'] : worstUsed >= 90 ? ['快用完了', 'critical'] : worstUsed >= 75 ? ['用量偏高', 'warning'] : ['节奏正常', 'good'];
     const whoText = lead ? ([displayNameOf(lead), planText(lead)].filter(Boolean).join(' · ') || 'Google') : (planText(null) || 'Google');
@@ -1682,7 +1783,7 @@
     const worstWeek = worst?.week && !ended(worst.week);
     const worstReset = !worst ? null : (ended(worst) || (worstWeek && (worst.week.used || 0) > (worst.used || 0))) ? worst.week.resetAt : worst.resetAt;
     const worstResetMs = worstReset ? Date.parse(worstReset) : NaN;
-    const subFallback = lead?.cloudAuth ? '已开启独立授权自动查询' : '额度只能问本机开着的 Antigravity';
+    const subFallback = '额度仅读取本机运行中的 Antigravity';
     const resetSub = Number.isFinite(worstResetMs) ? `${date(worstResetMs)} · ${lead?.familyShared ? '家庭组共享额度' : '本地时间'}` : subFallback;
     body.push(el('div', { class: 'quota-hero' }, [
       el('div', { class: 'quota-hero-main' }, [
@@ -1718,12 +1819,9 @@
     });
     if (trackNodes.length) body.push(el('div', { class: 'quota-tracks' }, trackNodes));
     if (!list.length) body.push(el('div', { class: 'quota-missing' }, [el('p', { text: [].concat(notes(lead)[0] || '打开 Antigravity 后会自动查询。')[0] })]));
-    const queue = agyQueueSection(lead);
-    if (queue) body.push(queue);
-    const targetAccount = lead ? lead.id : KEY;
     const link = el('button', { type: 'button', class: 'text-btn', 'data-go': 'quota', 'aria-label': 'Antigravity 额度详情' }, ['详情', icon('arrow')]);
     link.hidden = typeof navHidden === 'function' && navHidden('quota');
-    link.addEventListener('click', () => { activeId = targetAccount; state.account = targetAccount; navigate('quota'); });
+    link.addEventListener('click', () => { activeId = KEY; state.account = KEY; navigate('quota'); });
     body.push(el('div', { class: 'quota-card-foot' }, [el('span', { text: updatedText(lead) }), el('span', { class: 'agy-card-actions' }, [refreshButton('text-btn'), link])]));
     return el('article', { class: 'quota-card antigravity ' + level, 'data-antigravity': '' }, body);
   }
@@ -1757,7 +1855,12 @@
   }
 
   function accountLabel(id) {
-    const acc = typeof id === 'string' ? accountsList().find(a => a.id === id) : null;
+    if (typeof id !== 'string' || !id) return '';
+    const mapLabel = quota?.accountLabels?.[id];
+    if (mapLabel) return mapLabel;
+    const sw = switchAccountsList().find(a => a.id === id);
+    if (sw) return sw.alias || sw.email || sw.displayName || '';
+    const acc = accountsList().find(a => a.id === id);
     return acc ? (acc.accountHint || displayNameOf(acc) || id) : '';
   }
 

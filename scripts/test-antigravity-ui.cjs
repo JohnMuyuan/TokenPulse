@@ -360,6 +360,7 @@ app.on('web-contents-created', (_event, wc) => {
     const accMod = require('../build/core/antigravity-accounts');
     const quotaMod = require('../build/main/antigravity-quota');
     accMod.writeAgyAccountStore({ version: 1, accounts: [] });
+    fs.rmSync(path.join(root, 'data', 'antigravity-logins.json'), { force: true });
     const idAlpha = accMod.rememberAgyAccount(
       { email: 'fam-alpha@example.com', credential: { token: 'tp_mock_secret_alpha_tok', refreshToken: 'tp_mock_secret_alpha_ref', expiresAt: NOW + 2 * H } },
       true,
@@ -397,24 +398,30 @@ app.on('web-contents-created', (_event, wc) => {
         [idSolo]: { last: { at: NOW - 60000, ok: true, tier: 'Google AI Ultra', plan: 'Ultra', groups: soloGroups }, history: [], notified: {} },
       },
     }));
-    const multiMgr = new quotaMod.AntigravityQuota({
-      now: () => NOW,
-      publish: (s) => { if (!wc.isDestroyed()) wc.send('antigravity-quota-state', s); },
-      fetcher: async () => null,
-      cloudFetcher: async (acc) => ({
-        status: {
-          tier: acc.id === idSolo ? 'Google AI Ultra' : 'Google AI Pro',
-          plan: acc.id === idSolo ? 'Ultra' : 'Pro',
-          groups: acc.id === idSolo ? soloGroups : sharedGroups,
-          labels: {},
-        },
-      }),
-    });
     let activeTestEmail = 'fam-alpha@example.com';
     let mockAgyRunning = true;
     const switchedIds = [];
-    for (const ch of ['antigravity-quota:state', 'antigravity-quota:timeline', 'antigravity-accounts:list', 'antigravity-accounts:manage', 'antigravity-accounts:switch-local']) ipcMain.removeHandler(ch);
+    const multiMgr = new quotaMod.AntigravityQuota({
+      now: () => NOW,
+      publish: (s) => { if (!wc.isDestroyed()) wc.send('antigravity-quota-state', s); },
+      localSessionFetcher: async () => {
+        if (!mockAgyRunning) return null;
+        const isSolo = activeTestEmail === 'work-solo@example.com';
+        return {
+          email: activeTestEmail,
+          name: activeTestEmail,
+          status: {
+            tier: isSolo ? 'Google AI Ultra' : 'Google AI Pro',
+            plan: isSolo ? 'Ultra' : 'Pro',
+            groups: isSolo ? soloGroups : sharedGroups,
+            labels: {},
+          },
+        };
+      },
+    });
+    for (const ch of ['antigravity-quota:state', 'antigravity-quota:refresh', 'antigravity-quota:timeline', 'antigravity-accounts:list', 'antigravity-accounts:manage', 'antigravity-accounts:switch-local']) ipcMain.removeHandler(ch);
     ipcMain.handle('antigravity-quota:state', () => multiMgr.state());
+    ipcMain.handle('antigravity-quota:refresh', () => multiMgr.refresh(true));
     ipcMain.handle('antigravity-quota:timeline', (_ev, q) => multiMgr.timeline(q));
     ipcMain.handle('antigravity-accounts:list', async () => ({ ...(await accMod.listAgyAccountStatus(NOW, activeTestEmail)), running: mockAgyRunning }));
     ipcMain.handle('antigravity-accounts:manage', async (_ev, act, id, val) => {
@@ -439,22 +446,46 @@ app.on('web-contents-created', (_event, wc) => {
       };
     });
 
+    await multiMgr.syncLocalLogin();
     await e("localStorage.setItem('tokenpulse-lang', 'zh'); location.reload()");
-    await until("typeof navigate === 'function' && document.querySelector('#quota-cards [data-antigravity] .pool-queue')");
+    await until("typeof navigate === 'function' && document.querySelector('#quota-cards [data-antigravity] .plan.who')?.textContent.includes('fam-alpha')");
     await pause(300);
 
-    // 总览卡片：多账号队列存在，3 个账号合并为 2 份独立额度池（家庭组不重复计池），并标出「同家庭组」
-    assert.match(await text(`${card} .pool-queue-head`), /其他账号[\s\S]*2 \/ 2 份额度池有余量/);
-    assert.match(await text(`${card} .pool-queue`), /fam-beta[\s\S]*同家庭组[\s\S]*work-solo/);
+    // 总览卡片：仅展示当前运行中的单个账号，不再显示多账号「其他账号」队列
+    assert.equal(await e("Boolean(document.querySelector('#quota-cards [data-antigravity] .pool-queue'))"), false, '总览卡片不再展示多账号队列');
+    assert.match(await text(`${card}`), /fam-alpha[\s\S]*Google AI Pro/);
 
-    // 额度详情页：3 个 Antigravity 标签、多账号概览条、家庭组共享池徽标、共享归因框、时间线「家庭组 / 他端」轨道
-    await e(`state.account = ${JSON.stringify(idAlpha)}; navigate('quota')`);
-    await until("document.querySelectorAll('#account-tabs button[data-antigravity]').length === 3 && document.querySelector('#quota-detail .agy-shared-box')");
-    assert.match(await text('#quota-detail .agy-account-strip'), /Antigravity 多账号概览[\s\S]*3 个账号 · 2 \/ 2 份独立额度池有余量/);
+    // 额度详情页：仅 1 个 Antigravity 标签、无多账号概览横条、有顶部快捷「切换账号」菜单、仍保留家庭组共享池徽标与防偏移归因
+    await e("state.account = 'antigravity'; navigate('quota')");
+    await until("document.querySelectorAll('#account-tabs button[data-antigravity]').length === 1 && document.querySelector('#quota-detail .agy-shared-box')");
+    assert.equal(await e("Boolean(document.querySelector('#quota-detail .agy-account-strip'))"), false, '详情页不再展示多账号概览横条');
+    assert.equal(await e("Boolean(document.getElementById('agy-quick-switch-trigger'))"), true, '详情页顶部有快捷切换账号按钮');
     assert.match(await text('#quota-detail .agy-family-pill'), /家庭组共享池[\s\S]*与 fam-beta 共用/);
     assert.match(await text('#quota-detail .agy-shared-box'), /家庭组共享归因[\s\S]*已防偏移校准[\s\S]*家庭组\/他端约 35\.0%/);
     await until("document.querySelector('#quota-model-timeline .ms-off-lane')");
     assert.match(await text('#quota-model-timeline'), /家庭组 \/ 他端/);
+
+    // 测试详情页顶部快捷「切换账号」：切到 work-solo 立刻替换展示其保留数据，再切回 fam-alpha 恢复原历史与家庭组归因
+    await e("document.getElementById('agy-quick-switch-trigger').click()");
+    await until("document.getElementById('agy-quick-switch-menu').matches(':popover-open') || !document.getElementById('agy-quick-switch-menu').hidden");
+    assert.match(await text('#agy-quick-switch-menu'), /fam-alpha[\s\S]*当前登录[\s\S]*fam-beta[\s\S]*可切换[\s\S]*work-solo[\s\S]*管理账号/);
+    await e(`document.querySelector('#agy-quick-switch-menu [data-agy-switch-id="${idSolo}"]').click()`);
+    await until("!document.getElementById('agy-switch-modal').hidden");
+    assert.match(await text('#agy-switch-modal'), /work-solo@example\.com/);
+    await e("document.getElementById('agy-switch-confirm').click()");
+    await until("document.getElementById('agy-switch-modal').hidden && document.querySelector('#quota-detail .context-who')?.textContent.includes('work-solo')");
+    assert.deepEqual(switchedIds, [idSolo], '从详情页顶部快捷菜单成功触发切号');
+    assert.match(await text('#quota-detail .agy-context'), /work-solo[\s\S]*Google AI Ultra/);
+    assert.equal(await e("Boolean(document.querySelector('#quota-detail .agy-family-pill'))"), false, '切到独立工作号后不显示家庭组徽标');
+    // 切回 fam-alpha，确认原先留存的家庭组历史与归因完整恢复
+    await e("document.getElementById('agy-quick-switch-trigger').click()");
+    await until("document.getElementById('agy-quick-switch-menu').matches(':popover-open') || !document.getElementById('agy-quick-switch-menu').hidden");
+    await e(`document.querySelector('#agy-quick-switch-menu [data-agy-switch-id="${idAlpha}"]').click()`);
+    await until("!document.getElementById('agy-switch-modal').hidden");
+    await e("document.getElementById('agy-switch-confirm').click()");
+    await until("document.getElementById('agy-switch-modal').hidden && document.querySelector('#quota-detail .context-who')?.textContent.includes('fam-alpha') && Boolean(document.querySelector('#quota-detail .agy-shared-box'))");
+    assert.deepEqual(switchedIds, [idSolo, idAlpha]);
+    switchedIds.length = 0;
 
     // 切换到「仅本机独享」时关闭归因扣除，切回「自动防偏移」恢复
     await e("document.querySelector('.agy-share-seg button[data-agy-share=\"solo\"]').click()");
@@ -471,11 +502,11 @@ app.on('web-contents-created', (_event, wc) => {
     assert.ok(agyUsageAccounts.length > 0 && agyUsageAccounts.every((t) => !t.includes('账号未知') && t.includes('fam-alpha@example.com')), '多账号用量明细显示具体账号，不再显示账号未知: ' + JSON.stringify(agyUsageAccounts));
     await e("state.reqAccount = ''; navigate('quota')");
 
-    // 设置 → 官方账号：#official-accounts 仍保持 3 张卡片，#antigravity-accounts 展示 3 个账号且不泄漏任何真实 token
+    // 设置 → 官方账号：#official-accounts 仍保持 3 张卡片，#antigravity-accounts 展示 3 个可切换账号且不泄漏任何真实 token
     await e("openSettings('accounts')");
     await until("document.querySelectorAll('#antigravity-accounts .oauth-account').length === 3");
     assert.equal(await e("document.querySelectorAll('#official-accounts .oauth-card').length"), 3, '保持原有三家 CLI 卡片数量不变');
-    assert.match(await text('#antigravity-accounts'), /3 个账号 · 2 份额度池（家庭组自动防偏移）[\s\S]*fam-alpha@example\.com[\s\S]*家庭组共享/);
+    assert.match(await text('#antigravity-accounts'), /3 个已保存账号 · 仅查本机运行中账号额度[\s\S]*fam-alpha@example\.com[\s\S]*切换登录后读取额度/);
     assert.doesNotMatch(await e("document.documentElement.outerHTML"), /secret_alpha_tok|secret_alpha_ref|secret_beta_tok|secret_solo_tok/);
     // 验证一键切换 Antigravity 账号确认对话框（先弹出确认、Esc 只关确认框不关设置页、点确认后触发 IPC 并刷新状态）
     assert.equal(await e(`!!document.querySelector('#antigravity-accounts [data-account-row="${idAlpha}"] [data-account-action="switch-agy"]')`), false, '当前本机登录的账号不显示切换按钮');
@@ -498,15 +529,20 @@ app.on('web-contents-created', (_event, wc) => {
     assert.match(await text('#toast-stack'), /fam-beta@example\.com/);
     await e("document.getElementById('settings-close').click()");
 
-    // 切到英文模式验证多账号与家庭组新增界面零残留中文、深色模式无默认黑字、900px 不溢出、零 CSP 报错
+    // 切到英文模式验证单账号实时额度、快捷切换菜单、设置页与切号确认框零残留中文、深色模式无默认黑字、900px 不溢出、零 CSP 报错
     await e("localStorage.setItem('tokenpulse-lang', 'en'); location.reload()");
-    await until("document.documentElement.lang.startsWith('en') && document.querySelector('#quota-cards [data-antigravity] .pool-queue')");
+    await until("document.documentElement.lang.startsWith('en') && document.querySelector('#quota-cards [data-antigravity] .plan.who')");
     await pause(400);
     const enMultiCard = await text('#quota-cards [data-antigravity]');
     assert.ok(!/[一-鿿]/.test(enMultiCard), enMultiCard);
-    await e(`state.account = ${JSON.stringify(idAlpha)}; navigate('quota')`);
+    await e("state.account = 'antigravity'; navigate('quota')");
     await until("document.querySelector('#quota-detail .agy-shared-box') && document.querySelector('#quota-model-timeline .ms-off-lane')");
-    await pause(400);
+    await e("document.getElementById('agy-quick-switch-trigger').click()");
+    await until("document.getElementById('agy-quick-switch-menu').matches(':popover-open') || !document.getElementById('agy-quick-switch-menu').hidden");
+    await pause(300);
+    const enQuickMenu = await text('#agy-quick-switch-menu');
+    assert.ok(!/[一-鿿]/.test(enQuickMenu), enQuickMenu.match(/.{0,40}[一-鿿].{0,40}/)?.[0]);
+    await e("document.getElementById('agy-quick-switch-menu').hidePopover?.()");
     const enMultiDetail = (await text('#quota-detail')) + ' | ' + (await text('#quota-model-timeline'));
     assert.ok(!/[一-鿿]/.test(enMultiDetail), enMultiDetail.match(/.{0,40}[一-鿿].{0,40}/)?.[0]);
     await e("openSettings('accounts')");
@@ -527,7 +563,8 @@ app.on('web-contents-created', (_event, wc) => {
     BrowserWindow.fromWebContents(wc).setSize(900, 800); await pause(250);
     assert.equal(await e("document.getElementById('page-quota').scrollWidth <= document.getElementById('page-quota').clientWidth + 1"), true);
     assert.deepEqual(cspErrors, [], '全程无 CSP 样式报错');
-    pass('antigravity UI: multi-account tabs/queue/settings and Family Group shared attribution work in zh/en/dark/900px with zero CSP or token leaks');
+    multiMgr.stop();
+    pass('antigravity UI: local-only single-account quota, top quick-switcher, preserved per-account history, usage attribution, and settings switch work in zh/en/dark/900px');
 
     console.log(`${checks}/${checks} antigravity UI checks passed`);
     clearTimeout(watchdog); app.exit(0);

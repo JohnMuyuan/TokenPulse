@@ -425,8 +425,10 @@ export type AgyAccountView = {
   /** 本机当前运行中的 Antigravity 正登录着该账号。 */
   inCli: boolean;
   inLocal: boolean;
-  /** 已保存有效独立 OAuth 凭据（关着客户端也能直连查询）。 */
+  /** 已保存有效独立 OAuth 凭据（用于一键切换本机 Antigravity 登录）。 */
   cloudAuth: boolean;
+  /** 已保存可续期 OAuth 凭据，支持一键切换本机 Antigravity 登录。 */
+  canSwitch: boolean;
   usable: boolean;
   autoRenew: boolean;
   needsLogin: boolean;
@@ -696,7 +698,7 @@ export function updateAgyProjectId(id: string, projectId: string) {
 
 /* ---------------- 本机 Antigravity 登录时间线（按时间把本地对话归到当时登录的账号） ---------------- */
 
-export type AgyLoginSpan = { from: number; id: string };
+export type AgyLoginSpan = { from: number; id: string; email?: string };
 type AgyLoginTimeline = { version: 1; spans: AgyLoginSpan[] };
 
 export function readAgyLoginTimeline(): AgyLoginSpan[] {
@@ -704,6 +706,11 @@ export function readAgyLoginTimeline(): AgyLoginSpan[] {
   return raw?.version === 1 && Array.isArray(raw.spans)
     ? raw.spans
         .filter((s) => s && typeof s.from === "number" && typeof s.id === "string")
+        .map((s) => ({
+          from: s.from,
+          id: s.id,
+          ...(typeof s.email === "string" && s.email.trim() ? { email: s.email.trim() } : {}),
+        }))
         .sort((a, b) => a.from - b.from)
     : [];
 }
@@ -714,14 +721,19 @@ export function recordAgyLocalLogin(email: string, now = Date.now()): string {
   const store = readAgyAccountStore();
   const matched = store.accounts.find((a) => normalizeAgyEmail(a.email) === norm);
   const id = matched?.id || agyAccountIdOf(agyRefFromIdentity(norm));
-  const raw = [...readAgyLoginTimeline(), { from: now, id }].sort((a, b) => a.from - b.from);
+  const cleanEmail = str(email) || norm;
+  const existing = readAgyLoginTimeline();
+  const raw: AgyLoginSpan[] = [...existing, { from: now, id, email: cleanEmail }].sort((a, b) => a.from - b.from);
   const spans: AgyLoginSpan[] = [];
   for (const s of raw) {
     const prev = spans.at(-1);
-    if (prev && prev.id === s.id) continue;
-    spans.push(s);
+    if (prev && prev.id === s.id) {
+      if (!prev.email && s.email) prev.email = s.email;
+      continue;
+    }
+    spans.push({ from: s.from, id: s.id, ...(s.email ? { email: s.email } : {}) });
   }
-  if (spans.length !== readAgyLoginTimeline().length || JSON.stringify(spans) !== JSON.stringify(readAgyLoginTimeline())) {
+  if (spans.length !== existing.length || JSON.stringify(spans) !== JSON.stringify(existing)) {
     try {
       writeJson(loginTimelineFile(), { version: 1, spans: spans.slice(-500) });
     } catch { /* 只读时跳过 */ }
@@ -1546,8 +1558,14 @@ export async function fetchAntigravityCloudStatus(
 
 /* ---------------- 给设置页展示的脱敏账号状态 ---------------- */
 
-export async function listAgyAccountStatus(now = Date.now(), localEmail?: string): Promise<AgyOAuthStatus> {
-  await renewAgyCredentials(now).catch(() => 0);
+export async function listAgyAccountStatus(
+  now = Date.now(),
+  localEmail?: string,
+  options?: { skipRenew?: boolean },
+): Promise<AgyOAuthStatus> {
+  if (options?.skipRenew === false) {
+    await renewAgyCredentials(now).catch(() => 0);
+  }
   const running = Boolean(antigravityHub());
   const installed = running || antigravityDirs().some((dir) => fs.existsSync(dir));
   let activeLocalEmail = localEmail !== undefined ? normalizeAgyEmail(localEmail) : "";
@@ -1566,8 +1584,9 @@ export async function listAgyAccountStatus(now = Date.now(), localEmail?: string
   const accounts: AgyAccountView[] = store.accounts.map((item) => {
     const inCli = Boolean(activeLocalEmail && normalizeAgyEmail(item.email) === activeLocalEmail);
     const hasValidStored = Boolean(item.credential && !isExpired(item.credential, now) && !item.renewFailed);
-    const usable = hasValidStored || inCli;
     const autoRenew = Boolean(item.credential?.refreshToken) && !item.renewFailed;
+    const canSwitch = autoRenew;
+    const usable = canSwitch || hasValidStored || inCli;
     const needsLogin = Boolean(item.renewFailed) && !inCli;
     const waitLocal = !item.credential && !inCli;
     return {
@@ -1578,6 +1597,7 @@ export async function listAgyAccountStatus(now = Date.now(), localEmail?: string
       inCli,
       inLocal: inCli,
       cloudAuth: hasValidStored,
+      canSwitch,
       usable,
       autoRenew,
       needsLogin,

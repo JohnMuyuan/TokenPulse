@@ -477,34 +477,85 @@ function httpGet(url) {
     assert.equal(bobOnly.rows[0].key, rowBob.key);
     assert.ok(dayStr);
 
-    mod.rememberAgyAccount({ email: 'bob@example.com', label: 'bob@example.com', credential: { token: 'fixture-b', expiresAt: t0 + 7200_000 } }, true, t0);
+    // 8. 仅读取本机运行中账号的实时额度（不走云端多账号查询），切号替换展示并在切回后完整接续原账号历史；同时核验用量明细按时间线原样保留各账号名
+    mod.rememberAgyAccount({ email: 'bob@example.com', label: 'bob@example.com', credential: { token: 'fixture-b', refreshToken: 'ref-b', expiresAt: t0 + 7200_000 } }, true, t0);
     const { AntigravityQuota } = require('../build/main/antigravity-quota');
-    const refreshed = [];
+    let liveEmail = 'alice@example.com';
+    let liveUsed = 18;
+    let liveOpen = true;
+    let qNow = t0 + 5400_000;
+    let fetchCalls = 0;
     let begin, release;
     const started = new Promise((resolve) => { begin = resolve; });
     const held = new Promise((resolve) => { release = resolve; });
     const quota = new AntigravityQuota({
-      now: () => t0, fetcher: async () => null,
-      cloudFetcher: async (account) => {
-        refreshed.push(account.id);
-        if (account.id === aliceId) { begin(); await held; }
-        return { status: { plan: 'Pro', groups: [], labels: {} } };
+      now: () => qNow,
+      localSessionFetcher: async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) { begin(); await held; }
+        if (!liveOpen) return null;
+        return {
+          email: liveEmail,
+          name: liveEmail,
+          status: {
+            plan: liveEmail.startsWith('alice') ? 'Ultra' : 'Pro',
+            groups: [{ title: 'Gemini Models', models: ['Gemini 4 Argon'], used: liveUsed, resetAt: '2026-11-18T12:00:00Z' }],
+            labels: {},
+          },
+        };
       },
     });
-    const alicePoll = quota.refresh(true, aliceId);
+    const poll1 = quota.refresh(true);
     await started;
-    const sameAlicePoll = quota.refresh(true, aliceId);
-    const bobPoll = quota.refresh(true, bobId);
+    const poll2 = quota.refresh(true);
     release();
-    await Promise.all([alicePoll, sameAlicePoll, bobPoll]);
-    assert.deepEqual(refreshed, [aliceId, bobId], '两个账号分别刷新，同一账号合并');
-    pass('concurrent manual refreshes coalesce only for the same account');
+    const [st1, st2] = await Promise.all([poll1, poll2]);
+    assert.equal(fetchCalls, 1, '并发手动刷新合并为一次本机查询，绝不重复查多账号');
+    assert.equal(st1.multiAccount, false);
+    assert.equal(st1.accounts.length, 1, '仅暴露当前运行中的单个账号');
+    assert.equal(st1.accounts[0].id, aliceId);
+    assert.equal(st1.accounts[0].last.groups[0].used, 18);
+    assert.equal(st1.switchAccounts.length, 2, '已保存的多账号仍供快捷切换使用');
+    assert.equal(st2.accounts[0].id, aliceId);
+    assert.equal(quota.lightPetAccounts().length, 1, '托盘与桌宠仅展示当前活跃账号');
+    assert.equal(quota.lightPetAccounts()[0].accountId, aliceId);
 
-    // 零配置（antigravity-accounts.json 为空）：只显示脱敏「本机 Antigravity」，不泄漏邮箱
+    // 切到 Bob 运行：界面替换为 Bob 的实时额度，Alice 的历史在底层静默保留
+    qNow = t0 + 7200_000;
+    liveEmail = 'bob@example.com';
+    liveUsed = 62;
+    const stBob = await quota.refresh(true);
+    assert.equal(stBob.accounts.length, 1);
+    assert.equal(stBob.accounts[0].id, bobId);
+    assert.equal(stBob.accounts[0].last.groups[0].used, 62);
+    assert.equal(quota.lightPetAccounts()[0].accountId, bobId);
+
+    // 切回 Alice 且 Antigravity 暂时关闭：不再查云端，直接继续展示 Alice 原先留存的 18% 快照与历史
+    qNow = t0 + 9000_000;
+    liveOpen = false;
+    quota.onAccountSwitched('alice@example.com', false);
+    const stBack = quota.state();
+    assert.equal(stBack.running, false);
+    assert.equal(stBack.accounts.length, 1);
+    assert.equal(stBack.accounts[0].id, aliceId);
+    assert.equal(stBack.accounts[0].last.groups[0].used, 18, '切回原账号后无缝恢复先前留存的快照与历史');
+    assert.equal(stBack.accountLabels[bobId], 'bob@example.com', '非当前账号的显示名仍保留供用量明细使用');
+    quota.stop();
+    pass('local-only live quota polling, single-account state, per-account history preservation on switch, and coalesced refresh');
+
+    // 用量明细账号归属：即使 antigravity-accounts.json 被清空，时间线中带 email 的记录仍原样保留账号名；仅无 email 的旧时间线回退「本机 Antigravity」
     fs.rmSync(path.join(dataDir, 'antigravity-accounts.json'), { force: true });
-    const zeroRes = reqLog.queryRequests({ from: '2026-01-01', to: '2027-01-01', source: 'Antigravity', status: 'all', search: '', sort: 'time', page: 0, pageSize: 20, all: true });
-    assert.equal(zeroRes.rows.find((r) => r.key === rowBob.key).account.label, '本机 Antigravity');
-    pass('Antigravity multi-account usage attribution, official channel, account filter, and zero-config privacy fallback');
+    const afterRemoveStoreRes = reqLog.queryRequests({ from: '2026-01-01', to: '2027-01-01', source: 'Antigravity', status: 'all', search: '', sort: 'time', page: 0, pageSize: 20, all: true });
+    assert.equal(afterRemoveStoreRes.rows.find((r) => r.key === rowBob.key).account.label, 'bob@example.com');
+    assert.equal(afterRemoveStoreRes.rows.find((r) => r.key === rowAlice.key).account.label, 'alice@example.com');
+    // 老版本不带 email 字段的纯哈希时间线仍安全回退「本机 Antigravity」
+    fs.writeFileSync(path.join(dataDir, 'antigravity-logins.json'), JSON.stringify({
+      version: 1,
+      spans: [{ from: t0, id: aliceId }, { from: t0 + 3600_000, id: bobId }],
+    }));
+    const legacyZeroRes = reqLog.queryRequests({ from: '2026-01-01', to: '2027-01-01', source: 'Antigravity', status: 'all', search: '', sort: 'time', page: 0, pageSize: 20, all: true });
+    assert.equal(legacyZeroRes.rows.find((r) => r.key === rowBob.key).account.label, '本机 Antigravity');
+    pass('Antigravity multi-account usage attribution, official channel, account filter, timeline email retention, and legacy fallback');
 
     // 9. raw-fs / asarContainsFile 校验（支持标准 ASAR 二进制头、目录回退、缺失与损坏文件，无句柄残留）
     const { asarContainsFile } = require('../build/core/raw-fs');

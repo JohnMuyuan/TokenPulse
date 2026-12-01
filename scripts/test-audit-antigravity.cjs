@@ -195,11 +195,16 @@ async function check(name, fn) {
       // Calling speed() or timeline() for A must NOT let B steal legacy history!
       q.speed(7, "antigravity:a");
       const tlA = q.timeline({ accountId: "antigravity:a" });
-      const st = q.state();
-      const accB = st.accounts.find((a) => a.id === "antigravity:b");
-      const accA = st.accounts.find((a) => a.id === "antigravity:a");
-      assert.equal(accB.last ?? null, null, "Account B must NOT steal Account A's legacy history");
+      const stA = q.state();
+      assert.equal(stA.accounts.length, 1);
+      const accA = stA.accounts[0];
+      assert.equal(accA.id, "antigravity:a");
       assert.equal(accA.last && accA.last.plan, "Ultra", "Account A keeps its legacy history");
+      q.onAccountSwitched("b@example.com", false);
+      const stB = q.state();
+      const accB = stB.accounts[0];
+      assert.equal(accB.id, "antigravity:b");
+      assert.equal(accB.last ?? null, null, "Account B must NOT steal Account A's legacy history");
 
       // Weekly timeline track must NOT plot 85% (5h used) when weekUsed was absent!
       const weekWin = tlA["g0-week"];
