@@ -195,6 +195,9 @@ contextBridge.exposeInMainWorld("tokenpulse", {
   updateState: () => ipcRenderer.invoke("update:state"),
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  downloadAndInstallUpdate: () => ipcRenderer.invoke("update:download-and-install"),
+  snoozeUpdate: () => ipcRenderer.invoke("update:snooze"),
+  dismissUpdate: (version?: string) => ipcRenderer.invoke("update:dismiss", version),
   installUpdate: () => ipcRenderer.invoke("update:install"),
   onUpdateState: (handler: (state: unknown) => void) => {
     const listener = (_event: unknown, state: unknown) => handler(state);

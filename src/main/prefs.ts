@@ -17,8 +17,12 @@ export type Prefs = DeskPetPrefs & {
   weeklySummary: boolean;
   /** 界面主题。界面自己用 localStorage 记，这里再存一份给主进程：建窗口时要用它定底色。 */
   theme: "light" | "dark";
-  /** 自动更新：后台下载新版本，在窗口收起时静默安装并重启。默认开。 */
+  /** 自动更新（兼容字段）：等同于 updateMode === "auto"。 */
   autoUpdate: boolean;
+  /** 更新策略：prompt = 发现新版本在软件内弹窗确认（默认）；auto = 后台静默下载，窗口收起时自动安装并重启。 */
+  updateMode: "prompt" | "auto";
+  /** 用户点了「本次更新不再提醒」的版本号；出现更高版本时会重新提醒。 */
+  dismissedUpdateVersion: string;
   /** 官方账号凭据距过期不足 24 小时时发系统通知。默认开。 */
   notifyAccountExpiry: boolean;
   /** 发现请求的型号和上游返回的对不上（或响应存疑）时发系统通知。默认开。 */
@@ -65,7 +69,7 @@ export function quotaEverySeconds(value: unknown): number {
   return minutes * 60;
 }
 
-const DEFAULTS: Prefs = { autoLaunch: true, closeToTray: true, startMinimized: false, notifyAt: 85, notifyAccountExpiry: true, weeklySummary: true, theme: "light", autoUpdate: true, notifyMismatch: true, ccSwitch: true, language: "system", localOnlyAccounts: [], seenVersion: "", onboarding: "", agentReadOnly: false, studyModels: {}, quotaEverySeconds: QUOTA_EVERY_DEFAULT_SECONDS, quotaQuietBackground: false, cliAutoSwitch: {}, pressureWeek: PRESSURE_DEFAULTS.week, pressureFive: PRESSURE_DEFAULTS.five, ...DESK_PET_DEFAULTS };
+const DEFAULTS: Prefs = { autoLaunch: true, closeToTray: true, startMinimized: false, notifyAt: 85, notifyAccountExpiry: true, weeklySummary: true, theme: "light", autoUpdate: false, updateMode: "prompt", dismissedUpdateVersion: "", notifyMismatch: true, ccSwitch: true, language: "system", localOnlyAccounts: [], seenVersion: "", onboarding: "", agentReadOnly: false, studyModels: {}, quotaEverySeconds: QUOTA_EVERY_DEFAULT_SECONDS, quotaQuietBackground: false, cliAutoSwitch: {}, pressureWeek: PRESSURE_DEFAULTS.week, pressureFive: PRESSURE_DEFAULTS.five, ...DESK_PET_DEFAULTS };
 
 function file() {
   return dataFile("prefs.json");
@@ -85,6 +89,8 @@ function normalizePrefs(raw: Record<string, unknown>): Prefs {
     typeof raw[key] === "boolean" ? (raw[key] as boolean) : (DEFAULTS[key] as boolean);
   const notifyNum = Number(raw.notifyAt);
   const notifyAt = "notifyAt" in raw && Number.isFinite(notifyNum) ? Math.max(0, Math.min(100, Math.round(notifyNum))) : DEFAULTS.notifyAt;
+  const updateMode: "prompt" | "auto" = raw.updateMode === "auto" ? "auto" : "prompt";
+  const dismissedUpdateVersion = typeof raw.dismissedUpdateVersion === "string" ? raw.dismissedUpdateVersion.trim().slice(0, 64) : "";
   return {
     ...DEFAULTS,
     ...normalizeDeskPet(raw),
@@ -94,7 +100,9 @@ function normalizePrefs(raw: Record<string, unknown>): Prefs {
     notifyAt,
     weeklySummary: bool("weeklySummary"),
     theme: raw.theme === "dark" ? "dark" : raw.theme === "light" ? "light" : DEFAULTS.theme,
-    autoUpdate: bool("autoUpdate"),
+    autoUpdate: updateMode === "auto",
+    updateMode,
+    dismissedUpdateVersion,
     notifyAccountExpiry: bool("notifyAccountExpiry"),
     notifyMismatch: bool("notifyMismatch"),
     ccSwitch: bool("ccSwitch"),

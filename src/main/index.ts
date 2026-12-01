@@ -39,7 +39,7 @@ import { demoCall, endDemo } from "./demo";
 import { envProxyFor, setSystemProxyResolver } from "../core/upstream-proxy";
 import { tr } from "./i18n";
 import { trayIcon, windowIcon } from "./icon";
-import { cancelPendingInstall, checkForUpdates, consumeRelaunchHidden, downloadUpdate, initUpdater, installUpdate, onWindowAway, setAutoUpdate, updateState } from "./updater";
+import { cancelPendingInstall, checkForUpdates, consumeRelaunchHidden, dismissUpdate, downloadAndInstallUpdate, downloadUpdate, initUpdater, installUpdate, onWindowAway, setUpdateMode, snoozeUpdate, updateState } from "./updater";
 import { listOfficialOAuthStatus, addCliAccounts, loginOfficialOAuth, manageOfficialAccount, reorderOfficialAccountsOf, switchCliLogin } from "./oauth";
 import { migrateLegacyGrokAccounts } from "../core/grok-migrate";
 import { OFFICIAL_KINDS, type OfficialAccountKind } from "../core/credentials";
@@ -625,7 +625,7 @@ async function maybeNotifyExpiringAccounts() {
   const now = Date.now();
   const [statuses, agyStatus] = await Promise.all([
     listOfficialOAuthStatus(now, { skipRenew: true }).catch(() => []),
-    listAgyAccountStatus().catch(() => null),
+    listAgyAccountStatus(now, undefined, { skipRenew: true }).catch(() => null),
   ]);
   const expiring: { id: string; label: string; expiresAt: number }[] = [];
   for (const status of statuses) {
@@ -949,7 +949,7 @@ function quotaGlances(snapshot: Snapshot | null): QuotaGlance[] {
  */
 async function runRefresh(withQuota: boolean, notifyQuota = false): Promise<Snapshot> {
   const piSyncGate = (kind: OfficialAccountKind) => exitMonitor.gateQuota(kind);
-  if (withQuota) await antigravityQuota.syncLocalLogin().catch(() => {});
+  await antigravityQuota.syncLocalLogin().catch(() => {});
   if (withQuota || hasUnresolvedPiOAuth()) await syncPiAccounts({ force: notifyQuota, gate: piSyncGate }).catch(() => {});
   // 先展示已有统计，再更新本地文件；网络慢或断网时仍然可以使用界面。
   await getInitialSnapshot();
@@ -1080,6 +1080,16 @@ function applyPrefs(patch: Partial<Prefs>): Prefs {
     clean.studyModels = Object.fromEntries((["claude", "chatgpt", "grok"] as const).map((kind) => [kind, parseStudyModels(models[kind])]).filter(([, list]) => (list as unknown[]).length));
   }
   if ("seenVersion" in raw) clean.seenVersion = typeof raw.seenVersion === "string" && /^\d+\.\d+\.\d+[\w.-]{0,20}$/.test(raw.seenVersion) ? raw.seenVersion : "";
+  if ("updateMode" in raw && (raw.updateMode === "prompt" || raw.updateMode === "auto")) {
+    clean.updateMode = raw.updateMode;
+    clean.autoUpdate = raw.updateMode === "auto";
+  } else if ("autoUpdate" in raw && typeof raw.autoUpdate === "boolean") {
+    clean.updateMode = raw.autoUpdate ? "auto" : "prompt";
+    clean.autoUpdate = raw.autoUpdate;
+  }
+  if ("dismissedUpdateVersion" in raw && typeof raw.dismissedUpdateVersion === "string" && raw.dismissedUpdateVersion.length <= 64) {
+    clean.dismissedUpdateVersion = raw.dismissedUpdateVersion.trim();
+  }
   if ("onboarding" in raw) clean.onboarding = raw.onboarding === "" || raw.onboarding === "pending" || raw.onboarding === "done" ? raw.onboarding : "done";
   if ("localOnlyAccounts" in raw) {
     const list = Array.isArray(raw.localOnlyAccounts) ? raw.localOnlyAccounts : [];
@@ -1108,7 +1118,7 @@ function applyPrefs(patch: Partial<Prefs>): Prefs {
    * 开发时（`npm start`）跑的是 node_modules 里的 electron.exe，把它登记进启动项，
    * 开机会启动一个空的 Electron 而不是 TokenPulse —— 既没用又难找。
    */
-  if ("autoUpdate" in clean) setAutoUpdate(next.autoUpdate);
+  if ("updateMode" in clean || "autoUpdate" in clean) setUpdateMode(next.updateMode);
   if ("autoLaunch" in clean && app.isPackaged && process.platform !== "linux") {
     app.setLoginItemSettings({
       openAtLogin: next.autoLaunch,
@@ -1325,7 +1335,14 @@ if (!app.requestSingleInstanceLock()) {
       openSettings: () => { revealWindow(); sendToWin("open-page", { page: "pet" }); },
       refresh: () => backgroundRefresh(true, true),
     });
-    initUpdater({ window: () => win, autoUpdate: readPrefs().autoUpdate });
+    const initialPrefs = readPrefs();
+    initUpdater({
+      window: () => win,
+      autoUpdate: initialPrefs.updateMode === "auto",
+      updateMode: initialPrefs.updateMode,
+      dismissedVersion: initialPrefs.dismissedUpdateVersion,
+      persistDismiss: (version) => { writePrefs({ dismissedUpdateVersion: version }); },
+    });
     // 0.4.7：启动稳定后顺手清掉数据目录里一天以前遗留的原子写临时文件（不和首轮扫描抢磁盘）
     setTimeout(() => {
       try {
@@ -1414,7 +1431,10 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("antigravity-accounts:login", async (_event, replaceId?: unknown) => {
       if (replaceId !== undefined && (typeof replaceId !== "string" || replaceId.length > 400)) throw new Error("账号参数无效");
       const result = await loginAntigravityOAuth(typeof replaceId === "string" ? replaceId : undefined);
-      if (result.ok) void antigravityQuota.refresh(true).catch(() => {});
+      if (result.ok) {
+        antigravityQuota.publish();
+        if (antigravityHub()) void antigravityQuota.refresh(false).catch(() => {});
+      }
       return result;
     });
     ipcMain.handle("antigravity-accounts:add-local", async () => {
@@ -1433,7 +1453,6 @@ if (!app.requestSingleInstanceLock()) {
         typeof value === "string" ? value : "",
       );
       if (action === "purge" || (action === "remove" && !status.accounts.some((a) => a.id === id))) antigravityQuota.forgetAccount(id);
-      else if (action === "restore") void antigravityQuota.refresh(true, id).catch(() => {});
       else antigravityQuota.publish();
       return status;
     });
@@ -1536,6 +1555,11 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("update:state", () => updateState());
     ipcMain.handle("update:check", () => checkForUpdates(true));
     ipcMain.handle("update:download", () => downloadUpdate());
+    ipcMain.handle("update:download-and-install", () => downloadAndInstallUpdate());
+    ipcMain.handle("update:snooze", () => snoozeUpdate());
+    ipcMain.handle("update:dismiss", (_event, version?: unknown) =>
+      dismissUpdate(typeof version === "string" && version.length <= 64 ? version : undefined),
+    );
     ipcMain.handle("update:install", () => installUpdate());
     ipcMain.handle("app:version", () => appVersion());
     // 转发记录的文件夹（route-log/，见 route-ledger.ts）。还没有转发过就先建出来，免得打开一个不存在的目录

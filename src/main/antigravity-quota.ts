@@ -9,6 +9,7 @@ import {
   modelFamily,
   splitModelLabel,
   type AgyCredits,
+  type AgyLocalSession,
   type AgyModelQuotaItem,
   type AgyQuotaGroup,
   type AgyStatus,
@@ -18,23 +19,18 @@ import {
   agyAccountIdOf,
   agyDisplayNames,
   agyRefFromIdentity,
-  fetchAntigravityCloudStatus,
   normalizeAgyEmail,
   normalizeShareMode,
   readAgyAccountStore,
   readAgyLoginTimeline,
   recordAgyLocalLogin,
   rememberAgyAccount,
-  renewAgyCredentials,
   resolveAgyLocalOwner,
-  updateAgyProjectId,
   visibleAgyAccounts,
-  type AgyNetDeps,
   type AgyShareMode,
   type StoredAgyAccount,
 } from "../core/antigravity-accounts";
 import { errorText, log } from "../core/app-log";
-import { isExpired } from "../core/credentials";
 import { loadKnowledge, type PriceRule } from "../core/knowledge";
 import { comboKey } from "../core/model-catalog";
 import { estimateCost, priceOf } from "../core/model-pricing";
@@ -48,14 +44,15 @@ import { clearRequestLogCaches, queryRequests, type RequestRow } from "../core/r
 export { robustRecencyEstimate, weightedMedian } from "../core/quota-monitor";
 
 /**
- * Google Antigravity 的多账号额度监控、家庭组共享额度归因与深度防偏移分析。
+ * Google Antigravity 的本机实时额度监控、按账号独立留存历史与家庭组防偏移分析。
  *
- * 支持两种来源协同工作：
- * 1. TokenPulse 独立登录的多个 Google OAuth 账号（`antigravity-accounts.json`）：
- *    自动续期并直连 Google Cloud Code 接口（`loadCodeAssist` / `fetchAvailableModels` / `retrieveUserQuotaSummary`），
- *    即使本机 Antigravity 客户端未打开也能定时查询各账号的 5 小时与周额度；
- * 2. 本机运行中的 Antigravity language server（`GetUserStatus` + `RetrieveUserQuotaSummary`）：
- *    零配置单账号兼容，或为「仅登记本机登录」的账号提供实时数据，并记录本机账号切换时间线。
+ * 额度来源（单账号实时模式）：
+ * - 仅从本机运行中的 Antigravity language server（`GetUserStatus` + `RetrieveUserQuotaSummary`）读取当前正在登录账号的额度，
+ *   不再对已保存的多账号发 Google Cloud Code 云端直连查询；
+ * - 每个登录过的账号都在 `stored.accounts[id]` 中独立保留各自的最后快照、历史采样与整窗容量估算：
+ *   切换账号时界面替换为新账号的数据，切回原账号时无缝继续展示其保留记录；
+ * - 已保存的多账号列表（`antigravity-accounts.json`）继续用于一键切换本机 Antigravity 登录，
+ *   登录时间线（`antigravity-logins.json`）继续用于用量明细的逐条账号归属。
  *
  * 针对 Google One 家庭组共享额度导致的估算偏移，内置四重防偏移机制：
  * - 区间级干净归因（`cleanAgyWindow`）：剥离本机无请求时段由家庭成员或其他设备产生的额度上涨（`offPoints`）；
@@ -280,12 +277,22 @@ export type AgyInsight = {
   priceSource: { version: string | number; updatedAt: string };
 };
 
+export type AgySwitchAccountItem = {
+  id: string;
+  displayName: string;
+  email: string;
+  alias: string;
+  inLocal: boolean;
+  canSwitch: boolean;
+  needsLogin: boolean;
+};
+
 export type AgyAccountQuotaState = {
   id: string;
   displayName: string;
   accountHint: string;
   inLocal: boolean;
-  /** 已保存独立 OAuth 凭据（关掉 Antigravity 客户端也能直连查询）。 */
+  /** 仅本机实时读取模式下恒为 false，保留字段用于前端兼容。 */
   cloudAuth: boolean;
   usable: boolean;
   autoRenew: boolean;
@@ -308,14 +315,22 @@ export type AgyQuotaState = {
   running: boolean;
   loading: boolean;
   conversations?: number;
-  /** 兼容单账号结构：指向当前排在首位（或唯一）的账号状态。 */
+  /** 兼容单账号结构：指向当前本机活跃账号状态。 */
   last?: AgyLast;
   history: AgySample[];
   insight?: AgyInsight;
-  /** 已登记的可见账号数量（0 表示传统零配置本机单槽模式）。 */
+  /** 当前展示的本机活跃账号 ID（零配置尚未读到邮箱时为空）。 */
+  activeAccountId?: string;
+  /** 已登记的可见账号数量（用于多账号一键切换）。 */
   registeredCount: number;
+  /** 仅读取当前运行中账号的额度，不再展示多账号额度列表。 */
   multiAccount: boolean;
+  /** 仅包含当前本机活跃的单个账号（无账号身份时为空数组）。 */
   accounts: AgyAccountQuotaState[];
+  /** 已登记的可见账号清单，供额度详情页顶部快捷切换账号使用（不查其额度）。 */
+  switchAccounts?: AgySwitchAccountItem[];
+  /** 全部已知历史 Antigravity 账号 ID → 显示名，供用量明细筛选回退展示。 */
+  accountLabels?: Record<string, string>;
 };
 
 type LocalTierCatalog = {
@@ -1940,39 +1955,27 @@ function buildTimelineWindow(
   };
 }
 
-function mergeLocalAndCloudStatus(local: AgyStatus, cloud: AgyStatus): AgyStatus {
-  const pickPrimary = local.groups.length >= cloud.groups.length ? local : cloud;
-  const tier = cloud.tier || local.tier;
-  const plan =
-    (cloud.plan && (!local.plan || (local.plan === "Pro" && cloud.plan !== "Pro")))
-      ? cloud.plan
-      : local.plan || cloud.plan;
-  const credits = local.credits ?? cloud.credits;
-  const labels = { ...cloud.labels, ...local.labels };
-  const models = pickPrimary.models ?? local.models ?? cloud.models;
-  return {
-    plan,
-    ...(tier ? { tier } : {}),
-    groups: pickPrimary.groups,
-    labels,
-    ...(models?.length ? { models } : {}),
-    ...(credits ? { credits } : {}),
-  };
-}
+type ResolvedActiveAccount = {
+  id: string;
+  email: string;
+  stored?: StoredAgyAccount;
+  displayName: string;
+  accountHint: string;
+};
 
 export class AntigravityQuota {
   private stored: Stored;
   private loading = false;
-  private loadingAccounts = new Set<string>();
   private running = false;
   private activeLocalEmail = "";
   private activeLocalAccountId = "";
-  private pending?: { manual: boolean; targetAccountId?: string; promise: Promise<AgyQuotaState> };
+  private pending?: { manual: boolean; promise: Promise<AgyQuotaState> };
   private timer?: ReturnType<typeof setInterval>;
+  private switchTimers = new Set<ReturnType<typeof setTimeout>>();
   private stopped = false;
   private readonly file = dataFile("antigravity-quota.json");
   private readonly fetcher: () => Promise<AgyStatus | null>;
-  private readonly cloudFetcher: (account: StoredAgyAccount) => Promise<{ status: AgyStatus; projectId?: string }>;
+  private readonly localSessionFetcher?: () => Promise<AgyLocalSession | null>;
   private readonly now: () => number;
   private rowCache?: { rollupMtime: number; at: number; rows: RequestRow[] };
   private rowCacheTimer?: ReturnType<typeof setTimeout>;
@@ -1988,20 +1991,20 @@ export class AntigravityQuota {
       notify?: (models: string[], used: number, resetAt?: string, accountLabel?: string) => void;
       notifyAt?: () => number;
       fetcher?: () => Promise<AgyStatus | null>;
-      cloudFetcher?: (account: StoredAgyAccount, deps?: AgyNetDeps) => Promise<{ status: AgyStatus; projectId?: string }>;
+      localSessionFetcher?: () => Promise<AgyLocalSession | null>;
       now?: () => number;
     } = {},
   ) {
     this.fetcher = options.fetcher ?? fetchAntigravityStatus;
-    this.cloudFetcher =
-      options.cloudFetcher ??
-      ((account) => fetchAntigravityCloudStatus(account.credential!));
+    this.localSessionFetcher = options.localSessionFetcher;
     this.now = options.now ?? Date.now;
     const raw = readJson<Partial<Stored> | null>(this.file, null);
     this.stored = sanitizeStored(raw);
     this.running = Boolean(antigravityHub());
-    if (this.running) {
-      this.activeLocalAccountId = readAgyLoginTimeline().at(-1)?.id || "";
+    const lastSpan = readAgyLoginTimeline().at(-1);
+    if (lastSpan?.id) {
+      this.activeLocalAccountId = lastSpan.id;
+      if (lastSpan.email) this.activeLocalEmail = normalizeAgyEmail(lastSpan.email);
     }
   }
 
@@ -2015,10 +2018,9 @@ export class AntigravityQuota {
 
   /** 判断零配置时期积攒的顶层历史采样真正属于哪个账号，防止先添加了另一个账号后被误继承。 */
   private legacyOwnerId(visible: StoredAgyAccount[]): string {
-    if (!visible.length) return "";
     const spans = readAgyLoginTimeline();
     const visibleIds = new Set(visible.map((a) => a.id));
-    const spanOwner = spans.find((s) => visibleIds.has(s.id))?.id || spans[0]?.id || "";
+    const spanOwner = (visibleIds.size ? spans.find((s) => visibleIds.has(s.id))?.id : undefined) || spans[0]?.id || "";
     if (spanOwner) return spanOwner;
     if (this.activeLocalEmail) {
       const localId = agyAccountIdOf(agyRefFromIdentity(this.activeLocalEmail));
@@ -2094,42 +2096,124 @@ export class AntigravityQuota {
     clearRequestLogCaches();
   }
 
+  /** 确定当前本机活跃的单个 Antigravity 账号（优先正在运行的本机登录，其次最近一次本机登录时间线）。 */
+  private resolveActiveAccount(visible: StoredAgyAccount[]): ResolvedActiveAccount | null {
+    const allStored = readAgyAccountStore().accounts;
+    const spans = readAgyLoginTimeline();
+    const names = agyDisplayNames(visible);
+
+    let id = "";
+    let email = "";
+    let stored: StoredAgyAccount | undefined;
+
+    if (this.activeLocalEmail) {
+      stored =
+        visible.find((a) => normalizeAgyEmail(a.email) === this.activeLocalEmail) ??
+        allStored.find((a) => normalizeAgyEmail(a.email) === this.activeLocalEmail);
+      id = stored?.id || this.activeLocalAccountId || agyAccountIdOf(agyRefFromIdentity(this.activeLocalEmail));
+      email = stored?.email || this.activeLocalEmail;
+    } else if (this.activeLocalAccountId) {
+      stored =
+        visible.find((a) => a.id === this.activeLocalAccountId) ??
+        allStored.find((a) => a.id === this.activeLocalAccountId);
+      const span = [...spans].reverse().find((s) => s.id === this.activeLocalAccountId);
+      id = stored?.id || this.activeLocalAccountId;
+      email = stored?.email || span?.email || "";
+    } else if (spans.length > 0) {
+      const lastSpan = spans[spans.length - 1];
+      if (lastSpan?.id) {
+        stored = visible.find((a) => a.id === lastSpan.id) ?? allStored.find((a) => a.id === lastSpan.id);
+        id = stored?.id || lastSpan.id;
+        email = stored?.email || lastSpan.email || "";
+      }
+    }
+
+    if (!id && visible.length > 0) {
+      stored = visible[0];
+      id = stored.id;
+      email = stored.email || "";
+    }
+    if (!id) return null;
+
+    const visIdx = visible.findIndex((a) => a.id === id);
+    let displayName = "";
+    let accountHint = "";
+    if (visIdx >= 0) {
+      const acc = visible[visIdx];
+      displayName = names[visIdx] || "";
+      accountHint = acc.alias || (visible.length > 1 ? acc.email || acc.label : "");
+    } else if (stored) {
+      displayName = stored.alias || (email ? email.replace(/@.*$/, "").trim() : "");
+      accountHint = stored.alias || email || stored.label || "";
+    } else if (email) {
+      const distinctIds = new Set(spans.map((s) => s.id).filter(Boolean));
+      const show = distinctIds.size > 1 || visible.length > 0;
+      displayName = show ? email.replace(/@.*$/, "").trim() : "";
+      accountHint = show ? email : "";
+    }
+
+    return { id, email, stored, displayName, accountHint };
+  }
+
+  private buildAccountLabels(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const span of readAgyLoginTimeline()) {
+      if (span.id && span.email) out[span.id] = span.email;
+    }
+    for (const acc of readAgyAccountStore().accounts) {
+      out[acc.id] = acc.alias || acc.email || acc.label || acc.id;
+    }
+    return out;
+  }
+
+  private buildSwitchAccounts(visible: StoredAgyAccount[], active: ResolvedActiveAccount | null): AgySwitchAccountItem[] {
+    const names = agyDisplayNames(visible);
+    const activeEmailNorm = normalizeAgyEmail(active?.email || this.activeLocalEmail || "");
+    const activeId = active?.id || this.activeLocalAccountId || "";
+    return visible.map((acc, index) => {
+      const inLocal = activeEmailNorm
+        ? normalizeAgyEmail(acc.email) === activeEmailNorm
+        : Boolean(activeId && acc.id === activeId);
+      const canSwitch = Boolean(acc.credential?.refreshToken) && !acc.renewFailed;
+      const needsLogin = Boolean(acc.renewFailed);
+      return {
+        id: acc.id,
+        displayName: acc.alias || names[index] || acc.email || acc.label || "未命名账号",
+        email: acc.email || "",
+        alias: acc.alias || "",
+        inLocal,
+        canSwitch,
+        needsLogin,
+      };
+    });
+  }
+
   /** 轻量获取当前本机活跃 Antigravity 账号 ID（不触发 30 天 JSONL 流水扫描）。 */
   localAccountId(): string {
     const visible = visibleAgyAccounts();
-    if (visible.length) {
-      const local = visible.find((acc) =>
-        this.activeLocalEmail
-          ? normalizeAgyEmail(acc.email) === this.activeLocalEmail
-          : Boolean(this.running && this.activeLocalAccountId && acc.id === this.activeLocalAccountId),
-      );
-      if (local) return local.id;
-    }
-    return resolveAgyLocalOwner(this.now()) || visible[0]?.id || "antigravity";
+    const active = this.resolveActiveAccount(visible);
+    return active?.id || resolveAgyLocalOwner(this.now()) || visible[0]?.id || "antigravity";
   }
 
   /**
    * 托盘提示、托盘小面板与桌宠专用的轻量账号摘要：
-   * 直接读取内存中的 `stored.last` 与已命中的 `insightCache`，绝不触发几十 MB 请求流水文件的同步扫描。
+   * 仅返回当前本机活跃的单个 Antigravity 账号，绝不触发几十 MB 请求流水文件的同步扫描。
    */
   lightPetAccounts(now = this.now(), pressurePrefs = readPressurePrefs()): PetAccount[] {
     const visible = visibleAgyAccounts();
-    if (!visible.length) {
+    const active = this.resolveActiveAccount(visible);
+    if (!active) {
       const effLast = this.effectiveLastOf(this.stored.last);
       const cached = this.insightCache.get("antigravity")?.insight;
       const single = slotToPetAccount("antigravity", "", effLast, cached, now, pressurePrefs);
       return single ? [single] : [];
     }
     const legacyOwner = this.legacyOwnerId(visible);
-    const names = agyDisplayNames(visible);
-    return visible
-      .map((acc, index) => {
-        const slot = this.slotOf(acc.id, acc.id === legacyOwner);
-        const effLast = this.effectiveLastOf(slot.last);
-        const cached = this.insightCache.get(acc.id)?.insight;
-        return slotToPetAccount(acc.id, names[index] || "", effLast, cached, now, pressurePrefs);
-      })
-      .filter((item): item is PetAccount => item !== null);
+    const slot = this.slotOf(active.id, active.id === legacyOwner);
+    const effLast = this.effectiveLastOf(slot.last);
+    const cached = this.insightCache.get(active.id)?.insight;
+    const single = slotToPetAccount(active.id, active.displayName, effLast, cached, now, pressurePrefs);
+    return single ? [single] : [];
   }
 
   recentRows(now = this.now()): RequestRow[] {
@@ -2466,8 +2550,11 @@ export class AntigravityQuota {
     const since = now - SHOW_MS;
     const allRows = this.recentRows(now);
     const visible = visibleAgyAccounts();
+    const active = this.resolveActiveAccount(visible);
+    const switchAccounts = this.buildSwitchAccounts(visible, active);
+    const accountLabels = this.buildAccountLabels();
 
-    if (!visible.length) {
+    if (!active) {
       const effLast = this.effectiveLastOf(this.stored.last);
       const insight = this.buildInsight(now, "antigravity", this.stored, allRows, DEFAULT_SHARE_CONTEXT);
       return {
@@ -2478,18 +2565,37 @@ export class AntigravityQuota {
         ...(effLast ? { last: effLast } : {}),
         history: this.stored.history.filter((sample) => sample.at >= since),
         insight,
-        registeredCount: 0,
+        registeredCount: visible.length,
         multiAccount: false,
         accounts: [],
+        switchAccounts,
+        accountLabels,
       };
     }
 
     const legacyOwner = this.legacyOwnerId(visible);
     const names = agyDisplayNames(visible);
-    const linkInput = visible.map((acc) => ({
+    const slot = this.slotOf(active.id, active.id === legacyOwner);
+
+    // 仍基于已留存的各账号最近快照做家庭组共享池识别，以便当前运行账号的容量防偏移校准与同池请求归并保持准确
+    const linkCandidates = visible.some((a) => a.id === active.id)
+      ? visible
+      : [
+          ...visible,
+          {
+            id: active.id,
+            ref: active.id.replace(/^antigravity:/, ""),
+            email: active.email,
+            label: active.email || active.displayName || "账号",
+            shareMode: active.stored?.shareMode ?? "auto",
+            createdAt: 0,
+            lastSeenAt: 0,
+          } as StoredAgyAccount,
+        ];
+    const linkInput = linkCandidates.map((acc) => ({
       id: acc.id,
       shareMode: normalizeShareMode(acc.shareMode),
-      last: this.slotOf(acc.id, acc.id === legacyOwner).last,
+      last: this.stored.accounts?.[acc.id]?.last ?? (acc.id === legacyOwner ? this.stored.last : undefined),
     }));
     const familyLinks = detectFamilyLinks(linkInput);
     const nameById = new Map<string, string>();
@@ -2497,64 +2603,55 @@ export class AntigravityQuota {
       nameById.set(acc.id, names[i] || acc.alias || acc.email.replace(/@.*$/, "") || "账号");
     });
 
-    const accountStates: AgyAccountQuotaState[] = visible.map((acc, index) => {
-      const slot = this.slotOf(acc.id, acc.id === legacyOwner);
-      const inLocal = this.activeLocalEmail
-        ? normalizeAgyEmail(acc.email) === this.activeLocalEmail
-        : Boolean(this.running && this.activeLocalAccountId && acc.id === this.activeLocalAccountId);
-      const cloudAuth = Boolean(acc.credential && !isExpired(acc.credential, now) && !acc.renewFailed);
-      const usable = cloudAuth || inLocal;
-      const autoRenew = Boolean(acc.credential?.refreshToken) && !acc.renewFailed;
-      const needsLogin = Boolean(acc.renewFailed) && !inLocal;
-      const waitLocal = !acc.credential && !inLocal;
-      const shareMode = normalizeShareMode(acc.shareMode);
-      const link = familyLinks.get(acc.id);
-      const peerIds = link?.peers ?? [];
-      const peerNames = peerIds.map((id) => nameById.get(id) || id);
-      const familyShared = shareMode === "family" || Boolean(link?.detected);
-      const scopedRows = this.rowsForAccount(allRows, acc.id, visible.length, new Set(peerIds), inLocal);
-      const shareCtx: ShareContext = {
-        mode: shareMode,
-        familyShared,
-        familyPeers: peerNames,
-      };
-      const effLast = this.effectiveLastOf(slot.last);
-      const insight = this.buildInsight(now, acc.id, slot, scopedRows, shareCtx);
-      const displayName = names[index] || "";
-      const accountHint = acc.alias || (visible.length > 1 ? acc.email || acc.label : "");
-      return {
-        id: acc.id,
-        displayName,
-        accountHint,
-        inLocal,
-        cloudAuth,
-        usable,
-        autoRenew,
-        waitLocal,
-        needsLogin,
-        shareMode,
-        ...(link?.familyGroupId ? { familyGroupId: link.familyGroupId } : {}),
-        familyShared,
-        familyPeers: peerNames,
-        loading: this.loading || this.loadingAccounts.has(acc.id),
-        ...(effLast ? { last: effLast } : {}),
-        history: slot.history.filter((sample) => sample.at >= since),
-        insight,
-      };
-    });
+    const shareMode = normalizeShareMode(active.stored?.shareMode);
+    const link = familyLinks.get(active.id);
+    const peerIds = link?.peers ?? [];
+    const peerNames = peerIds.map((id) => nameById.get(id) || id);
+    const familyShared = shareMode === "family" || Boolean(link?.detected);
+    const scopedRows = this.rowsForAccount(allRows, active.id, Math.max(visible.length, 1), new Set(peerIds), true);
+    const shareCtx: ShareContext = {
+      mode: shareMode,
+      familyShared,
+      familyPeers: peerNames,
+    };
+    const effLast = this.effectiveLastOf(slot.last);
+    const insight = this.buildInsight(now, active.id, slot, scopedRows, shareCtx);
+    const history = slot.history.filter((sample) => sample.at >= since);
 
-    const lead = accountStates[0];
+    const activeState: AgyAccountQuotaState = {
+      id: active.id,
+      displayName: active.displayName,
+      accountHint: active.accountHint,
+      inLocal: true,
+      cloudAuth: false,
+      usable: this.running,
+      autoRenew: Boolean(active.stored?.credential?.refreshToken) && !active.stored?.renewFailed,
+      waitLocal: false,
+      needsLogin: false,
+      shareMode,
+      ...(link?.familyGroupId ? { familyGroupId: link.familyGroupId } : {}),
+      familyShared,
+      familyPeers: peerNames,
+      loading: this.loading,
+      ...(effLast ? { last: effLast } : {}),
+      history,
+      insight,
+    };
+
     return {
       installed: this.installed(),
-      running: this.running || accountStates.some((a) => a.cloudAuth || a.inLocal),
-      loading: this.loading || this.loadingAccounts.size > 0,
-      conversations: lead?.insight?.conversations ?? antigravityConversationFiles().length,
-      ...(lead?.last ? { last: lead.last } : {}),
-      history: lead?.history ?? [],
-      ...(lead?.insight ? { insight: lead.insight } : {}),
-      registeredCount: accountStates.length,
-      multiAccount: accountStates.length > 1,
-      accounts: accountStates,
+      running: this.running,
+      loading: this.loading,
+      conversations: insight.conversations,
+      ...(effLast ? { last: effLast } : {}),
+      history,
+      insight,
+      activeAccountId: active.id,
+      registeredCount: visible.length,
+      multiAccount: false,
+      accounts: [activeState],
+      switchAccounts,
+      accountLabels,
     };
   }
 
@@ -2571,25 +2668,27 @@ export class AntigravityQuota {
     };
 
     const visible = visibleAgyAccounts();
+    const active = this.resolveActiveAccount(visible);
     const rawAccountId = typeof q.accountId === "string" && q.accountId ? q.accountId : "antigravity";
-    const matchedAcc = visible.find((a) => a.id === rawAccountId);
-    const targetAcc = matchedAcc ?? visible[0];
-    const effectiveId = matchedAcc ? matchedAcc.id : visible[0]?.id ?? "antigravity";
+    const explicit = rawAccountId.startsWith("antigravity:") ? rawAccountId : "";
+    const matchedAcc = explicit ? visible.find((a) => a.id === explicit) : undefined;
+    const effectiveId = explicit || active?.id || "antigravity";
+    const targetAcc = matchedAcc ?? (effectiveId === active?.id ? active?.stored : visible.find((a) => a.id === effectiveId));
     const legacyOwner = this.legacyOwnerId(visible);
-    const slot = matchedAcc || visible.length ? this.slotOf(effectiveId, effectiveId === legacyOwner) : this.stored;
+    const slot = effectiveId !== "antigravity" ? this.slotOf(effectiveId, effectiveId === legacyOwner) : this.stored;
     const soloMode = targetAcc ? normalizeShareMode(targetAcc.shareMode) === "solo" : false;
 
     const allRows = this.recentRows(now);
     let rows = allRows;
-    if (visible.length && effectiveId !== "antigravity") {
+    if (effectiveId !== "antigravity") {
       const linkInput = visible.map((acc) => ({
         id: acc.id,
         shareMode: normalizeShareMode(acc.shareMode),
         last: this.stored.accounts?.[acc.id]?.last ?? (acc.id === legacyOwner ? this.stored.last : undefined),
       }));
       const links = detectFamilyLinks(linkInput).get(effectiveId);
-      const inLocal = Boolean(this.activeLocalEmail && targetAcc && normalizeAgyEmail(targetAcc.email) === this.activeLocalEmail);
-      rows = this.rowsForAccount(allRows, effectiveId, visible.length, new Set(links?.peers ?? []), inLocal);
+      const inLocal = Boolean(active && effectiveId === active.id);
+      rows = this.rowsForAccount(allRows, effectiveId, Math.max(visible.length, 1), new Set(links?.peers ?? []), inLocal);
     }
 
     const last = slot.last;
@@ -2662,10 +2761,11 @@ export class AntigravityQuota {
           })();
 
     const visible = visibleAgyAccounts();
+    const active = this.resolveActiveAccount(visible);
+    const effectiveId = accountId && accountId.startsWith("antigravity:") ? accountId : active?.id;
     let rows = baseRows;
-    if (accountId && accountId.startsWith("antigravity:") && visible.length > 1) {
-      const target = visible.find((a) => a.id === accountId);
-      const inLocal = Boolean(this.activeLocalEmail && target && normalizeAgyEmail(target.email) === this.activeLocalEmail);
+    if (effectiveId && effectiveId.startsWith("antigravity:")) {
+      const inLocal = Boolean(active && effectiveId === active.id);
       const legacyOwner = this.legacyOwnerId(visible);
       const links = detectFamilyLinks(
         visible.map((acc) => ({
@@ -2673,8 +2773,8 @@ export class AntigravityQuota {
           shareMode: normalizeShareMode(acc.shareMode),
           last: this.stored.accounts?.[acc.id]?.last ?? (acc.id === legacyOwner ? this.stored.last : undefined),
         })),
-      ).get(accountId);
-      rows = this.rowsForAccount(baseRows, accountId, visible.length, new Set(links?.peers ?? []), inLocal);
+      ).get(effectiveId);
+      rows = this.rowsForAccount(baseRows, effectiveId, Math.max(visible.length, 1), new Set(links?.peers ?? []), inLocal);
     }
 
     const measured = rows
@@ -2697,6 +2797,8 @@ export class AntigravityQuota {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    for (const t of this.switchTimers) clearTimeout(t);
+    this.switchTimers.clear();
     if (this.rowCacheTimer) clearTimeout(this.rowCacheTimer);
     this.rowCacheTimer = undefined;
     this.rowCache = undefined;
@@ -2719,7 +2821,7 @@ export class AntigravityQuota {
     } catch { /* 存不下来：这次的结果还在内存里 */ }
   }
 
-  /** 切换本机 Antigravity 账号后立刻同步当前活跃身份，并在重启就绪后补刷一次额度与本机状态。 */
+  /** 切换本机 Antigravity 账号后立刻同步当前活跃身份（界面立即替换到目标账号并展示其留存记录），重启就绪后补刷实时额度。 */
   onAccountSwitched(email: string, restarted: boolean) {
     const norm = normalizeAgyEmail(email);
     const at = this.now();
@@ -2727,29 +2829,35 @@ export class AntigravityQuota {
       this.activeLocalEmail = norm;
       this.activeLocalAccountId = recordAgyLocalLogin(email, at);
     }
-    if (restarted) this.running = true;
+    this.running = Boolean(restarted);
     this.publish();
     if (restarted && !this.stopped) {
-      setTimeout(() => {
-        if (this.stopped) return;
-        void this.syncLocalLogin()
-          .then(() => this.refresh(false))
-          .catch(() => {});
-      }, 6_000).unref();
+      for (const delay of [5_000, 12_000]) {
+        const t = setTimeout(() => {
+          this.switchTimers.delete(t);
+          if (this.stopped) return;
+          void this.syncLocalLogin()
+            .then(() => this.refresh(false))
+            .catch(() => {});
+        }, delay);
+        t.unref?.();
+        this.switchTimers.add(t);
+      }
     }
   }
 
   /** 快速同步本机正在运行的 Antigravity IDE 登录态到时间线（供刷新前调用，Antigravity 未开时零开销）。 */
   async syncLocalLogin(): Promise<void> {
-    if (this.options.fetcher || !antigravityHub()) return;
-    const sess = await fetchAntigravityLocalSession().catch(() => null);
+    if (this.options.fetcher && !this.localSessionFetcher) return;
+    if (!this.localSessionFetcher && !antigravityHub()) return;
+    const sess = await (this.localSessionFetcher ? this.localSessionFetcher() : fetchAntigravityLocalSession()).catch(() => null);
     if (!sess) return;
     this.running = true;
     const at = this.now();
     if (sess.email) {
       this.activeLocalEmail = normalizeAgyEmail(sess.email);
       this.activeLocalAccountId = recordAgyLocalLogin(sess.email, at);
-      if (visibleAgyAccounts().length > 0) {
+      if (readAgyAccountStore().accounts.length > 0) {
         try {
           rememberAgyAccount({ email: sess.email, label: sess.email || sess.name }, false, at);
         } catch { /* 尊重 removed / hidden */ }
@@ -2757,25 +2865,23 @@ export class AntigravityQuota {
     }
   }
 
-  refresh(manual: boolean, targetAccountId?: string): Promise<AgyQuotaState> {
+  refresh(manual: boolean, _targetAccountId?: string): Promise<AgyQuotaState> {
     if (this.pending) {
       const pending = this.pending;
-      const sameTarget = pending.targetAccountId === targetAccountId;
-      if (manual ? pending.manual && sameTarget : sameTarget || !pending.targetAccountId) return pending.promise;
-      const refreshTarget = () => this.refresh(manual, targetAccountId);
-      return pending.promise.then(refreshTarget, refreshTarget);
+      if (manual ? pending.manual : true) return pending.promise;
+      const rerun = () => this.refresh(manual);
+      return pending.promise.then(rerun, rerun);
     }
-    const hasAccounts = visibleAgyAccounts().length > 0;
-    if (!manual && !hasAccounts && !antigravityDirs().some((dir) => fs.existsSync(dir))) {
+    if (!manual && !this.localSessionFetcher && !this.options.fetcher && !antigravityHub() && !antigravityDirs().some((dir) => fs.existsSync(dir))) {
       if (this.options.hasListener && !this.options.hasListener()) {
-        return Promise.resolve({ installed: this.installed(), running: this.running, loading: false, history: [], registeredCount: 0, multiAccount: false, accounts: [] });
+        return Promise.resolve({ installed: this.installed(), running: this.running, loading: false, history: [], registeredCount: visibleAgyAccounts().length, multiAccount: false, accounts: [] });
       }
       return Promise.resolve(this.state());
     }
-    const promise = Promise.resolve().then(() => this.refreshNow(manual, targetAccountId)).finally(() => {
+    const promise = Promise.resolve().then(() => this.refreshNow(manual)).finally(() => {
       this.pending = undefined;
     });
-    this.pending = { manual, targetAccountId, promise };
+    this.pending = { manual, promise };
     return promise;
   }
 
@@ -2794,174 +2900,67 @@ export class AntigravityQuota {
     this.check(groups, slot, accountLabel);
   }
 
-  private async refreshNow(manual: boolean, targetAccountId?: string): Promise<AgyQuotaState> {
+  private async refreshNow(manual: boolean): Promise<AgyQuotaState> {
     this.loading = true;
     if (manual) this.publish();
     const at = this.now();
     let nextState!: AgyQuotaState;
 
     try {
-      const visible = visibleAgyAccounts();
-      if (!visible.length) {
-        // 传统零配置单账号模式：优先读取本地完整会话，顺带记下本机当时登录的账号时间线，日后切多账号时不丢失归属
-        let status: AgyStatus | null = null;
-        if (this.options.fetcher) {
-          status = await this.fetcher();
-        } else {
-          const sess = await fetchAntigravityLocalSession().catch(() => null);
-          if (sess) {
-            status = sess.status;
-            if (sess.email) {
-              this.activeLocalEmail = normalizeAgyEmail(sess.email);
-              this.activeLocalAccountId = recordAgyLocalLogin(sess.email, at);
-            }
-          }
-        }
-        this.running = Boolean(status);
-        if (!status) {
-          if (manual) {
-            this.stored.last = {
-              ...(this.stored.last ?? { groups: [] }),
-              at: this.stored.last?.at ?? at,
-              ok: this.stored.last?.ok ?? false,
-              error: "Antigravity 没有在运行，打开它之后才能查到额度",
-            };
-          }
-        } else {
-          this.recordLocalCatalog(status, at);
-          this.applyStatusToSlot(this.stored, status, at);
-        }
+      let localSession: AgyLocalSession | null = null;
+      if (this.localSessionFetcher) {
+        localSession = await this.localSessionFetcher();
+      } else if (this.options.fetcher) {
+        const st = await this.fetcher();
+        if (st) localSession = { status: st, email: this.activeLocalEmail, name: "" };
       } else {
-        // 多账号模式：先自动续期快过期的 OAuth 账号，并顺带探一次本机运行中的 Antigravity
-        await renewAgyCredentials(at).catch(() => 0);
-        const refreshedVisible = visibleAgyAccounts();
-        const names = agyDisplayNames(refreshedVisible);
+        localSession = await fetchAntigravityLocalSession().catch(() => null);
+      }
 
-        let localSession: { status: AgyStatus; email: string } | null = null;
-        if (this.options.fetcher) {
-          const st = await this.fetcher().catch(() => null);
-          this.running = Boolean(st);
-          if (st) localSession = { status: st, email: this.activeLocalEmail };
-        } else {
-          const sess = await fetchAntigravityLocalSession().catch(() => null);
-          this.running = Boolean(sess);
-          if (sess) {
-            this.activeLocalEmail = normalizeAgyEmail(sess.email);
-            if (sess.email) this.activeLocalAccountId = recordAgyLocalLogin(sess.email, at);
-            localSession = { status: sess.status, email: sess.email };
-          } else {
-            this.activeLocalEmail = "";
-            this.activeLocalAccountId = "";
+      this.running = Boolean(localSession);
+      if (localSession) {
+        if (localSession.email) {
+          this.activeLocalEmail = normalizeAgyEmail(localSession.email);
+          this.activeLocalAccountId = recordAgyLocalLogin(localSession.email, at);
+          if (readAgyAccountStore().accounts.length > 0) {
+            try {
+              rememberAgyAccount({ email: localSession.email, label: localSession.email || localSession.name }, false, at);
+            } catch { /* 尊重 removed / hidden */ }
           }
         }
-        // 在本机登录身份确认并写入 antigravity-logins.json 之后再判定零配置历史原主，防止首轮误丢历史
-        const legacyOwner = this.legacyOwnerId(refreshedVisible);
-
-        if (localSession?.status) {
-          this.recordLocalCatalog(localSession.status, at);
-        }
-
-        const targets = targetAccountId
-          ? refreshedVisible.filter((a) => a.id === targetAccountId)
-          : refreshedVisible;
-
-        await Promise.all(
-          targets.map(async (account) => {
-            const idx = refreshedVisible.findIndex((a) => a.id === account.id);
-            const slot = this.slotOf(account.id, account.id === legacyOwner);
-            const label = names[idx] || account.alias || "";
-            const inLocal = Boolean(
-              localSession?.email && normalizeAgyEmail(account.email) === normalizeAgyEmail(localSession.email),
-            );
-            const hasCloudCred = Boolean(account.credential && !isExpired(account.credential, at) && !account.renewFailed);
-
-            this.loadingAccounts.add(account.id);
-            try {
-              if (hasCloudCred) {
-                try {
-                  const res = await this.cloudFetcher(account);
-                  if (res.projectId) updateAgyProjectId(account.id, res.projectId);
-                  let finalStatus = res.status;
-                  if (inLocal && localSession?.status) {
-                    finalStatus = mergeLocalAndCloudStatus(localSession.status, res.status);
-                    this.recordLocalCatalog(finalStatus, at);
-                  } else {
-                    const cat = this.findLocalCatalogForTier(res.status.tier, res.status.plan);
-                    const enriched = enrichGroupsAndModelsWithCatalog(res.status.groups, res.status.models, cat, false);
-                    if (enriched.changed) {
-                      finalStatus = {
-                        ...res.status,
-                        groups: enriched.groups,
-                        ...(enriched.models?.length ? { models: enriched.models } : {}),
-                      };
-                    }
-                  }
-                  this.applyStatusToSlot(slot, finalStatus, at, label);
-                  return;
-                } catch (cloudErr) {
-                  // 若 Cloud Code 暂时网络波动，且本机正好开着同一个账号，回退本机接口不中断
-                  if (inLocal && localSession) {
-                    this.applyStatusToSlot(slot, localSession.status, at, label);
-                    return;
-                  }
-                  throw cloudErr;
-                }
-              }
-
-              if (inLocal && localSession) {
-                this.applyStatusToSlot(slot, localSession.status, at, label);
-                return;
-              }
-
-              if (manual) {
-                const reason = account.renewFailed
-                  ? `登录已失效（${account.renewFailed}），请在「设置 → 官方账号」点「重新授权」`
-                  : account.credential
-                    ? "登录凭据已过期，等待自动续期或在设置里点「重新授权」"
-                    : "该账号仅登记了本机登录（未保存独立凭据）；打开 Antigravity 切到该账号，或在设置里点「重新授权」后关掉客户端也能查额度";
-                slot.last = {
-                  ...(slot.last ?? { groups: [] }),
-                  at: slot.last?.at ?? at,
-                  ok: slot.last?.ok ?? false,
-                  error: reason,
-                };
-              }
-            } catch (err) {
-              log.warn("antigravity", `账号 ${account.id} 额度查询失败：` + errorText(err));
-              slot.last = {
-                ...(slot.last ?? { groups: [] }),
-                at: slot.last?.ok ? slot.last.at : at,
-                ok: false,
-                error: err instanceof Error ? err.message : "查询失败",
-              };
-            } finally {
-              this.loadingAccounts.delete(account.id);
-            }
-          }),
-        );
-
-        // 仅当顶层历史已经落入对应账号（或无待归属的原主账号）时同步兼容槽；重读当前可见列表，避免复活刷新途中已 purge 的账号
-        const currentVisible = visibleAgyAccounts();
-        const firstAcc = currentVisible[0];
-        const waitingLegacyOwner = Boolean(legacyOwner && !this.stored.accounts?.[legacyOwner]);
-        if (firstAcc && !waitingLegacyOwner && this.stored.accounts?.[firstAcc.id]) {
-          const firstSlot = this.stored.accounts[firstAcc.id];
-          this.stored.last = firstSlot.last;
-          this.stored.history = firstSlot.history;
-        }
+        const visible = visibleAgyAccounts();
+        const legacyOwner = this.legacyOwnerId(visible);
+        const active = this.resolveActiveAccount(visible);
+        const slot = active ? this.slotOf(active.id, active.id === legacyOwner) : this.stored;
+        this.recordLocalCatalog(localSession.status, at);
+        this.applyStatusToSlot(slot, localSession.status, at, active?.displayName || undefined);
+      } else if (manual) {
+        const visible = visibleAgyAccounts();
+        const legacyOwner = this.legacyOwnerId(visible);
+        const active = this.resolveActiveAccount(visible);
+        const slot = active ? this.slotOf(active.id, active.id === legacyOwner) : this.stored;
+        slot.last = {
+          ...(slot.last ?? { groups: [] }),
+          at: slot.last?.at ?? at,
+          ok: slot.last?.ok ?? false,
+          error: "Antigravity 没有在运行，打开它之后才能查到额度",
+        };
       }
     } catch (error) {
       this.running = Boolean(antigravityHub());
       log.warn("antigravity", "额度查询失败：" + errorText(error));
-      this.stored.last = {
-        ...(this.stored.last ?? { groups: [] }),
-        at: this.stored.last?.ok ? this.stored.last.at : at,
+      const visible = visibleAgyAccounts();
+      const legacyOwner = this.legacyOwnerId(visible);
+      const active = this.resolveActiveAccount(visible);
+      const slot = active ? this.slotOf(active.id, active.id === legacyOwner) : this.stored;
+      slot.last = {
+        ...(slot.last ?? { groups: [] }),
+        at: slot.last?.ok ? slot.last.at : at,
         ok: false,
         error: error instanceof Error ? error.message : "查询失败",
       };
     } finally {
       this.loading = false;
-      this.loadingAccounts.clear();
       this.save();
       const skipFull = !manual && Boolean(this.options.hasListener && !this.options.hasListener());
       if (skipFull) {
@@ -2972,7 +2971,7 @@ export class AntigravityQuota {
           loading: false,
           history: [],
           registeredCount: visibleNow.length,
-          multiAccount: visibleNow.length > 1,
+          multiAccount: false,
           accounts: [],
         };
         if (!this.stopped) this.options.onBackgroundUpdated?.();

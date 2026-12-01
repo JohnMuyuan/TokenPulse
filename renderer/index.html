@@ -588,8 +588,8 @@
           </div>
         </div>
         <div class="setting-block">
-          <div class="setting-title setting-title-row" data-tip="开启自动更新后会在后台检查并下载新版本，窗口收进托盘或最小化时静默安装并自动重启。" data-tip-label="自动更新说明"><span>软件更新</span></div>
-          <p class="setting-hint">检查版本与配置后台自动更新</p>
+          <div class="setting-title setting-title-row" data-tip="默认在发现新版本时于软件内弹出合并后的更新日志，点「下载并更新」即自动安装并重启；也可切换为后台静默更新。便携版同样支持弹窗提醒并跳转 GitHub 下载。" data-tip-label="自动更新说明"><span>软件更新</span></div>
+          <p class="setting-hint">检查新版本与配置更新提醒方式</p>
           <div id="update-card" class="update-card"></div>
           <div id="update-auto" class="update-auto"></div>
         </div>
@@ -642,6 +642,31 @@
     </div>
   </section>
 </div>
+
+<dialog id="update-modal" class="update-modal" closedby="closerequest" aria-labelledby="update-modal-title">
+  <header class="update-modal-head">
+    <span class="update-modal-icon" aria-hidden="true"><svg class="icon"><use href="#i-update"/></svg></span>
+    <div class="update-modal-head-text">
+      <h1 id="update-modal-title">发现新版本</h1>
+      <div class="update-modal-meta">
+        <span id="update-modal-versions" class="update-modal-ver-pill" translate="no"></span>
+        <span id="update-modal-count" class="update-modal-count-pill" hidden></span>
+      </div>
+    </div>
+    <button id="update-modal-close" class="icon-circle" type="button" aria-label="稍后提醒"><svg class="icon"><use href="#i-close"/></svg></button>
+  </header>
+  <div id="update-modal-body" class="update-modal-body">
+    <div id="update-modal-notes" class="update-modal-notes"></div>
+    <div id="update-modal-progress" class="update-modal-progress" hidden></div>
+  </div>
+  <footer class="update-modal-foot">
+    <button id="update-modal-dismiss" class="text-btn update-modal-dismiss" type="button">本次更新不再提醒</button>
+    <div class="update-modal-foot-right">
+      <button id="update-modal-later" class="btn" type="button">稍后提醒</button>
+      <button id="update-modal-action" class="btn btn-accent" type="button" autofocus><svg class="icon"><use href="#i-download"/></svg><span id="update-modal-action-text">下载并更新</span></button>
+    </div>
+  </footer>
+</dialog>
 
 <div id="option-menu" class="option-menu" role="menu" hidden></div>
 

@@ -127,6 +127,11 @@ export function accountLabels(): AccountLabels {
     const snapAccount = account.cliAuth?.account as Record<string, unknown> | undefined;
     rememberOrg(account.kind, account.id, snapAccount?.organizationUuid);
   }
+  for (const span of readAgyLoginTimeline()) {
+    if (!span?.id || !span.email) continue;
+    labels.set(span.id, span.email);
+    emails.set(span.id, span.email);
+  }
   for (const account of readAgyAccountStore().accounts) {
     labels.set(account.id, account.alias || account.email || account.label || account.id);
     if (account.email) {
@@ -181,10 +186,10 @@ export function resolveAccount(
       else break;
     }
     if (hit) {
-      return hit.id ? { id: hit.id, label: labels.get(hit.id) ?? "本机 Antigravity", basis: "timeline" } : null;
+      return hit.id ? { id: hit.id, label: labels.get(hit.id) ?? hit.email ?? "本机 Antigravity", basis: "timeline" } : null;
     }
     const first = spans.find((item) => item.id);
-    return first ? { id: first.id, label: labels.get(first.id) ?? "本机 Antigravity", basis: "inferred" } : null;
+    return first ? { id: first.id, label: labels.get(first.id) ?? first.email ?? "本机 Antigravity", basis: "inferred" } : null;
   }
   const orgKey = typeof evidence.org === "string" && evidence.org.trim() ? `${kind}:${evidence.org.trim().toLowerCase()}` : "";
   const orgAccountId = orgKey && labels.orgs ? labels.orgs.get(orgKey) ?? undefined : undefined;

@@ -84,10 +84,55 @@ app.whenReady().then(async () => {
     check("在托盘里被更新的，重启后也只进托盘", updater.consumeRelaunchHidden() === true);
     check("重启标记读过就删，下次正常启动不受影响", updater.consumeRelaunchHidden() === false);
 
-    // ---- 关掉自动更新：发现了只提示，不下载 ----
+    // ---- 关掉自动更新（切到弹窗提醒模式）：发现了合并更新日志，只提示不自动下载，点「下载并更新」后立即安装，且支持不再提醒与便携版检查 ----
     updater.setAutoUpdate(false);
-    check("关闭自动更新后自动下载也关掉", autoUpdater.autoDownload === false && updater.updateState().autoUpdate === false);
-    updater.setAutoUpdate(true);
+    check("关闭自动更新后自动下载也关掉", autoUpdater.autoDownload === false && updater.updateState().autoUpdate === false && updater.updateState().updateMode === "prompt");
+
+    let persistedDismiss = "";
+    updater.initUpdater({
+      window: () => win,
+      autoUpdate: false,
+      updateMode: "prompt",
+      force: true,
+      currentVersion: "0.4.8",
+      persistDismiss: (v) => { persistedDismiss = v; },
+      releaseFetcher: async () => [
+        { tag_name: "v99.0.0", body: "## TokenPulse v99.0.0\n- 新特性 99", published_at: "2026-12-05T00:00:00Z" },
+        { tag_name: "v0.4.10", body: "- 中间版 0.4.10", published_at: "2026-12-03T00:00:00Z" },
+        { tag_name: "v0.4.9", body: "- 中间版 0.4.9", published_at: "2026-12-01T00:00:00Z" },
+        { tag_name: "v0.4.8", body: "- 当前版不应合并", published_at: "2026-11-29T00:00:00Z" },
+      ],
+    });
+    await updater.checkForUpdates(false);
+    const notesReady = await until(() => !updater.updateState().notesLoading && (updater.updateState().releaseNotes || []).length === 3);
+    const promptState = updater.updateState();
+    check("弹窗模式下发现新版本不自动下载，并合并中间 3 个正式版日志", notesReady && promptState.status === "available" && promptState.releaseNotes.map((r) => r.version).join(",") === "99.0.0,0.4.10,0.4.9", JSON.stringify({ status: promptState.status, vers: (promptState.releaseNotes || []).map((r) => r.version) }));
+
+    updater.dismissUpdate("99.0.0");
+    check("「本次更新不再提醒」记录并持久化版本号", persistedDismiss === "99.0.0" && updater.updateState().dismissedVersion === "99.0.0");
+
+    installed = null;
+    win.show();
+    await updater.downloadAndInstallUpdate();
+    const installedAfterClick = await until(() => installed !== null, 20_000);
+    check("点「下载并更新」后下载校验通过即立刻安装重启（即使窗口显示中）", installedAfterClick && installed.silent === true && installed.runAfter === true);
+
+    // 便携版：不能原地安装，但依然通过 GitHub Releases 检查并合并多版本日志
+    updater.initUpdater({
+      window: () => win,
+      autoUpdate: false,
+      portable: true,
+      currentVersion: "0.4.8",
+      releaseFetcher: async () => [
+        { tag_name: "v0.4.11", body: "- 便携版新功能", published_at: "2026-12-06T00:00:00Z" },
+        { tag_name: "v0.4.10", body: "- 修复问题", published_at: "2026-12-04T00:00:00Z" },
+        { tag_name: "v0.4.8", body: "- 当前版", published_at: "2026-11-29T00:00:00Z" },
+      ],
+    });
+    const portableState = await updater.checkForUpdates(false);
+    check("便携版也能查到新版本并合并跨版本更新日志（canInstall=false）", portableState.status === "available" && portableState.canInstall === false && portableState.version === "0.4.11" && (portableState.releaseNotes || []).map((r) => r.version).join(",") === "0.4.11,0.4.10", JSON.stringify({ status: portableState.status, canInstall: portableState.canInstall, version: portableState.version }));
+
+    updater.initUpdater({ window: () => win, autoUpdate: true, force: true });
     server.close();
 
     // ---- 真实 GitHub 发布页：配置能用，查不到时给能看懂的提示 ----
