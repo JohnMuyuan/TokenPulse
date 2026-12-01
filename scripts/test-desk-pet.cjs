@@ -1228,6 +1228,74 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     }, now, { week: 'default', five: 'relaxed' });
     assert.equal(single.length, 1);
     assert.deepEqual([single[0].accountId, single[0].displayName, single[0].plan], ['antigravity', '', 'Pro']);
+    assert.equal(single[0].pools, undefined, '单池账号不额外附带 pools');
+
+    // Antigravity 双独立额度池（Claude / GPT 用完 0%，Gemini 仍剩 85%）：保留双池且不误判整体为 0% / empty
+    const dualAgy = agyQuotaAccounts({
+      installed: true, running: true, loading: false, history: [], registeredCount: 1, multiAccount: false,
+      accounts: [{
+        id: 'antigravity:dual', displayName: 'Ultra号', accountHint: '', inLocal: true, cloudAuth: false, usable: true, autoRenew: false, waitLocal: false, needsLogin: false, shareMode: 'auto', familyShared: false, familyPeers: [], loading: false, history: [],
+        last: {
+          at: now, ok: true, tier: 'Ultra',
+          groups: [
+            { key: 'claude-sonnet|gpt-oss', title: 'Claude / GPT', models: ['claude-sonnet', 'gpt-oss'], used: 100, remaining: 0, resetAt: new Date(now + 1800e3).toISOString(), week: { used: 100, remaining: 0, resetAt: new Date(now + 3 * 86400e3).toISOString() } },
+            { key: 'gemini-4-carbon', title: 'Gemini', models: ['gemini-4-carbon'], used: 10, remaining: 90, resetAt: new Date(now + 4 * 3600e3).toISOString(), week: { used: 15, remaining: 85, resetAt: new Date(now + 5 * 86400e3).toISOString() } },
+          ],
+        },
+      }],
+    }, now, { week: 'default', five: 'relaxed' });
+    assert.equal(dualAgy.length, 1);
+    assert.deepEqual(dualAgy[0].pools?.map(p => [p.id, p.label, p.five?.used, p.week?.used]), [
+      ['pool:gemini', 'Gemini', 10, 15],
+      ['pool:3p', 'Claude / GPT', 100, 100],
+    ], '双池按 Gemini 在前、Claude / GPT 在后独立保留');
+    const dualPet = model.petQuota({ accounts: dualAgy }, '', a => a.displayName ? `Antigravity · ${a.displayName}` : 'Antigravity');
+    assert.deepEqual(dualPet, {
+      quota: 85,
+      mood: 'ok',
+      account: 'Antigravity · Ultra号',
+      accountId: 'antigravity:dual',
+      pools: [
+        { id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok' },
+        { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty' },
+      ],
+    }, 'Claude / GPT 用完但 Gemini 还有 85% 时桌宠整体不误判为 0% / empty');
+    // Gemini 也偏紧（10%）且 Claude / GPT 用完（0%）→ 整体 tight
+    const tightPet = model.petQuota({
+      accounts: [{
+        kind: 'antigravity', accountId: 'antigravity:dual', key: 'antigravity:dual',
+        five: { used: 100 }, week: { used: 100 },
+        pools: [
+          { id: 'pool:gemini', label: 'Gemini', five: { used: 90 }, week: { used: 40 } },
+          { id: 'pool:3p', label: 'Claude / GPT', five: { used: 100 }, week: { used: 100 } },
+        ],
+      }],
+    }, '', () => 'Antigravity');
+    assert.deepEqual([tightPet.quota, tightPet.mood], [10, 'tight']);
+    // 所有池子都用完 → 整体 empty
+    const emptyPet = model.petQuota({
+      accounts: [{
+        kind: 'antigravity', accountId: 'antigravity:dual', key: 'antigravity:dual',
+        five: { used: 100 }, week: { used: 100 },
+        pools: [
+          { id: 'pool:gemini', label: 'Gemini', five: { used: 100 }, week: { used: 50 } },
+          { id: 'pool:3p', label: 'Claude / GPT', five: { used: 100 }, week: { used: 100 } },
+        ],
+      }],
+    }, '', () => 'Antigravity');
+    assert.deepEqual([emptyPet.quota, emptyPet.mood], [0, 'empty']);
+    // 窗口已过重置时间（resetAt <= now）：不再停留在过期 100%
+    const resetAgy = agyQuotaAccounts({
+      installed: true, running: true, loading: false, history: [], registeredCount: 1, multiAccount: false,
+      accounts: [{
+        id: 'antigravity:reset', displayName: 'Reset', accountHint: '', inLocal: true, cloudAuth: false, usable: true, autoRenew: false, waitLocal: false, needsLogin: false, shareMode: 'auto', familyShared: false, familyPeers: [], loading: false, history: [],
+        last: {
+          at: now - 3600e3, ok: true, tier: 'Pro',
+          groups: [{ key: 'claude', title: 'Claude', models: ['claude'], used: 100, remaining: 0, resetAt: new Date(now - 60e3).toISOString() }],
+        },
+      }],
+    }, now, { week: 'default', five: 'relaxed' });
+    assert.equal(resetAgy[0].five?.used, 0, '已过重置时间的窗口按 0% 已用处理');
   });
 
   check('desk pet: phase — tool beats thinking beats waiting', () => {

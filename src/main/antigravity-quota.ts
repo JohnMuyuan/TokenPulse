@@ -36,7 +36,7 @@ import { comboKey } from "../core/model-catalog";
 import { estimateCost, priceOf } from "../core/model-pricing";
 import { speedSeriesOf, type SpeedSeries } from "../core/pass-speed";
 import { dataFile, readJson, writeJson } from "../core/paths";
-import type { PetAccount, PetQuotaWindow } from "../core/desk-pet-model";
+import type { PetAccount, PetQuotaPool, PetQuotaWindow } from "../core/desk-pet-model";
 import { robustRecencyEstimate } from "../core/quota-monitor";
 import { pressureRule, readPressurePrefs, type PressurePrefs, type PressureRule } from "../core/quota-pressure";
 import { clearRequestLogCaches, queryRequests, type RequestRow } from "../core/request-log";
@@ -3065,6 +3065,61 @@ function parseIsoMs(iso?: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+function agyPoolTitle(group: Pick<AgyGroupState, "key" | "title" | "models">): string {
+  const pool = quotaPoolId(group.models, group.title);
+  if (pool === "pool:gemini") return "Gemini";
+  if (pool === "pool:3p") {
+    const models = Array.isArray(group.models) ? group.models : [];
+    const hasClaude = models.some((m) => /claude/i.test(m)) || /claude/i.test(group.title || "");
+    const hasGpt = models.some((m) => /gpt/i.test(m)) || /gpt/i.test(group.title || "");
+    if (hasClaude && hasGpt) return "Claude / GPT";
+    if (hasClaude) return "Claude";
+    if (hasGpt) return "GPT";
+    return "Claude / GPT";
+  }
+  const rawTitle = String(group.title || "").trim();
+  if (rawTitle) return rawTitle;
+  const models = Array.isArray(group.models) ? group.models : [];
+  return models.length > 2 ? `${models.slice(0, 2).join(" · ")} +${models.length - 2}` : models.join(" · ") || group.key;
+}
+
+function poolSortRank(poolId: string): number {
+  if (poolId === "pool:gemini") return 0;
+  if (poolId === "pool:3p") return 1;
+  return 2;
+}
+
+function buildPetWindow(
+  rawUsed: number,
+  resetAt: number | undefined,
+  etaAt: number | undefined,
+  startAtRaw: number | undefined,
+  endAtRaw: number | undefined,
+  kind: "five" | "week",
+  now: number,
+  prefs: PressurePrefs,
+): PetQuotaWindow {
+  const expired = resetAt != null && resetAt <= now;
+  const used = expired ? 0 : clampPct(rawUsed);
+  const effEta = expired ? undefined : etaAt;
+  const spanMs = kind === "five" ? FIVE_MS : WEEK_MS;
+  const endAt = endAtRaw ?? resetAt;
+  const startAt = startAtRaw ?? (endAt != null ? endAt - spanMs : undefined);
+  const rule = pressureRule(kind === "five" ? prefs.five : prefs.week, kind === "five" ? "relaxed" : "default");
+  return {
+    used,
+    ...(resetAt != null ? { resetAt } : {}),
+    ...(effEta != null ? { etaAt: effEta } : {}),
+    ...(startAt != null && endAt != null && endAt > startAt
+      ? {
+          elapsedH: Math.max(0, Math.min(now, endAt) - startAt) / HOUR,
+          leftH: Math.max(0, endAt - now) / HOUR,
+        }
+      : {}),
+    pressure: expired ? "none" : calcAgyPressure(used, effEta, resetAt, now, rule),
+  };
+}
+
 function slotToPetAccount(
   id: string,
   displayName: string,
@@ -3080,55 +3135,51 @@ function slotToPetAccount(
     insightGroups.find((item) => item.key === group.key) ??
     insightGroups.find((item) => quotaPoolId(item.models, item.title) === quotaPoolId(group.models, group.title));
 
-  const pickWindow = (kind: "five" | "week"): PetQuotaWindow | null => {
-    const entries: { used: number; resetAt?: number; etaAt?: number; startAt?: number; endAt?: number }[] = [];
-    for (const group of groups) {
-      const ig = findInsight(group);
-      if (kind === "five") {
-        const w = ig?.five;
-        const resetAt = parseIsoMs(group.resetAt);
-        entries.push({
-          used: clampPct(w?.used ?? group.used),
-          resetAt,
-          etaAt: w?.etaAt ?? undefined,
-          startAt: w?.startAt,
-          endAt: w?.endAt ?? resetAt,
-        });
-      } else if (group.week) {
-        const w = ig?.week;
-        const resetAt = parseIsoMs(group.week.resetAt);
-        entries.push({
-          used: clampPct(w?.used ?? group.week.used),
-          resetAt,
-          etaAt: w?.etaAt ?? undefined,
-          startAt: w?.startAt,
-          endAt: w?.endAt ?? resetAt,
-        });
-      }
-    }
-    if (!entries.length) return null;
-    entries.sort((a, b) => b.used - a.used || (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity));
-    const chosen = entries[0];
-    const spanMs = kind === "five" ? FIVE_MS : WEEK_MS;
-    const endAt = chosen.endAt ?? chosen.resetAt;
-    const startAt = chosen.startAt ?? (endAt != null ? endAt - spanMs : undefined);
-    const rule = pressureRule(kind === "five" ? prefs.five : prefs.week, kind === "five" ? "relaxed" : "default");
-    return {
-      used: chosen.used,
-      ...(chosen.resetAt != null ? { resetAt: chosen.resetAt } : {}),
-      ...(chosen.etaAt != null ? { etaAt: chosen.etaAt } : {}),
-      ...(startAt != null && endAt != null && endAt > startAt
-        ? {
-            elapsedH: Math.max(0, Math.min(now, endAt) - startAt) / HOUR,
-            leftH: Math.max(0, endAt - now) / HOUR,
-          }
-        : {}),
-      pressure: calcAgyPressure(chosen.used, chosen.etaAt, chosen.resetAt, now, rule),
-    };
+  const pickWorst = (list: (PetQuotaWindow | null)[]): PetQuotaWindow | null => {
+    const valid = list.filter((item): item is PetQuotaWindow => item !== null);
+    if (!valid.length) return null;
+    valid.sort((a, b) => b.used - a.used || (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity));
+    return valid[0];
   };
 
-  const five = pickWindow("five");
-  const week = pickWindow("week");
+  const poolMap = new Map<string, PetQuotaPool>();
+  for (const group of groups) {
+    const ig = findInsight(group);
+    const fiveWin = buildPetWindow(
+      ig?.five?.used ?? group.used,
+      parseIsoMs(group.resetAt),
+      ig?.five?.etaAt ?? undefined,
+      ig?.five?.startAt,
+      ig?.five?.endAt ?? parseIsoMs(group.resetAt),
+      "five",
+      now,
+      prefs,
+    );
+    const weekWin = group.week
+      ? buildPetWindow(
+          ig?.week?.used ?? group.week.used,
+          parseIsoMs(group.week.resetAt),
+          ig?.week?.etaAt ?? undefined,
+          ig?.week?.startAt,
+          ig?.week?.endAt ?? parseIsoMs(group.week.resetAt),
+          "week",
+          now,
+          prefs,
+        )
+      : null;
+    const poolId = quotaPoolId(group.models, group.title) || group.key;
+    const prev = poolMap.get(poolId);
+    if (!prev) {
+      poolMap.set(poolId, { id: poolId, label: agyPoolTitle(group), five: fiveWin, week: weekWin });
+    } else {
+      prev.five = pickWorst([prev.five, fiveWin]);
+      prev.week = pickWorst([prev.week, weekWin]);
+    }
+  }
+
+  const pools = [...poolMap.values()].sort((a, b) => poolSortRank(a.id) - poolSortRank(b.id));
+  const five = pickWorst(pools.map((p) => p.five));
+  const week = pickWorst(pools.map((p) => p.week));
   if (!five && !week) return null;
   return {
     kind: "antigravity",
@@ -3139,6 +3190,7 @@ function slotToPetAccount(
     lastCheckedAt: last?.at ?? 0,
     five,
     week,
+    ...(pools.length > 1 ? { pools } : {}),
   };
 }
 

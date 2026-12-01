@@ -24,7 +24,7 @@
   let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '';
   /** xf：极简模式下舞台的变换（轴 o、变换的逆矩阵），判断鼠标位置时用；平时是 null。 */
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null;
-  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', themeMetrics = null, lastCursorIn = null;
+  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', themeMetrics = null, lastCursorIn = null;
   const desk = Desk ? new Desk.DeskState() : null;
   const clicks = new Pet.Clicks(300);
   const themeView = new Theme.ThemeView(svgHost);
@@ -562,11 +562,7 @@
       }
       if (badge.hidden !== !view.badge) badge.hidden = !view.badge;
       if (view.badge) {
-        const sub = view.subagents || 0;
-        const badgeText = (view.quota == null ? '—' : `${view.quota}%`) + (view.tasks ? ` · ${view.tasks}${sub ? `+${sub}` : ''}` : '');
-        const badgeClass = 'dp-badge' + (view.mood === 'ok' ? '' : ' ' + view.mood);
-        if (badge.textContent !== badgeText) badge.textContent = badgeText;
-        if (badge.className !== badgeClass) badge.className = badgeClass;
+        renderBadge();
       }
       paintDeskLayer(dm, now, deskDirty);
       return;
@@ -584,8 +580,70 @@
     paintDeskLayer(dm, now, deskDirty);
   }
 
+  function shortPoolBadgeLabel(pool) {
+    if (pool.id === 'pool:gemini') return 'Gemini';
+    if (pool.id === 'pool:3p') {
+      if (/claude/i.test(pool.label)) return 'Claude';
+      if (/gpt/i.test(pool.label)) return 'GPT';
+      return 'Claude';
+    }
+    return pool.label || pool.id;
+  }
+
+  function renderBadge() {
+    const sub = view.subagents || 0;
+    const pools = Array.isArray(view.pools) && view.pools.length > 1 ? view.pools : null;
+    if (pools) {
+      const sig = 'multi|' + pools.map(p => `${p.id}:${p.label}:${p.quota}:${p.mood}`).join(',') + '|' + (view.tasks || 0) + '+' + sub;
+      if (sig === lastBadgeSig) return;
+      lastBadgeSig = sig;
+      badge.className = 'dp-badge multi' + (view.tasks ? ' has-tasks' : '');
+      const list = document.createElement('span');
+      list.className = 'dp-pool-list';
+      for (const pool of pools) {
+        const mood = pool.mood === 'empty' || pool.mood === 'tight' ? pool.mood : 'ok';
+        const pct = Math.max(0, Math.min(100, Math.round(Number(pool.quota) || 0)));
+        const row = document.createElement('span');
+        row.className = 'dp-pool-row ' + mood;
+        row.dataset.pool = pool.id;
+        const name = document.createElement('span');
+        name.className = 'dp-pool-name';
+        name.textContent = shortPoolBadgeLabel(pool);
+        const bar = document.createElement('progress');
+        bar.className = 'dp-bar';
+        bar.max = 100;
+        bar.value = pct;
+        bar.setAttribute('aria-label', `${pool.label} ${pct}%`);
+        const val = document.createElement('span');
+        val.className = 'dp-pool-pct';
+        val.textContent = `${pct}%`;
+        row.append(name, bar, val);
+        list.append(row);
+      }
+      if (view.tasks) {
+        const tasksEl = document.createElement('span');
+        tasksEl.className = 'dp-pool-tasks';
+        tasksEl.textContent = `${view.tasks}${sub ? `+${sub}` : ''}`;
+        badge.replaceChildren(list, tasksEl);
+      } else {
+        badge.replaceChildren(list);
+      }
+      return;
+    }
+    const badgeText = (view.quota == null ? '—' : `${view.quota}%`) + (view.tasks ? ` · ${view.tasks}${sub ? `+${sub}` : ''}` : '');
+    const badgeClass = 'dp-badge' + (view.mood === 'ok' ? '' : ' ' + view.mood);
+    const sig = 'single|' + badgeClass + '|' + badgeText;
+    if (sig === lastBadgeSig) return;
+    lastBadgeSig = sig;
+    badge.className = badgeClass;
+    badge.textContent = badgeText;
+  }
+
   function hintText() {
-    const left = view.quota == null ? L('还没有额度数据', 'No quota data yet') : L(`剩余 ${view.quota}%`, `${view.quota}% left`);
+    const pools = Array.isArray(view.pools) && view.pools.length > 1 ? view.pools : null;
+    const left = pools
+      ? pools.map(p => `${p.label} ${p.quota}%`).join(' · ')
+      : view.quota == null ? L('还没有额度数据', 'No quota data yet') : L(`剩余 ${view.quota}%`, `${view.quota}% left`);
     const quota = (view.account ? view.account + ' ' : '') + left;
     if (view.mode === 'work') {
       const sub = view.subagents || 0;

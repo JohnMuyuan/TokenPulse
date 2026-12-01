@@ -185,6 +185,41 @@ app.whenReady().then(async () => {
     send({ quota: 75, mood: 'ok', opened: 1003, place: { side: 'down', at: 120 }, account: { kind: 'antigravity', name: 'Antigravity · QA', plan: 'Pro', checkedAt: Date.now(), five: { used: 25, resetAt: 0, high: false }, week: { used: 10, resetAt: 0, high: false } } });
     await until(() => bjs("document.querySelector('.bb-kind.antigravity') && document.querySelector('.bb-acc b')?.textContent === 'Antigravity · QA'"), 'Antigravity 气泡');
     assert.equal(await bjs("getComputedStyle(document.querySelector('.bb-kind.antigravity')).backgroundColor"), 'rgb(49, 134, 255)');
+    // Antigravity 双池气泡：Claude / GPT 用完 0%，Gemini 还剩 85% → 分别展示两个额度池进度条且不报全部用完
+    const nowDual = Date.now();
+    send({
+      quota: 85, mood: 'ok', opened: 10031, place: { side: 'down', at: 120 },
+      account: {
+        kind: 'antigravity', name: 'Antigravity · Ultra', plan: 'Ultra', checkedAt: nowDual,
+        five: { used: 100, resetAt: nowDual + 40 * 60e3, high: true },
+        week: { used: 100, resetAt: nowDual + 3 * 86400e3, high: true },
+        pools: [
+          { id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok', five: { used: 10, resetAt: nowDual + 3 * 3600e3, high: false }, week: { used: 15, resetAt: nowDual + 5 * 86400e3, high: false } },
+          { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty', five: { used: 100, resetAt: nowDual + 40 * 60e3, high: true }, week: { used: 100, resetAt: nowDual + 3 * 86400e3, high: true } },
+        ],
+      },
+    });
+    await until(() => bjs("document.querySelectorAll('.bb-pool').length === 2"), '双池气泡渲染两个独立额度池');
+    assert.equal(await bjs("document.querySelector('.bb-say').textContent"), 'Gemini 还剩 85%，Claude / GPT 已用完');
+    assert.equal(await bjs("document.querySelector('.bb-say').classList.contains('empty')"), false, '有池可用时不标红 empty');
+    assert.deepEqual(await bjs("[...document.querySelectorAll('.bb-pool')].map(p => [p.dataset.pool, p.querySelector('.bb-pool-name').textContent, p.querySelector('.bb-pool-tag')?.textContent || '', [...p.querySelectorAll('.bb-pct')].map(n => n.textContent)])"), [
+      ['pool:gemini', 'Gemini', '', ['90%', '85%']],
+      ['pool:3p', 'Claude / GPT', '已用完', ['0%', '0%']],
+    ], '气泡内 Gemini 与 Claude / GPT 各自独立展示 5h 与周额度条');
+    assert.equal(await bjs("document.getElementById('bb').scrollWidth <= document.getElementById('bb').clientWidth + 1"), true, '双池气泡不横向溢出');
+    // 全部池子都耗尽时：取最早恢复的那组重置时间
+    send({
+      quota: 0, mood: 'empty', opened: 10032, place: { side: 'down', at: 120 },
+      account: {
+        kind: 'antigravity', name: 'Antigravity · Ultra', plan: 'Ultra', checkedAt: nowDual,
+        five: { used: 100, resetAt: nowDual + 25 * 60e3, high: true }, week: { used: 100, resetAt: nowDual + 3 * 86400e3, high: true },
+        pools: [
+          { id: 'pool:gemini', label: 'Gemini', quota: 0, mood: 'empty', five: { used: 100, resetAt: nowDual + 25 * 60e3, high: true }, week: { used: 40, resetAt: nowDual + 5 * 86400e3, high: false } },
+          { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty', five: { used: 100, resetAt: nowDual + 40 * 60e3, high: true }, week: { used: 100, resetAt: nowDual + 3 * 86400e3, high: true } },
+        ],
+      },
+    });
+    await until(() => bjs("document.querySelector('.bb-say').classList.contains('empty') && document.querySelector('.bb-say').textContent.includes('25 分钟后恢复')"), '双池均用完时提示最早恢复池子的重置时间');
     // Antigravity Swarm + 多子代理气泡（quota 摘要 + dark 模式任务列表 + 超过 4 个折叠 + 点击子代理定位到会话）
     const swarmChildren = [
       { key: 'antigravity:sw-1', name: 'audit-pet', status: 'waiting', asking: true, swarm: true },
@@ -571,6 +606,22 @@ app.whenReady().then(async () => {
     await until(() => js("document.getElementById('dp-badge').textContent === '60% · 1+2'"), '自定义宠物徽章显示活跃子代理数');
     pet.webContents.send('desk-pet-state', { pet: custom, scale: 3, theme: 'light', fidget: false, badge: true, sound: false, quota: 60, mood: 'ok', account: '', mode: 'work', tasks: 1, waiting: 0, subagents: 0, mini: null });
     await until(() => js("document.getElementById('dp-badge').textContent === '60% · 1'"), '无子代理时自定义宠物徽章保持原文案');
+    // 自定义宠物双额度池徽章：两条原生 <progress> 进度条（Gemini 85% + Claude 0%）+ 任务数 + 双池悬停提示
+    pet.webContents.send('desk-pet-state', {
+      pet: custom, scale: 3, theme: 'light', fidget: false, badge: true, sound: false,
+      quota: 85, mood: 'ok', account: 'Antigravity', mode: 'work', tasks: 1, waiting: 0, subagents: 2, mini: null,
+      pools: [
+        { id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok' },
+        { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty' },
+      ],
+    });
+    await until(() => js("document.getElementById('dp-badge').classList.contains('multi') && document.querySelectorAll('#dp-badge .dp-pool-row').length === 2"), '自定义宠物双池徽章渲染两条额度条');
+    assert.deepEqual(await js("[...document.querySelectorAll('#dp-badge .dp-pool-row')].map(r => [r.dataset.pool, r.querySelector('.dp-pool-name').textContent, r.querySelector('progress.dp-bar').value, r.querySelector('.dp-pool-pct').textContent, r.classList.contains('empty')])"), [
+      ['pool:gemini', 'Gemini', 85, '85%', false],
+      ['pool:3p', 'Claude', 0, '0%', true],
+    ], '双池徽章展示 Gemini 85% 与 Claude 0% 两条独立进度条');
+    assert.equal(await js("document.querySelector('#dp-badge .dp-pool-tasks')?.textContent"), '1+2');
+    assert.equal(await js("document.getElementById('dp-hint').textContent"), '1 个任务进行中（含 2 个子代理） · Antigravity Gemini 85% · Claude / GPT 0%');
     pet.webContents.send('desk-pet-state', { pet: custom, scale: 3, theme: 'light', fidget: false, badge: true, sound: false, quota: 12, mood: 'tight', account: '', mode: 'idle', tasks: 0, waiting: 0, mini: null });
     await until(() => js("document.getElementById('dp-stage').dataset.image === 'idle'"), '紧张时平时照常待着');
     await until(() => js("document.getElementById('dp-stage').dataset.image === 'tight'"), '隔一阵紧张一下', 5000);

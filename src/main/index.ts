@@ -538,6 +538,15 @@ function updateTrayTip(snapshot: Snapshot) {
   const head = tr(`TokenPulse · 今日 ${formatTokens(snapshot.totals.today.tokens)} tokens`);
   const allAccounts = [...snapshot.accounts, ...antigravityQuota.lightPetAccounts()];
   const lines = allAccounts.map((account) => {
+    const pools = "pools" in account && Array.isArray(account.pools) ? account.pools : [];
+    if (pools.length > 1) {
+      const parts = pools.map((pool) => {
+        const usedPct = Math.round(Math.max(pool.five?.used ?? 0, pool.week?.used ?? 0));
+        const tag = pool.id === "pool:gemini" ? "Gemini" : pool.id === "pool:3p" ? "Claude/GPT" : pool.label;
+        return `${tag} ${usedPct}%`;
+      });
+      return [accountTitle(account), parts.join("  ")].filter(Boolean).join("  ");
+    }
     const week = account.week ? tr(`周 ${Math.round(account.week.used)}%`) : "";
     const five = account.five ? `5h ${Math.round(account.five.used)}%` : "";
     return [accountTitle(account), [five, week].filter(Boolean).join("  ")].filter(Boolean).join("  ");

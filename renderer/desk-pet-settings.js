@@ -72,7 +72,10 @@
     const doing = v.mode === 'work'
       ? L(`${v.tasks} 个任务进行中`, `${v.tasks} task${v.tasks === 1 ? '' : 's'} running`) + (sub ? L(`（含 ${sub} 个子代理）`, ` (+${sub} subagent${sub === 1 ? '' : 's'})`) : '')
       : v.mode === 'sleep' ? L('在睡觉', 'Sleeping') : L('没有任务在跑', 'No tasks running');
-    const quota = v.quota == null ? L('还没有额度数据', 'No quota data yet') : `${v.account ? v.account + ' ' : ''}${L(`剩余 ${v.quota}%`, `${v.quota}% left`)}`;
+    const pools = Array.isArray(v.pools) && v.pools.length > 1 ? v.pools : null;
+    const quota = pools
+      ? `${v.account ? v.account + ' ' : ''}${pools.map(p => `${p.label} ${p.quota}%`).join(' · ')}`
+      : v.quota == null ? L('还没有额度数据', 'No quota data yet') : `${v.account ? v.account + ' ' : ''}${L(`剩余 ${v.quota}%`, `${v.quota}% left`)}`;
     return `${doing} · ${quota}`;
   }
 
