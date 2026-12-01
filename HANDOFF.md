@@ -1,6 +1,32 @@
-# 当前接手入口 · `v0.4.10`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.11`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.10` · 2026-12-01 · 修复 Antigravity 双池额度下桌宠误报 0%，改为独立展示两条额度条
+## 最新已发布版本 · `v0.4.11` · 2026-12-01 · 修复接入 `pi` 的模型无法识图与本地路由跨协议图片转换
+
+- **Git 与发布**。[TokenPulse v0.4.11](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.11) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `465081379`，发布时间 `2026-12-01T16:48:54Z`）。发布提交 `00e82cc534ba66f4de87f714717c2d21b43e3a51` 与签注标签 `v0.4.11`（`6ce8fdcaf47886384671d9d08347766e16ba32f0`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
+- **起因与根因**：用户定位到 `v0.4.10` 的 `writePi()` 写入 `~/.pi/agent/models.json` 时把 `input` 硬编码为 `["text"]`，导致通过 TokenPulse 接入 `pi` 的模型无法识图且无 UI 开关可配；同时排查发现本地路由跨协议转换模块 `agent-convert.ts` 在 OpenAI Chat / Anthropic / OpenAI Responses 互转时只抽取文本块，也会丢弃图片输入与工具返回的图片。
+- **发布内容**：
+  1. **`pi` 模型图片输入支持、可配置开关与旧配置启动自修复**（[agent-switch.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-switch.ts)、[agent-switch.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/agent-switch.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：
+     - `Provider` / `ProviderView` 新增 `supportsImage: boolean`（默认 `true`，兼容历史数据自动开启）；`writePi()` 改为写入 `input: provider.supportsImage === false ? ["text"] : ["text", "image"]`（直连与本地路由一致）。
+     - 「供应商 → `pi` → 模型」编辑页新增「支持图片」切换按钮（`aria-pressed` 默认开启），并在配置预览 JSON 中同步展示 `reasoning`、`input` 与 `contextWindow`；补齐英文词典 `"支持图片": "Image input supported"`。
+     - `repairAgentConfigs()` 在当前 `pi` 仍由 TokenPulse 管理（`stillOwned(store, "pi")`）且未关闭 `supportsImage` 时，自动将旧版遗留的 `models.json`（及 `restore.pi` 快照）中的 `input: ["text"]` 升级为 `["text", "image"]`（走 `configTransaction` 尊重只读保护与备份），升级重启即生效。
+  2. **本地路由跨协议图片无损转换**（[agent-convert.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-convert.ts)）：
+     - `normFrom()` / `anthropicBody()` / `chatBody()` / `responsesBody()` 完整支持 OpenAI Chat（`image_url` data URI / URL）、Anthropic（`image` `base64` / `url`）与 OpenAI Responses（`input_image`）三向图片互转，兼容纯图片消息与工具返回的图片（转 OpenAI Chat 时在连续 `tool` 段结束后自动以 `user` 消息附上图片，避免严格 Chat 上游 400）。
+  3. **测试与版本说明**（[test-pi.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-pi.cjs)、[test-agent-switch.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-agent-switch.cjs)、[test-pi-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-pi-ui.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：补充 `writePi` 默认 `["text", "image"]` / `supportsImage: false` / `repairAgentConfigs` 启动修复 / 本地路由 Chat → Anthropic 传图端到端单测、三协议双向图片互转单测、`test-pi-ui.cjs` 开关与预览断言以及 `0.4.11` 中英文更新说明。
+- **验证结果（升版 `0.4.11` 后全量通过）**：
+  - `npm test` 退出 `0`（`tsc` + **80/80** Node 套件，含 `test-pi.cjs` 6/6、`test-agent-switch.cjs`、`test-audit-proxy-switch.cjs` 13/13、`test-audit-frontend.cjs` 9/9、`test-features.cjs` 46/46 英文零漏翻、`test-memory-optimizations.cjs` 5/5）。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-pi-ui.cjs`（**6/6**）与 `test-intro-ui.cjs`（**3/3**）均一次通过退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页脚本、`npm run test:update` 以及使用真实本机 `pi` CLI 发图联调。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本为 `0.4.11.0`（FileVersion `0.4.11`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.11`、`ASAR_PI_IMAGE_FIX=true`；`dist/latest.yml`（352 B）SHA512 与字节数同 `TokenPulse-0.4.11-Setup.exe` 完全一致（`YML_VERSION=0.4.11`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.11.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.11.md)。4 项附件均已上传至 Release `465081379`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致）：
+  - `dist/latest.yml`：`352` B，SHA256 `fe1330f0fe08729d25767097fda2504ec947e3fffa5f315bdcd1d40a6508a934`
+  - `dist/TokenPulse-0.4.11-Setup.exe`：`113,048,531` B，SHA256 `cd9862671151b638d77c195a31c4fe15478c4096a61d29314de5cc041a2895f6`
+  - `dist/TokenPulse-0.4.11-Setup.exe.blockmap`：`120,195` B，SHA256 `0eb2f744086efe5e070fb64b99a2daa55a7615aaca306490914368c80bc8c819`
+  - `dist/TokenPulse-0.4.11-Portable.exe`：`112,791,372` B，SHA256 `ab95390fec3a6c899e4a59015c3dc047b519693fc3da6d12f6b3da1d744351b2`
+- **占用与收尾**：打包与发布后本仓库关联进程 `REPO_PROCS=0`；`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}`、4 项 `v0.4.11` 发行产物及 4 项 `build/` 核心产物共 10 项非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知限制**：若用户在外部手动编辑过 `~/.pi/agent/models.json`（不再满足 `stillOwned`）或开启了「只读保护」，启动自检不会强行覆盖外部文件，用户可关闭只读保护后在「供应商 → `pi`」重新点击启用或保存以写入 `["text", "image"]`。
+
+---
+
+## 历史已发布版本 · `v0.4.10` · 2026-12-01 · 修复 Antigravity 双池额度下桌宠误报 0%，改为独立展示两条额度条
 
 - **Git 与发布**。[TokenPulse v0.4.10](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.10) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `464723661`，发布时间 `2026-12-01T12:14:50Z`）。发布提交 `30f3b5adaf7d3a07238f6a4810cb713da203870c` 与签注标签 `v0.4.10`（`bd6a532512037c0d313a9d487a1e341047350e53`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
 - **起因与根因**：用户反馈 Antigravity 账号中 `Claude / GPT` 额度池已耗尽而 `Gemini` 额度充足时，桌宠却显示 `0%`（误报已用完）。排查确认 `slotToPetAccount()` 此前把所有分组按 `used` 降序取最紧张的一组（`entries[0]`）压平为单个 `five` / `week`，导致只要任一池子用完，桌宠（角标、悬停、像素气泡、宠物表情）与托盘面板/提示就会把整个账号显示为 `0%` / `empty`。
