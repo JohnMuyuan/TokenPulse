@@ -323,6 +323,7 @@
     "上下文窗口": "Context window",
     "支持思考": "Thinking supported",
     "支持思考等级": "Reasoning levels supported",
+    "支持图片": "Image input supported",
     "子代理": "Subagent",
     // 供应商专区（renderer/agent-switch.js，二级菜单版）
     "供应商菜单": "Provider menu",
@@ -3630,7 +3631,9 @@
     '新增应用内新版本更新弹窗，跨多版本自动合并更新日志': 'In-App Update Modal With Multi-Version Merged Changelogs',
     '发现新版本时仅在软件内弹出更新对话框（不推送系统通知），提供「下载并更新」「稍后提醒」「本次更新不再提醒」三个选项，并在跨越多版升级时自动拉取并合并中间全部正式版的更新日志集中展示；便携版同样支持自动检查与合并日志，设置页可随时切回后台自动静默更新。': 'Shows an in-app update dialog whenever a new version is available (never OS notifications) with “Download & Update”, “Remind Later”, and “Skip This Version” actions, automatically fetching and merging release notes across all skipped stable versions. Portable builds also check updates and display merged changelogs, and Settings lets you switch back to silent background auto-updates anytime.',
     '修复 Antigravity 双池额度下桌宠误报 0%，改为独立展示两条额度条（v0.4.10）': 'Fix Antigravity Desk Pet Showing 0% by Displaying Separate Pool Bars (v0.4.10)',
-    '当 Antigravity 的 Claude / GPT 额度池用完而 Gemini 额度仍有充足余量时，不再把整个账号误判为 0% 或耗尽：自定义/主题桌宠角标现直接展示 Gemini 与 Claude 两条独立进度条，桌宠悬停提示、点击弹出的像素气泡以及托盘小面板与悬停提示均拆开展示两个额度池各自的剩余比例与重置时间，仅在所有额度池全部用完时才标为已耗尽。': 'When Antigravity’s Claude / GPT pool is exhausted while Gemini still has plenty of quota, the desk pet no longer reports 0% or empty overall. Custom/themed pet badges now show two separate progress bars for Gemini and Claude, while the hover tooltip, click speech bubble, tray panel, and tray tooltip all display each pool’s remaining quota and reset times independently, only marking empty when every pool is exhausted.'
+    '当 Antigravity 的 Claude / GPT 额度池用完而 Gemini 额度仍有充足余量时，不再把整个账号误判为 0% 或耗尽：自定义/主题桌宠角标现直接展示 Gemini 与 Claude 两条独立进度条，桌宠悬停提示、点击弹出的像素气泡以及托盘小面板与悬停提示均拆开展示两个额度池各自的剩余比例与重置时间，仅在所有额度池全部用完时才标为已耗尽。': 'When Antigravity’s Claude / GPT pool is exhausted while Gemini still has plenty of quota, the desk pet no longer reports 0% or empty overall. Custom/themed pet badges now show two separate progress bars for Gemini and Claude, while the hover tooltip, click speech bubble, tray panel, and tray tooltip all display each pool’s remaining quota and reset times independently, only marking empty when every pool is exhausted.',
+    '修复接入 pi 的模型无法识图，并补齐本地路由跨协议图片转发（v0.4.11）': 'Fix pi Models Unable to Read Images & Add Cross-Protocol Image Forwarding (v0.4.11)',
+    '修复 writePi 写入 ~/.pi/agent/models.json 时把 input 硬编码为 ["text"] 导致模型无法识别图片的问题：现默认写入 ["text", "image"]，并在 pi 供应商编辑页新增「支持图片」开关（纯文本模型可按需关闭）；启动自检会自动把旧版遗留的 ["text"] 补齐为 ["text", "image"]，同时补齐本地路由在 OpenAI Chat、Anthropic 与 OpenAI Responses 之间的图片消息及工具图片无损转换。': 'Fixes writePi hardcoding input to ["text"] in ~/.pi/agent/models.json, which prevented models routed through TokenPulse from seeing images in pi. Now writes ["text", "image"] by default with an “Image input supported” toggle in the pi provider editor, auto-repairs legacy ["text"] entries on startup, and adds lossless image conversion across OpenAI Chat, Anthropic, and OpenAI Responses in the local router (including tool-returned images).'
     };
     return _en;
   }

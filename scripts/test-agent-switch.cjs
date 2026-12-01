@@ -78,7 +78,56 @@ const grokFile = path.join(home, '.grok', 'config.toml');
   const responses = conv.convertRequest('openai-responses', 'anthropic', JSON.stringify({ model: 'gpt', input: 'hello', stream: true }), 'claude-sonnet-5');
   assert.equal(responses.path, '/v1/messages');
   assert.equal(responses.json.messages[0].content[0].text, 'hello');
-  console.log('PASS agent convert: anthropic/chat/responses text and tool call');
+  // 跨协议图片转换：Chat / Anthropic / Responses 三向互转（含纯图片消息与工具返回图片）
+  const imgData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const imgUri = 'data:image/png;base64,' + imgData;
+  const chatToAnth = conv.convertRequest('openai-chat', 'anthropic', JSON.stringify({
+    model: 'm',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: imgUri, detail: 'high' } }, { type: 'image_url', image_url: { url: 'https://example.com/a.webp' } }] }],
+  }), 'claude-sonnet-5');
+  assert.deepEqual(chatToAnth.json.messages[0].content, [
+    { type: 'text', text: '看图' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: imgData } },
+    { type: 'image', source: { type: 'url', url: 'https://example.com/a.webp' } },
+  ], 'Chat image_url 转 Anthropic image');
+  const chatToResp = conv.convertRequest('openai-chat', 'openai-responses', JSON.stringify({
+    model: 'm',
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: imgUri, detail: 'low' } }] }],
+  }), 'gpt-5');
+  assert.deepEqual(chatToResp.json.input[0].content, [
+    { type: 'input_image', image_url: imgUri, detail: 'low' },
+  ], 'Chat 纯图片消息转 Responses input_image 不丢图');
+  const anthToChat = conv.convertRequest('anthropic', 'openai-chat', JSON.stringify({
+    model: 'claude',
+    messages: [
+      { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imgData } }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'read', input: { path: 'a.png' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'ok' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: imgData } }] }] },
+    ],
+  }), 'gpt-5');
+  assert.deepEqual(anthToChat.json.messages[0].content, [
+    { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + imgData } },
+  ], 'Anthropic 纯图片消息转 Chat image_url');
+  assert.equal(anthToChat.json.messages[2].role, 'tool');
+  assert.equal(anthToChat.json.messages[2].content, 'ok');
+  assert.equal(anthToChat.json.messages[3].role, 'user', '工具返回的图片跟在 tool 段后作为 user 消息附上');
+  assert.equal(anthToChat.json.messages[3].content[1].image_url.url, imgUri);
+  const respToAnth = conv.convertRequest('openai-responses', 'anthropic', JSON.stringify({
+    model: 'gpt',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'check' }, { type: 'input_image', image_url: imgUri }] },
+      { type: 'function_call', call_id: 'c1', name: 'read', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: imgUri }] },
+    ],
+  }), 'claude-sonnet-5');
+  assert.deepEqual(respToAnth.json.messages[0].content, [
+    { type: 'text', text: 'check' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: imgData } },
+  ]);
+  assert.deepEqual(respToAnth.json.messages[2].content[0].content, [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: imgData } },
+  ], 'Responses function_call_output 图片转 Anthropic tool_result image');
+  console.log('PASS agent convert: anthropic/chat/responses text, image, and tool call');
   const models = require('../build/core/agent-models');
   const roleEnv = models.claudeRoleEnv([
     { role: 'sonnet', model: 'kimi-k2', displayName: 'Kimi', oneM: true, contextWindow: null, reasoningLevels: [], defaultReasoningLevel: '' },

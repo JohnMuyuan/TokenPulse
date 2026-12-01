@@ -8,7 +8,10 @@ import type { Upstream } from "./agent-types";
 
 type ToolDef = { name: string; description: string; schema: unknown };
 type ToolCall = { id: string; name: string; args: string };
-type Turn = { role: "user" | "assistant" | "tool"; text: string; calls?: ToolCall[]; callId?: string };
+type ImagePart =
+  | { kind: "base64"; mediaType: string; data: string; detail?: string }
+  | { kind: "url"; url: string; detail?: string };
+type Turn = { role: "user" | "assistant" | "tool"; text: string; images?: ImagePart[]; calls?: ToolCall[]; callId?: string };
 type Norm = { system: string; turns: Turn[]; tools: ToolDef[]; stream: boolean; maxTokens: number };
 
 export type Delta =
@@ -36,6 +39,61 @@ function textBlocks(value: unknown) {
     .join("");
 }
 
+function parseImageUrl(rawUrl: string, detail?: string): ImagePart | null {
+  const url = rawUrl.trim();
+  if (!url) return null;
+  const match = url.match(/^data:([^;,]+);base64,(.+)$/is);
+  if (match) {
+    const mediaType = match[1].trim().toLowerCase() || "image/png";
+    const data = match[2].replace(/\s+/g, "");
+    if (!data) return null;
+    return { kind: "base64", mediaType, data, ...(detail ? { detail } : {}) };
+  }
+  return { kind: "url", url, ...(detail ? { detail } : {}) };
+}
+
+function toImageUrl(image: ImagePart): string {
+  return image.kind === "base64" ? `data:${image.mediaType};base64,${image.data}` : image.url;
+}
+
+function toAnthropicImage(image: ImagePart): Obj {
+  return image.kind === "base64"
+    ? { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.data } }
+    : { type: "image", source: { type: "url", url: image.url } };
+}
+
+function toChatImage(image: ImagePart): Obj {
+  return { type: "image_url", image_url: { url: toImageUrl(image), ...(image.detail ? { detail: image.detail } : {}) } };
+}
+
+function toResponsesImage(image: ImagePart): Obj {
+  return { type: "input_image", image_url: toImageUrl(image), ...(image.detail ? { detail: image.detail } : {}) };
+}
+
+function extractImages(value: unknown): ImagePart[] {
+  const out: ImagePart[] = [];
+  for (const block of asArr(value)) {
+    const part = asObj(block);
+    if (part.type === "image_url") {
+      const raw = typeof part.image_url === "string" ? part.image_url : textOf(asObj(part.image_url).url);
+      const detail = typeof part.image_url === "object" ? textOf(asObj(part.image_url).detail) : "";
+      const parsed = parseImageUrl(raw, detail || undefined);
+      if (parsed) out.push(parsed);
+    } else if (part.type === "input_image") {
+      const parsed = parseImageUrl(textOf(part.image_url), textOf(part.detail) || undefined);
+      if (parsed) out.push(parsed);
+    } else if (part.type === "image") {
+      const source = asObj(part.source);
+      if (source.type === "base64" && typeof source.data === "string" && source.data) {
+        out.push({ kind: "base64", mediaType: textOf(source.media_type) || "image/png", data: source.data });
+      } else if (source.type === "url" && typeof source.url === "string" && source.url) {
+        out.push({ kind: "url", url: source.url });
+      }
+    }
+  }
+  return out;
+}
+
 function normFrom(client: Upstream, raw: unknown): Norm {
   const body = asObj(raw);
   const norm: Norm = { system: "", turns: [], tools: [], stream: body.stream === true, maxTokens: 8192 };
@@ -49,18 +107,23 @@ function normFrom(client: Upstream, raw: unknown): Norm {
       const role = item.role === "assistant" ? "assistant" : "user";
       const calls: ToolCall[] = [];
       const texts: string[] = [];
+      const images: ImagePart[] = [];
       const tools: Turn[] = [];
       if (typeof item.content === "string") texts.push(item.content);
       for (const block of asArr(item.content)) {
         const part = asObj(block);
         if (part.type === "text") texts.push(textOf(part.text));
+        else if (part.type === "image") images.push(...extractImages([part]));
         else if (part.type === "tool_use") calls.push({ id: textOf(part.id) || "tool", name: textOf(part.name), args: JSON.stringify(part.input ?? {}) });
-        else if (part.type === "tool_result") tools.push({ role: "tool", text: textBlocks(part.content), callId: textOf(part.tool_use_id) });
+        else if (part.type === "tool_result") {
+          const toolImages = extractImages(part.content);
+          tools.push({ role: "tool", text: textBlocks(part.content), ...(toolImages.length ? { images: toolImages } : {}), callId: textOf(part.tool_use_id) });
+        }
       }
       // 工具结果必须紧跟在上一条 assistant 消息（带 tool_calls）后面：OpenAI 系接口发现中间夹了别的消息会直接 400。
       // Claude Code 常在同一条 user 消息里 tool_result 之外再带一段文本（system-reminder 之类），文本只能排在结果之后。
       norm.turns.push(...tools);
-      if (texts.join("").trim() || calls.length) norm.turns.push({ role, text: texts.join(""), calls });
+      if (texts.join("").trim() || images.length || calls.length) norm.turns.push({ role, text: texts.join(""), ...(images.length ? { images } : {}), calls });
     }
     norm.tools = asArr(body.tools).map((tool) => {
       const item = asObj(tool);
@@ -83,7 +146,8 @@ function normFrom(client: Upstream, raw: unknown): Norm {
         return { id: textOf(row.id) || "tool", name: textOf(fn.name), args: textOf(fn.arguments) || "{}" };
       });
       const role = item.role === "assistant" ? "assistant" : item.role === "tool" ? "tool" : "user";
-      norm.turns.push({ role, text: textBlocks(item.content), calls, callId: textOf(item.tool_call_id) });
+      const images = extractImages(item.content);
+      norm.turns.push({ role, text: textBlocks(item.content), ...(images.length ? { images } : {}), calls, callId: textOf(item.tool_call_id) });
     }
     norm.tools = asArr(body.tools).map((tool) => {
       const fn = asObj(asObj(tool).function);
@@ -105,18 +169,20 @@ function normFrom(client: Upstream, raw: unknown): Norm {
         if (prev && prev.role === "assistant") (prev.calls ??= []).push(call);
         else norm.turns.push({ role: "assistant", text: "", calls: [call] });
       } else if (row.type === "function_call_output") {
-        norm.turns.push({ role: "tool", text: textBlocks(row.output), callId: textOf(row.call_id) });
+        const toolImages = extractImages(row.output);
+        norm.turns.push({ role: "tool", text: textBlocks(row.output), ...(toolImages.length ? { images: toolImages } : {}), callId: textOf(row.call_id) });
       } else if (row.role === "system" || row.role === "developer") {
         norm.system = [norm.system, textBlocks(row.content) || textOf(row.text)].filter(Boolean).join("\n\n");
       } else if (row.role === "user" || row.role === "assistant" || row.type === "message") {
         // 忽略 reasoning / item_reference 等无 role 的非消息项，避免凭空插入空 user 消息
         const role = row.role === "assistant" ? "assistant" : "user";
         const text = textBlocks(row.content) || textOf(row.text);
+        const images = role === "user" ? extractImages(row.content) : [];
         if (role === "assistant" && norm.turns[norm.turns.length - 1]?.role === "assistant") {
           const prev = norm.turns[norm.turns.length - 1];
           if (text) prev.text = prev.text ? `${prev.text}\n\n${text}` : text;
         } else {
-          norm.turns.push({ role, text });
+          norm.turns.push({ role, text, ...(images.length ? { images } : {}) });
         }
       }
     }
@@ -144,11 +210,15 @@ function anthropicBody(norm: Norm, model: string) {
   };
   for (const turn of norm.turns) {
     if (turn.role === "tool") {
-      pushMsg("user", [{ type: "tool_result", tool_use_id: turn.callId || "tool", content: turn.text }]);
+      const resultContent: unknown = turn.images?.length
+        ? [...(turn.text ? [{ type: "text", text: turn.text }] : []), ...turn.images.map(toAnthropicImage)]
+        : turn.text;
+      pushMsg("user", [{ type: "tool_result", tool_use_id: turn.callId || "tool", content: resultContent }]);
       continue;
     }
     const content: Obj[] = [];
     if (turn.text) content.push({ type: "text", text: turn.text });
+    for (const img of turn.images ?? []) content.push(toAnthropicImage(img));
     for (const call of turn.calls ?? []) {
       let input: unknown = {};
       try { input = JSON.parse(call.args || "{}"); } catch { input = { raw: call.args }; }
@@ -166,17 +236,40 @@ function anthropicBody(norm: Norm, model: string) {
 function chatBody(norm: Norm, model: string) {
   const messages: Obj[] = [];
   if (norm.system) messages.push({ role: "system", content: norm.system });
+  // 严格兼容的 Chat Completions 接口不允许 role=tool 携带 image_url，也不允许在连续 tool 消息之间插入 user 消息：
+  // 暂存工具返回的图片，等连续 tool 段结束后紧接在下一条 user 消息里附上。
+  let pendingToolImages: ImagePart[] = [];
+  const flushToolImages = () => {
+    if (!pendingToolImages.length) return;
+    messages.push({ role: "user", content: [{ type: "text", text: "Tool output image(s):" }, ...pendingToolImages.map(toChatImage)] });
+    pendingToolImages = [];
+  };
   for (const turn of norm.turns) {
     if (turn.role === "tool") {
-      messages.push({ role: "tool", tool_call_id: turn.callId || "tool", content: turn.text });
+      if (turn.images?.length) pendingToolImages.push(...turn.images);
+      messages.push({ role: "tool", tool_call_id: turn.callId || "tool", content: turn.text || (turn.images?.length ? "[image]" : "") });
       continue;
     }
-    const message: Obj = { role: turn.role, content: turn.text || "" };
+    if (pendingToolImages.length && turn.role === "user") {
+      const mergedImages = [...pendingToolImages, ...(turn.images ?? [])];
+      pendingToolImages = [];
+      const parts: Obj[] = [];
+      if (turn.text) parts.push({ type: "text", text: turn.text });
+      for (const img of mergedImages) parts.push(toChatImage(img));
+      messages.push({ role: "user", content: parts });
+      continue;
+    }
+    flushToolImages();
+    const content: unknown = turn.role === "user" && turn.images?.length
+      ? [...(turn.text ? [{ type: "text", text: turn.text }] : []), ...turn.images.map(toChatImage)]
+      : turn.text || "";
+    const message: Obj = { role: turn.role, content };
     if (turn.calls?.length) {
       message.tool_calls = turn.calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.args || "{}" } }));
     }
     messages.push(message);
   }
+  flushToolImages();
   const body: Obj = { model, messages, stream: norm.stream };
   if (norm.tools.length) body.tools = norm.tools.map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.schema } }));
   return body;
@@ -185,13 +278,20 @@ function chatBody(norm: Norm, model: string) {
 function responsesBody(norm: Norm, model: string) {
   const input: Obj[] = [];
   for (const turn of norm.turns) {
-    if (turn.role === "tool") input.push({ type: "function_call_output", call_id: turn.callId || "tool", output: turn.text });
-    else if (turn.calls?.length) {
+    if (turn.role === "tool") {
+      const output: unknown = turn.images?.length
+        ? [...(turn.text ? [{ type: "input_text", text: turn.text }] : []), ...turn.images.map(toResponsesImage)]
+        : turn.text;
+      input.push({ type: "function_call_output", call_id: turn.callId || "tool", output });
+    } else if (turn.calls?.length) {
       if (turn.text) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: turn.text }] });
       for (const call of turn.calls) input.push({ type: "function_call", call_id: call.id, name: call.name, arguments: call.args || "{}" });
     } else {
       const assistant = turn.role === "assistant";
-      input.push({ type: "message", role: assistant ? "assistant" : "user", content: [{ type: assistant ? "output_text" : "input_text", text: turn.text }] });
+      const content: Obj[] = [];
+      if (turn.text || assistant || !turn.images?.length) content.push({ type: assistant ? "output_text" : "input_text", text: turn.text });
+      if (!assistant) for (const img of turn.images ?? []) content.push(toResponsesImage(img));
+      input.push({ type: "message", role: assistant ? "assistant" : "user", content });
     }
   }
   const body: Obj = { model, input, stream: norm.stream, max_output_tokens: norm.maxTokens };

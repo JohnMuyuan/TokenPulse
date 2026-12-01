@@ -42,6 +42,8 @@ type Provider = {
   desktopMode: DesktopMode;
   contextWindow: number | null;
   thinking: ThinkingFlags;
+  /** 是否声明支持图片输入（pi 的 models.json 写入 input: ["text", "image"]；默认 true）。 */
+  supportsImage: boolean;
   websiteUrl: string;
   category: string;
   icon: string;
@@ -103,6 +105,7 @@ export type ProviderView = {
   desktopMode: DesktopMode;
   contextWindow: number | null;
   thinking: ThinkingFlags;
+  supportsImage: boolean;
   websiteUrl: string; category: string; icon: string; iconColor: string;
   endpointAutoSelect: boolean; commonConfigEnabled: boolean; isFullUrl: boolean;
   promptCacheKey: string; promptCacheRouting: "auto" | "enabled" | "disabled"; codexFastMode: boolean;
@@ -137,7 +140,7 @@ const CODEX_TOP = ["model_provider", "openai_base_url", "model", "review_model",
 const CODEX_EXCLUSIVE = ["web_search", "model_context_window", "model_auto_compact_token_limit", "model_supports_reasoning_summaries", "model_verbosity"];
 const GROK_TABLE = "tokenpulse_route";
 const SECRET = /TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL/i;
-const ADVANCED_DEFAULTS = { websiteUrl: "", category: "custom", icon: "", iconColor: "", endpointAutoSelect: false, commonConfigEnabled: false, isFullUrl: false, promptCacheKey: "", promptCacheRouting: "auto" as const, codexFastMode: false, dailyLimitUsd: null as number | null, monthlyLimitUsd: null as number | null, envOverrides: {} as Record<string,string>, requestHeaders: {} as Record<string,string>, requestBody: {} as Record<string,unknown>, avatar: "", pool: null as PoolConfig | null };
+const ADVANCED_DEFAULTS = { supportsImage: true, websiteUrl: "", category: "custom", icon: "", iconColor: "", endpointAutoSelect: false, commonConfigEnabled: false, isFullUrl: false, promptCacheKey: "", promptCacheRouting: "auto" as const, codexFastMode: false, dailyLimitUsd: null as number | null, monthlyLimitUsd: null as number | null, envOverrides: {} as Record<string,string>, requestHeaders: {} as Record<string,string>, requestBody: {} as Record<string,unknown>, avatar: "", pool: null as PoolConfig | null };
 /** 头像：只收小图的 data URL（img 标签里的 SVG 不会执行脚本）。 */
 const AVATAR = /^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$/;
 const AVATAR_MAX = 400_000;
@@ -257,6 +260,7 @@ function normalizeProvider(value: Partial<Provider>): Provider | null {
     desktopMode: value.desktopMode === "map" ? "map" : "direct",
     contextWindow: Number.isInteger(Number(value.contextWindow)) && Number(value.contextWindow) > 0 ? Number(value.contextWindow) : null,
     thinking: { supportsThinking: value.thinking?.supportsThinking === true, supportsEffort: value.thinking?.supportsEffort === true },
+    supportsImage: value.supportsImage !== false,
     websiteUrl: String(value.websiteUrl || "").slice(0, 300), category: String(value.category || "custom").slice(0, 60), icon: String(value.icon || "").slice(0, 40), iconColor: String(value.iconColor || "").slice(0, 20),
     endpointAutoSelect: value.endpointAutoSelect === true, commonConfigEnabled: value.commonConfigEnabled === true, isFullUrl: value.isFullUrl === true,
     promptCacheKey: String(value.promptCacheKey || "").slice(0, 200), promptCacheRouting: value.promptCacheRouting === "enabled" || value.promptCacheRouting === "disabled" ? value.promptCacheRouting : "auto", codexFastMode: value.codexFastMode === true,
@@ -329,7 +333,7 @@ export function agentView(): AgentView {
           // Codex 整体上下文（config.toml 顶层的 model_context_window / model_auto_compact_token_limit）
           codexContextWindow: typeof provider.extra.model_context_window === "number" ? provider.extra.model_context_window : null,
           codexAutoCompact: typeof provider.extra.model_auto_compact_token_limit === "number" ? provider.extra.model_auto_compact_token_limit : null,
-          thinking: provider.thinking, websiteUrl: provider.websiteUrl, category: provider.category, icon: provider.icon, iconColor: provider.iconColor, endpointAutoSelect: provider.endpointAutoSelect, commonConfigEnabled: provider.commonConfigEnabled, isFullUrl: provider.isFullUrl, promptCacheKey: provider.promptCacheKey, promptCacheRouting: provider.promptCacheRouting, codexFastMode: provider.codexFastMode, dailyLimitUsd: provider.dailyLimitUsd, monthlyLimitUsd: provider.monthlyLimitUsd, envOverrides: provider.envOverrides, requestHeaders: provider.requestHeaders, requestBody: provider.requestBody,
+          thinking: provider.thinking, supportsImage: provider.supportsImage, websiteUrl: provider.websiteUrl, category: provider.category, icon: provider.icon, iconColor: provider.iconColor, endpointAutoSelect: provider.endpointAutoSelect, commonConfigEnabled: provider.commonConfigEnabled, isFullUrl: provider.isFullUrl, promptCacheKey: provider.promptCacheKey, promptCacheRouting: provider.promptCacheRouting, codexFastMode: provider.codexFastMode, dailyLimitUsd: provider.dailyLimitUsd, monthlyLimitUsd: provider.monthlyLimitUsd, envOverrides: provider.envOverrides, requestHeaders: provider.requestHeaders, requestBody: provider.requestBody,
           avatar: provider.avatar,
           pool: provider.pool ? poolView(store, provider) : null,
         };
@@ -486,7 +490,7 @@ function saveProviderImpl(input: unknown) {
     slots: [],
     desktopMode: "direct",
     contextWindow: null,
-    thinking: { supportsThinking: false, supportsEffort: false }, websiteUrl: "", category: "official", icon: "", iconColor: "", endpointAutoSelect: false, commonConfigEnabled: false, isFullUrl: false, promptCacheKey: "", promptCacheRouting: "auto", codexFastMode: false, dailyLimitUsd: null, monthlyLimitUsd: null, envOverrides: {}, requestHeaders: {}, requestBody: {}, avatar: "", pool: null,
+    thinking: { supportsThinking: false, supportsEffort: false }, supportsImage: true, websiteUrl: "", category: "official", icon: "", iconColor: "", endpointAutoSelect: false, commonConfigEnabled: false, isFullUrl: false, promptCacheKey: "", promptCacheRouting: "auto", codexFastMode: false, dailyLimitUsd: null, monthlyLimitUsd: null, envOverrides: {}, requestHeaders: {}, requestBody: {}, avatar: "", pool: null,
   };
   provider.app = parsed.app;
   provider.name = parsed.name;
@@ -502,7 +506,7 @@ function saveProviderImpl(input: unknown) {
     if (parsed.codexContext.compact) extra.model_auto_compact_token_limit = parsed.codexContext.compact; else delete extra.model_auto_compact_token_limit;
     provider.extra = extra;
   }
-  provider.thinking = parsed.thinking; provider.websiteUrl = parsed.websiteUrl; provider.category = parsed.category; provider.icon = parsed.icon; provider.iconColor = parsed.iconColor; provider.endpointAutoSelect = parsed.endpointAutoSelect; provider.commonConfigEnabled = parsed.commonConfigEnabled; provider.isFullUrl = parsed.isFullUrl; provider.promptCacheKey = parsed.promptCacheKey; provider.promptCacheRouting = parsed.promptCacheRouting; provider.codexFastMode = parsed.codexFastMode; provider.dailyLimitUsd = parsed.dailyLimitUsd; provider.monthlyLimitUsd = parsed.monthlyLimitUsd; provider.envOverrides = parsed.envOverrides; provider.requestHeaders = parsed.requestHeaders; provider.requestBody = parsed.requestBody;
+  provider.thinking = parsed.thinking; provider.supportsImage = parsed.supportsImage; provider.websiteUrl = parsed.websiteUrl; provider.category = parsed.category; provider.icon = parsed.icon; provider.iconColor = parsed.iconColor; provider.endpointAutoSelect = parsed.endpointAutoSelect; provider.commonConfigEnabled = parsed.commonConfigEnabled; provider.isFullUrl = parsed.isFullUrl; provider.promptCacheKey = parsed.promptCacheKey; provider.promptCacheRouting = parsed.promptCacheRouting; provider.codexFastMode = parsed.codexFastMode; provider.dailyLimitUsd = parsed.dailyLimitUsd; provider.monthlyLimitUsd = parsed.monthlyLimitUsd; provider.envOverrides = parsed.envOverrides; provider.requestHeaders = parsed.requestHeaders; provider.requestBody = parsed.requestBody;
   provider.avatar = parsed.avatar; provider.pool = parsed.pool;
   if (!existing) store.providers.push(provider);
   save(store);
@@ -556,6 +560,7 @@ function parseSave(input: unknown) {
     contextWindow: Number.isInteger(context) && context > 0 ? context : null,
     codexContext,
     thinking: { supportsThinking: thinking.supportsThinking === true, supportsEffort: thinking.supportsEffort === true },
+    supportsImage: body.supportsImage !== false,
     websiteUrl: str(body.websiteUrl).trim().slice(0, 300), category: str(body.category).trim().slice(0, 60) || "custom", icon: str(body.icon).trim().slice(0, 40), iconColor: str(body.iconColor).trim().slice(0, 20), endpointAutoSelect: body.endpointAutoSelect === true, commonConfigEnabled: body.commonConfigEnabled === true, isFullUrl: body.isFullUrl === true, promptCacheKey: str(body.promptCacheKey).trim().slice(0, 200), promptCacheRouting: (body.promptCacheRouting === "enabled" || body.promptCacheRouting === "disabled" ? body.promptCacheRouting : "auto") as "auto" | "enabled" | "disabled", codexFastMode: body.codexFastMode === true, dailyLimitUsd: positiveNumber(body.dailyLimitUsd), monthlyLimitUsd: positiveNumber(body.monthlyLimitUsd), envOverrides: stringMap(body.envOverrides, 80), requestHeaders: stringMap(body.requestHeaders, 40), requestBody: objectMap(body.requestBody),
   };
 }
@@ -890,12 +895,59 @@ export function repairAgentConfigs(): string[] {
       configWrite(deepseekPatchFile(), null);
       fixed.push("DeepSeek Harness 的空补丁文件");
     }
+    // 0.4.11：旧版本 writePi 把 input 写死成 ["text"] 导致接入 pi 的模型无法识图；若当前仍由 TokenPulse 管理且未主动关闭识图，自动补齐 "image"
+    const piStore = load();
+    const piActive = byId(piStore, currentId(piStore, "pi"));
+    let piPatched = false;
+    if (piStore.owned.pi && piActive && !piActive.official && piActive.supportsImage !== false && stillOwned(piStore, "pi")) {
+      const [piModelsFile] = piFiles();
+      const piModels = readObject(piModelsFile);
+      const piRoute = asObj(asObj(piModels.providers)[PI_PROVIDER]);
+      if (Array.isArray(piRoute.models) && piRoute.models.length) {
+        let changed = false;
+        for (const entry of piRoute.models) {
+          const row = asObj(entry);
+          if (Array.isArray(row.input) && row.input.length === 1 && row.input[0] === "text") {
+            row.input = ["text", "image"];
+            changed = true;
+          }
+        }
+        if (changed) {
+          writeObject(piModelsFile, piModels);
+          piPatched = true;
+          fixed.push(PI_IMAGE_FIX);
+        }
+      }
+    }
     // 接管 / 切换时记下的「我们写的样子」跟着更新，免得把这次修复当成外部修改
     if (fixed.length) {
       const store = load();
       for (const app of ['codex', 'grok', 'deepseek'] as AgentApp[]) {
         if (store.owned[app]) store.owned[app] = snapshotFiles(app);
         if (store.proxyWritten[app]) store.proxyWritten[app] = snapshotFiles(app);
+      }
+      if (piPatched) {
+        if (store.owned.pi) store.owned.pi = snapshotFiles("pi");
+        if (store.proxyWritten.pi) store.proxyWritten.pi = snapshotFiles("pi");
+        const [piModelsFile] = piFiles();
+        const savedRestore = store.restore.pi?.[piModelsFile];
+        if (typeof savedRestore === "string") {
+          try {
+            const doc = JSON.parse(savedRestore.replace(/^\uFEFF/, "")) as Record<string, unknown>;
+            const route = asObj(asObj(doc.providers)[PI_PROVIDER]);
+            if (Array.isArray(route.models)) {
+              let restoreChanged = false;
+              for (const entry of route.models) {
+                const row = asObj(entry);
+                if (Array.isArray(row.input) && row.input.length === 1 && row.input[0] === "text") {
+                  row.input = ["text", "image"];
+                  restoreChanged = true;
+                }
+              }
+              if (restoreChanged && store.restore.pi) store.restore.pi[piModelsFile] = `${JSON.stringify(doc, null, 2)}\n`;
+            }
+          } catch { /* 旧快照非 JSON 时保留原样 */ }
+        }
       }
       save(store);
     }
@@ -908,7 +960,8 @@ export function repairAgentConfigs(): string[] {
     return [];
   }
   if (fixed.length === 1 && fixed[0] === CODEX_LEGACY_FIX) configNotice = '已自动补上 Codex 旧对话用到的供应商配置：缺了它，打开旧对话会报「Model provider not found」。改动前的内容在「配置保护」的备份里。';
-  else if (fixed.length) configNotice = '已自动修复：' + fixed.join('、') + '（旧版本留下的，会让 Codex 显示「无法加载登录要求」）。改动前的内容在「配置保护」的备份里。';
+  else if (fixed.length === 1 && fixed[0] === PI_IMAGE_FIX) configNotice = '已自动为 pi 的 tokenpulse_route 模型补齐图片输入支持（input: ["text", "image"]）。改动前的内容在「配置保护」的备份里。';
+  else if (fixed.length) configNotice = '已自动修复：' + fixed.join('、') + '。改动前的内容在「配置保护」的备份里。';
   return fixed;
 }
 export async function resumeAgentProxy() {
@@ -1230,7 +1283,7 @@ function must(store: Store, id: string) {
 
 function officialOf(store: Store, app: AgentApp) {
   return store.providers.find((item) => item.app === app && item.official) || {
-    id: `official-${app}`, app, name: AGENT_LABEL[app], official: true, locked: false, notes: "", sort: 0, failover: false, createdAt: 0, endpoint: null, apiKeyField: "ANTHROPIC_AUTH_TOKEN" as const, extra: {}, slots: [], desktopMode: "direct" as const, contextWindow: null, thinking: { supportsThinking: false, supportsEffort: false },
+    id: `official-${app}`, app, name: AGENT_LABEL[app], official: true, locked: false, notes: "", sort: 0, failover: false, createdAt: 0, endpoint: null, apiKeyField: "ANTHROPIC_AUTH_TOKEN" as const, extra: {}, slots: [], desktopMode: "direct" as const, contextWindow: null, thinking: { supportsThinking: false, supportsEffort: false }, supportsImage: true,
   };
 }
 
@@ -1432,6 +1485,7 @@ function applyDirect(provider: Provider) {
 }
 
 const PI_PROVIDER = "tokenpulse_route";
+const PI_IMAGE_FIX = "pi 模型缺少图片输入声明";
 function piFiles() { return [path.join(piDir(), "models.json"), path.join(piDir(), "settings.json")]; }
 function piApi(upstream: Upstream) { return upstream === "anthropic" ? "anthropic-messages" : upstream === "openai-responses" ? "openai-responses" : "openai-completions"; }
 // pi 支持 !command 和 $ENV；这里输入的是字面密钥/请求头，不能当命令或环境引用执行。
@@ -1462,7 +1516,7 @@ function writePi(store: Store, provider: Provider, baseUrl: string, apiKey: stri
       baseUrl, api: piApi(proxy ? "openai-chat" : provider.endpoint!.upstream), apiKey: piLiteral(apiKey),
       ...(proxy || !Object.keys(provider.requestHeaders).length ? {} : { headers: Object.fromEntries(Object.entries(provider.requestHeaders).map(([key, value]) => [key, piLiteral(value)])) }),
       models: [{ id: provider.endpoint!.model, name: provider.name, reasoning: provider.thinking.supportsThinking,
-        input: ["text"], ...(provider.contextWindow ? { contextWindow: provider.contextWindow } : {}) }],
+        input: provider.supportsImage === false ? ["text"] : ["text", "image"], ...(provider.contextWindow ? { contextWindow: provider.contextWindow } : {}) }],
     };
     settings.defaultProvider = PI_PROVIDER;
     settings.defaultModel = provider.endpoint!.model;
