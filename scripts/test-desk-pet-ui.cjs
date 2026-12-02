@@ -835,10 +835,21 @@ app.whenReady().then(async () => {
       pet.webContents.send('desk-pet-input', { type: 'mouse', left: true, right: false });
       await until(async () => (await js('window.__petDesk.state().mouse.x')) > mLeft + 3 && (await js('window.__petDesk.state().mouseLeft === true')), '鼠标同向右移与左键按下联动');
       pet.webContents.send('desk-pet-input', { type: 'mouse', left: false, right: false });
-      // 模拟 3D/FPS 全屏游戏锁光标在中心：超过 45ms 未变绝对坐标时，Raw Input 相对位移驱动小鼠标向反方向移动
+      // 防回归：鼠标悬停在桌宠身上停顿超过 120ms 时，收到 Raw Input mousedelta 或 raw:true 光标消息绝不能把桌宠误切回点击穿透（否则拖不动）
       const { deskPetInjectInput } = require(path.join(appRoot, 'build/main/desk-pet.js'));
-      const beforeRawX = await js('window.__petDesk.state().mouse.x');
+      const hoverSpot = await js("(() => { const r = document.getElementById('dp-stage').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()");
+      pet.webContents.send('desk-pet-cursor', { x: 0, y: 0, cx: hoverSpot.x, cy: hoverSpot.y, mx: 0.5, my: 0.5 });
+      await until(() => js("document.body.classList.contains('hover')"), '鼠标落在桌宠上进入可拖拽悬停态');
+      await delay(150);
+      deskPetInjectInput({ type: 'mousedelta', dx: 18, dy: -6 });
+      pet.webContents.send('desk-pet-cursor', { x: 20, y: -10, mx: 0.55, my: 0.45, raw: true });
       await delay(80);
+      assert.equal(await js("document.body.classList.contains('hover')"), true, '悬停期间收到 Raw Input mousedelta 不得误清 hover/切回点击穿透');
+      // 鼠标移出桌宠后，模拟 3D/FPS 全屏游戏锁光标在中心：超过 120ms 未变绝对坐标时，Raw Input 相对位移驱动小鼠标向反方向移动
+      pet.webContents.send('desk-pet-cursor', { x: 200, y: 0, mx: 0.95, my: 0.8 });
+      await until(() => js("!document.body.classList.contains('hover')"), '鼠标离开桌宠恢复穿透');
+      const beforeRawX = await js('window.__petDesk.state().mouse.x');
+      await delay(150);
       deskPetInjectInput({ type: 'mousedelta', dx: -420, dy: -160 });
       await until(async () => (await js('window.__petDesk.state().mouse.x')) < beforeRawX - 3, '锁光标场景下 Raw Input 相对位移驱动小鼠标移动');
       // 自动检测密码框：立刻双爪捂眼、清空飘字且屏蔽新按键

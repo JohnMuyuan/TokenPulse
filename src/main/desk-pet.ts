@@ -137,15 +137,27 @@ function handleInputEvent(event: DeskPetInputEvent) {
     return;
   }
   if (event.type === "mousedelta") {
-    if (drag) return;
+    if (drag || interactive) return;
     const now = Date.now();
-    // 普通桌面下由绝对光标 1:1 映射；光标超过 45ms 未变（如 FPS/3D 全屏游戏锁在屏幕中心）时用 Raw Input 相对位移驱动小鼠标与视线
-    if (now - lastScreenCursor.at < 45) return;
+    if (!OFFSCREEN()) {
+      const point = screen.getCursorScreenPoint();
+      const bounds = pet.getBounds();
+      if (point.x >= bounds.x && point.y >= bounds.y && point.x < bounds.x + bounds.width && point.y < bounds.y + bounds.height) {
+        return;
+      }
+      if (point.x !== lastScreenCursor.x || point.y !== lastScreenCursor.y) {
+        // 系统光标确实在动（普通桌面而非锁光标 FPS 游戏）：刷新时间戳避免误触发虚拟位移，保留 x/y 让 cursorTimer 正常同步
+        lastScreenCursor.at = now;
+        return;
+      }
+    }
+    // 仅在系统光标真实停在同一坐标超过 120ms（如 FPS/3D 全屏游戏锁在屏幕中心）时，用 Raw Input 相对位移驱动小鼠标与视线
+    if (now - lastScreenCursor.at < 120) return;
     virtualMouse.mx = clamp(virtualMouse.mx + event.dx / 520, 0.04, 0.96);
     virtualMouse.my = clamp(virtualMouse.my + event.dy / 360, 0.06, 0.94);
     const mx = Math.round(virtualMouse.mx * 100) / 100;
     const my = Math.round(virtualMouse.my * 100) / 100;
-    const rel = { x: Math.round((virtualMouse.mx - 0.5) * 320), y: Math.round((virtualMouse.my - 0.5) * 200), mx, my };
+    const rel = { x: Math.round((virtualMouse.mx - 0.5) * 320), y: Math.round((virtualMouse.my - 0.5) * 200), mx, my, raw: true };
     const key = `raw:${rel.x},${rel.y}:${mx},${my}`;
     if (key === lastCursor) return;
     lastCursor = key;
@@ -261,7 +273,7 @@ function applyLook() {
 }
 
 function canRaisePet(): boolean {
-  if (!options || !pet || pet.isDestroyed() || !pet.isVisible() || menuOpen || !options.prefs().deskPetOnTop) return false;
+  if (!options || !pet || pet.isDestroyed() || !pet.isVisible() || menuOpen || drag || flyTimer || !options.prefs().deskPetOnTop) return false;
   const own = [pet, askWin, bubble];
   return !BrowserWindow.getAllWindows().some((win) => !own.includes(win) && !win.isDestroyed() && win.isVisible() && win.isAlwaysOnTop());
 }
@@ -279,16 +291,16 @@ function syncTopmostHelper(nudge = false) {
 
 /**
  * 把宠物重新提到置顶窗口的最上面，再把开着的问题卡片、气泡依次提上去（它们要盖在宠物上面）。
- * 除 Electron screen-saver 层级外，同时通过原生 Win32 SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)
+ * 除 Electron screen-saver 层级外，同时通过原生 Win32 SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
  * 避免 Electron 见窗口已置顶而短路跳过重排 Z-order，抵抗全屏/无边框游戏遮挡。
- * 设置里关了置顶、宠物藏着、右键菜单开着、TokenPulse 自己别的置顶窗口（托盘面板）开着的时候不动，不去盖住它们。
+ * 设置里关了置顶、宠物藏着、正在拖拽/滑行、右键菜单开着、TokenPulse 自己别的置顶窗口（托盘面板）开着的时候不动，不去干扰它们。
  */
-function keepOnTop() {
+function keepOnTop(force = true) {
   if (!canRaisePet()) { syncTopmostHelper(false); return; }
   if (pet && !pet.isDestroyed() && pet.isVisible()) pet.setAlwaysOnTop(true, TOP_LEVEL, 1);
   if (askWin && !askWin.isDestroyed() && askWin.isVisible()) askWin.setAlwaysOnTop(true, TOP_LEVEL, 2);
   if (bubbleVisible() && bubble) bubble.setAlwaysOnTop(true, TOP_LEVEL, 2);
-  syncTopmostHelper(true);
+  syncTopmostHelper(force);
 }
 
 /** 设置变了：开关、大小、透明度、换宠物都在这里落实。 */
@@ -344,7 +356,7 @@ function startTimers() {
     scanTimer = setTimeout(() => { void scan().finally(loop); }, activity?.running.length ? SCAN_BUSY_MS : SCAN_EVERY_MS);
   };
   void scan().finally(loop);
-  topTimer = setInterval(keepOnTop, TOPMOST_EVERY_MS);
+  topTimer = setInterval(() => keepOnTop(false), TOPMOST_EVERY_MS);
   // 会话目录有 .jsonl（DeepSeek 是 .jsonl.zstd、Antigravity 是对话列表库与对话库）变了：马上看一次（新文件或未跟踪的老会话先把目录重扫一遍）。建不起来（目录不存在之类）就只靠定时扫描
   for (const dir of scanner.watchRoots()) {
     try {
@@ -541,6 +553,7 @@ export function deskPetDrag(phase: "start" | "end") {
       else dy = size.height - Math.round(spriteSize().height * 0.4);
     }
     drag = { dx, dy, size, at: { x: bounds.x, y: bounds.y, ...size }, trail: [{ x: bounds.x, y: bounds.y, t: Date.now() }] };
+    syncTopmostHelper(false);
     pet.setIgnoreMouseEvents(false); interactive = true;
     dragTimer = setInterval(() => {
       if (!pet || pet.isDestroyed() || !drag) return;
@@ -587,6 +600,7 @@ function settle(at: { x: number; y: number; width: number; height: number }, toE
   sendEvent({ type: "landed" });
   placePet();
   syncInputMonitor();
+  keepOnTop(false);
   pushDeskPet(true);
 }
 
