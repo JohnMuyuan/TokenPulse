@@ -198,7 +198,8 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     const big = path.join(claude, 'D--work-demo-app', 'c-3.jsonl');
     const filler = line({ type: 'progress', data: 'x'.repeat(2000) });
     fs.writeFileSync(big, [line({ type: 'user', timestamp: recent(30), sessionId: 'c-3', cwd: '/w/big', message: { content: '很长的会话' } }), ...Array(200).fill(filler), line({ type: 'assistant', timestamp: recent(1), message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'Grep' }] } })].join('\n') + '\n');
-    const fresh = new activity.ActivityScanner({ claude, codex, codexIndex: path.join(home, '.codex', 'session_index.jsonl') });
+    let clockOffset = 0;
+    const fresh = new activity.ActivityScanner({ claude, codex, codexIndex: path.join(home, '.codex', 'session_index.jsonl') }, () => Date.now() + clockOffset);
     const scanned = await fresh.scan();
     const bigTask = scanned.running.find(t => t.key === 'claude:c-3');
     assert.ok(bigTask, '大文件也认出来'); assert.equal(bigTask.title, '很长的会话'); assert.equal(bigTask.tool, 'Grep');
@@ -206,7 +207,8 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     fs.appendFileSync(big, Array(80).fill(filler).join('\n') + '\n');
     assert.equal((await fresh.scan()).running.find(t => t.key === 'claude:c-3')?.tool, 'Grep', '尾巴里全是 progress 时自动往前扩');
     // 工具调用卡了 90 秒以上：刚变成「可能在等你」报一次
-    const stuck = new Date(Date.now() - activity.WAITING_MS - 10_000); fs.utimesSync(big, stuck, stuck);
+    // 时间真实流逝且文件不再增长；单改 mtime 不能覆盖更新的事件时间或已观察到的写入。
+    clockOffset = activity.WAITING_MS + 10_000;
     const waiting = await fresh.scan();
     assert.deepEqual(waiting.needsYou, ['claude:c-3']);
     assert.equal(waiting.running.find(t => t.key === 'claude:c-3').status, 'waiting');
@@ -1802,8 +1804,14 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.deepEqual(input.parseHelperLine('{"t":"k","vk":65,"h":1}'), { type: 'key', key: 'A', row: 1, col: 0, hand: 'left', hold: true });
     assert.deepEqual(input.parseHelperLine('{"t":"ku","vk":65}'), { type: 'keyup', key: 'A', row: 1, col: 0, hand: 'left' });
     assert.deepEqual(input.parseHelperLine('{"t":"m","l":1,"r":0}'), { type: 'mouse', left: true, right: false });
+    assert.deepEqual(input.parseHelperLine('{"t":"md","dx":24,"dy":-12}'), { type: 'mousedelta', dx: 24, dy: -12 });
+    assert.equal(input.parseHelperLine('{"t":"md","dx":0,"dy":0}'), null);
     assert.deepEqual(input.parseHelperLine('{"t":"pw","v":true}'), { type: 'password', active: true });
     assert.equal(input.parseHelperLine('not json'), null);
+    const nativeSrc = input.buildNativeHelperSource();
+    assert.ok(nativeSrc.includes('ProcessPriorityClass.AboveNormal'), '原生辅助进程提升至 AboveNormal 优先级');
+    assert.ok(nativeSrc.includes('RegisterRawInputDevices') && nativeSrc.includes('RIDEV_INPUTSINK'), '原生辅助进程启用硬件级 Raw Input 监听');
+    assert.ok(nativeSrc.includes('SetWinEventHook') && nativeSrc.includes('SetWindowPos'), '原生辅助进程启用前景事件与 Win32 强制置顶保活');
 
     // 3. 极简键鼠桌面状态机：右移=右移、按键飘字、密码框捂眼清空并屏蔽飘字、Clawd 珊瑚橙小钳子识别
     require('../renderer/pet-desk.js');

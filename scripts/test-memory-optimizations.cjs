@@ -29,7 +29,22 @@ test('desk-pet-input compiles and runs lightweight native C# COM helper on Windo
         await new Promise((r) => setTimeout(r, 30));
       }
       assert.equal(monitor.ready, true, '原生监听进程应输出 ready 握手');
+      assert.equal(monitor.rawInput, true, '原生监听进程应成功注册 Windows Raw Input (RIDEV_INPUTSINK)');
       assert.equal(monitor.active, true);
+      monitor.setInputEnabled(false);
+      monitor.setTopmostHwnds(['0', 'bad']);
+      monitor.setInputEnabled(true);
+      monitor.nudgeTopmost();
+      // 模拟异常中断：外部结束辅助进程后应自动退避重连恢复 ready + rawInput
+      const prevChild = monitor.child;
+      assert.ok(prevChild && prevChild.pid, '应持有活动子进程句柄');
+      prevChild.kill();
+      const recoverDeadline = Date.now() + 6000;
+      while ((!monitor.ready || monitor.child === prevChild) && Date.now() < recoverDeadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(monitor.ready, true, '辅助进程异常退出后应自动重新拉起并就绪');
+      assert.equal(monitor.rawInput, true, '重连后 Raw Input 应继续生效');
     } finally {
       monitor.stop();
     }

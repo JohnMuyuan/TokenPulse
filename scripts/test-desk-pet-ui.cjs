@@ -827,6 +827,7 @@ app.whenReady().then(async () => {
       pet.webContents.send('desk-pet-input', { type: 'key', key: 'S', row: 1, col: 1, hand: 'left' });
       await until(() => js("document.getElementById('dp-stage').dataset.image === 'idle.svg' && window.__petDesk.state().visible === true && window.__petDesk.state().floats.includes('A') && window.__petDesk.state().floats.includes('S')"), '打字触发方案 A 融合与按键飘字');
       // 鼠标镜像右移与左键点击
+      assert.equal(pet.webContents.getBackgroundThrottling(), false, '桌宠窗口关闭 Chromium 后台/遮挡节流，避免全屏游戏下冻结动画');
       pet.webContents.send('desk-pet-cursor', { x: -200, y: 0, mx: 0.05, my: 0.2 });
       await delay(180);
       const mLeft = await js('window.__petDesk.state().mouse.x');
@@ -834,6 +835,12 @@ app.whenReady().then(async () => {
       pet.webContents.send('desk-pet-input', { type: 'mouse', left: true, right: false });
       await until(async () => (await js('window.__petDesk.state().mouse.x')) > mLeft + 3 && (await js('window.__petDesk.state().mouseLeft === true')), '鼠标同向右移与左键按下联动');
       pet.webContents.send('desk-pet-input', { type: 'mouse', left: false, right: false });
+      // 模拟 3D/FPS 全屏游戏锁光标在中心：超过 45ms 未变绝对坐标时，Raw Input 相对位移驱动小鼠标向反方向移动
+      const { deskPetInjectInput } = require(path.join(appRoot, 'build/main/desk-pet.js'));
+      const beforeRawX = await js('window.__petDesk.state().mouse.x');
+      await delay(80);
+      deskPetInjectInput({ type: 'mousedelta', dx: -420, dy: -160 });
+      await until(async () => (await js('window.__petDesk.state().mouse.x')) < beforeRawX - 3, '锁光标场景下 Raw Input 相对位移驱动小鼠标移动');
       // 自动检测密码框：立刻双爪捂眼、清空飘字且屏蔽新按键
       pet.webContents.send('desk-pet-input', { type: 'password', active: true });
       await until(() => js("window.__petDesk.state().covering === true && document.getElementById('dp-stage').dataset.desk === 'privacy' && window.__petDesk.state().floats.length === 0"), '输入密码自动捂眼并清空飘字');

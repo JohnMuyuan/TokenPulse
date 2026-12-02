@@ -75,10 +75,10 @@ const SCAN_EVERY_MS = 4000, SCAN_BUSY_MS = 1500;
 /** 会话文件变了以后等多久再看（一下子写好几行只看一次）、两次之间至少隔多久。 */
 const SCAN_SOON_MS = 500, SCAN_GAP_MS = 900;
 const BUBBLE_DESTROY_MS = 2 * 60_000;
-/** 多久把宠物重新提到置顶窗口的最上面一次。 */
-const TOPMOST_EVERY_MS = 3000;
-/** 置顶用的层级：比任务栏高（"floating" 这几档在 Windows 上会放到任务栏后面）。 */
-const TOP_LEVEL = "pop-up-menu";
+/** 多久检查并把宠物重新提到置顶窗口的最上面一次（全屏/无边框游戏切屏时由原生 WinEventHook 即时补位，定时器兜底）。 */
+const TOPMOST_EVERY_MS = 1200;
+/** 置顶用的最高合法层级：screen-saver 高于任务栏与常规浮窗，再配合 Win32 SetWindowPos(HWND_TOPMOST) 抵抗无边框全屏游戏覆盖。 */
+const TOP_LEVEL = "screen-saver";
 /** 会话里的工具 → 它用哪家的额度（DeepSeek Harness、pi 没有官方账号额度）。 */
 const TASK_ACCOUNT: Partial<Record<TaskKind, PetAccountKind>> = { claude: "claude", codex: "chatgpt", grok: "grok", antigravity: "antigravity" };
 
@@ -106,16 +106,50 @@ let bubblePlace: BubblePlace | null = null;
 let drag: { dx: number; dy: number; size: { width: number; height: number }; at: { x: number; y: number; width: number; height: number }; trail: DragSample[] } | null = null;
 /** 上次发给宠物窗口的「电脑多久没人动」（秒）。 */
 let lastIdle = -1;
-/** 独立的键鼠与密码框监听（仅开启 deskPetDesk 且非极简模式、非测试无头模式时启动）。 */
+/** 独立的键鼠与置顶守卫监听（Windows 上开启键鼠桌面或置顶时共用单个轻量原生子进程）。 */
 let inputMonitor: DeskPetInputMonitor | null = null;
 let autoPasswordActive = false;
+/** 上次从系统读到的绝对光标位置（用于区分普通桌面移动与 FPS/3D 游戏锁光标中心）。 */
+let lastScreenCursor = { x: Number.NaN, y: Number.NaN, at: 0 };
+let virtualMouse = { mx: 0.5, my: 0.5 };
+/** 最近一次收到真实硬件键鼠输入的时间（防止部分全屏游戏下系统空闲计时不刷新导致桌宠误睡）。 */
+let lastRawInputAt = 0;
+
+function hwndOf(win: BrowserWindow | null): string | null {
+  if (process.platform !== "win32" || !win || win.isDestroyed() || !win.isVisible()) return null;
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (!buf || buf.length < 4) return null;
+    const val = buf.length >= 8 ? buf.readBigUInt64LE(0) : BigInt(buf.readUInt32LE(0));
+    return val > 0n ? val.toString() : null;
+  } catch { return null; }
+}
 
 function handleInputEvent(event: DeskPetInputEvent) {
   if (event.type === "password") autoPasswordActive = event.active;
+  if (event.type === "key" || (event.type === "mouse" && (event.left || event.right)) || event.type === "mousedelta") {
+    lastRawInputAt = Date.now();
+  }
   if (!pet || pet.isDestroyed() || !options) return;
   const prefs = options.prefs();
   if (!prefs.deskPetDesk || prefs.deskPetMini) {
     if (event.type === "password" && !event.active) pet.webContents.send("desk-pet-input", event);
+    return;
+  }
+  if (event.type === "mousedelta") {
+    if (drag) return;
+    const now = Date.now();
+    // 普通桌面下由绝对光标 1:1 映射；光标超过 45ms 未变（如 FPS/3D 全屏游戏锁在屏幕中心）时用 Raw Input 相对位移驱动小鼠标与视线
+    if (now - lastScreenCursor.at < 45) return;
+    virtualMouse.mx = clamp(virtualMouse.mx + event.dx / 520, 0.04, 0.96);
+    virtualMouse.my = clamp(virtualMouse.my + event.dy / 360, 0.06, 0.94);
+    const mx = Math.round(virtualMouse.mx * 100) / 100;
+    const my = Math.round(virtualMouse.my * 100) / 100;
+    const rel = { x: Math.round((virtualMouse.mx - 0.5) * 320), y: Math.round((virtualMouse.my - 0.5) * 200), mx, my };
+    const key = `raw:${rel.x},${rel.y}:${mx},${my}`;
+    if (key === lastCursor) return;
+    lastCursor = key;
+    pet.webContents.send("desk-pet-cursor", rel);
     return;
   }
   // 双保险：手动隐私捂眼或自动密码框激活期间，主进程边界绝不向渲染层转发任何按键（含 keyup）
@@ -123,13 +157,21 @@ function handleInputEvent(event: DeskPetInputEvent) {
   pet.webContents.send("desk-pet-input", event);
 }
 
-/** 根据当前设置启停独立键鼠监听进程（关闭开关或进极简模式时立刻停掉、零后台残留）。 */
+/** 根据当前设置启停独立键鼠与置顶守卫进程（关闭桌宠时立刻停掉、零后台残留）。 */
 function syncInputMonitor() {
   const prefs = options?.prefs();
-  const want = Boolean(pet && !pet.isDestroyed() && prefs?.deskPet && prefs.deskPetDesk && !prefs.deskPetMini && !OFFSCREEN() && !process.env.TOKENPULSE_DESK_PET_NO_INPUT);
-  if (want) {
+  const alive = Boolean(pet && !pet.isDestroyed() && prefs?.deskPet && !OFFSCREEN() && !process.env.TOKENPULSE_DESK_PET_NO_INPUT);
+  const wantInput = alive && Boolean(prefs?.deskPetDesk && !prefs.deskPetMini);
+  const wantTopmost = alive && Boolean(prefs?.deskPetOnTop);
+  if (wantInput || wantTopmost) {
     if (!inputMonitor) inputMonitor = new DeskPetInputMonitor(handleInputEvent);
+    inputMonitor.setInputEnabled(wantInput);
     if (!inputMonitor.active) inputMonitor.start();
+    syncTopmostHelper(false);
+    if (!wantInput && autoPasswordActive && pet && !pet.isDestroyed()) {
+      pet.webContents.send("desk-pet-input", { type: "password", active: false });
+      autoPasswordActive = false;
+    }
   } else if (inputMonitor) {
     inputMonitor.stop();
     inputMonitor = null;
@@ -185,7 +227,7 @@ function createPet() {
     ...size, show: false, frame: false, transparent: true, backgroundColor: "#00000000", hasShadow: false,
     resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
     skipTaskbar: true, focusable: false, alwaysOnTop: prefs.deskPetOnTop, title: "TokenPulse",
-    webPreferences: { preload: options.preload, contextIsolation: true, nodeIntegration: false, spellcheck: false },
+    webPreferences: { preload: options.preload, contextIsolation: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false },
   });
   pet = next;
   interactive = false;
@@ -194,7 +236,7 @@ function createPet() {
   next.setMenuBarVisibility(false);
   next.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   next.loadFile(path.join(__dirname, "..", "..", "renderer", "desk-pet.html"), { query: { theme: prefs.theme } });
-  next.once("ready-to-show", () => { if (next.isDestroyed()) return; placePet(); applyLook(); next.showInactive(); });
+  next.once("ready-to-show", () => { if (next.isDestroyed()) return; placePet(); applyLook(); next.showInactive(); keepOnTop(); });
   next.on("closed", () => {
     if (pet === next) {
       pet = null;
@@ -214,19 +256,39 @@ function applyLook() {
   if (!options || !pet || pet.isDestroyed()) return;
   const prefs = options.prefs();
   pet.setOpacity(prefs.deskPetOpacity / 100);
-  if (prefs.deskPetOnTop) { pet.setAlwaysOnTop(true, TOP_LEVEL); keepOnTop(); } else pet.setAlwaysOnTop(false);
+  if (prefs.deskPetOnTop) { pet.setAlwaysOnTop(true, TOP_LEVEL, 1); keepOnTop(); }
+  else { pet.setAlwaysOnTop(false); syncTopmostHelper(false); }
+}
+
+function canRaisePet(): boolean {
+  if (!options || !pet || pet.isDestroyed() || !pet.isVisible() || menuOpen || !options.prefs().deskPetOnTop) return false;
+  const own = [pet, askWin, bubble];
+  return !BrowserWindow.getAllWindows().some((win) => !own.includes(win) && !win.isDestroyed() && win.isVisible() && win.isAlwaysOnTop());
+}
+
+function syncTopmostHelper(nudge = false) {
+  if (!inputMonitor) return;
+  if (!canRaisePet()) {
+    inputMonitor.setTopmostHwnds([]);
+    return;
+  }
+  const hwnds = [pet, askWin, bubbleVisible() ? bubble : null].map(hwndOf).filter((h): h is string => !!h);
+  inputMonitor.setTopmostHwnds(hwnds);
+  if (nudge) inputMonitor.nudgeTopmost();
 }
 
 /**
  * 把宠物重新提到置顶窗口的最上面，再把开着的问题卡片、气泡依次提上去（它们要盖在宠物上面）。
- * 每次都重新设一遍置顶（SetWindowPos HWND_TOPMOST，不动位置、不抢焦点），已经在最上面的也没有副作用。
+ * 除 Electron screen-saver 层级外，同时通过原生 Win32 SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)
+ * 避免 Electron 见窗口已置顶而短路跳过重排 Z-order，抵抗全屏/无边框游戏遮挡。
  * 设置里关了置顶、宠物藏着、右键菜单开着、TokenPulse 自己别的置顶窗口（托盘面板）开着的时候不动，不去盖住它们。
  */
 function keepOnTop() {
-  if (!options || !pet || pet.isDestroyed() || !pet.isVisible() || menuOpen || !options.prefs().deskPetOnTop) return;
-  const own = [pet, askWin, bubble];
-  if (BrowserWindow.getAllWindows().some((win) => !own.includes(win) && !win.isDestroyed() && win.isVisible() && win.isAlwaysOnTop())) return;
-  for (const win of [pet, askWin, bubbleVisible() ? bubble : null]) if (win && !win.isDestroyed() && win.isVisible()) win.setAlwaysOnTop(true, TOP_LEVEL);
+  if (!canRaisePet()) { syncTopmostHelper(false); return; }
+  if (pet && !pet.isDestroyed() && pet.isVisible()) pet.setAlwaysOnTop(true, TOP_LEVEL, 1);
+  if (askWin && !askWin.isDestroyed() && askWin.isVisible()) askWin.setAlwaysOnTop(true, TOP_LEVEL, 2);
+  if (bubbleVisible() && bubble) bubble.setAlwaysOnTop(true, TOP_LEVEL, 2);
+  syncTopmostHelper(true);
 }
 
 /** 设置变了：开关、大小、透明度、换宠物都在这里落实。 */
@@ -306,8 +368,10 @@ function startTimers() {
     const now = Date.now();
     if (!lastInside && now - movedAt > 400 && ++tick % 3) return;
     // 睡眠序列要知道电脑多久没人动（键盘鼠标都算）；一秒看一次，变了才发。测试时（屏幕外）由测试自己发
-    if (!OFFSCREEN() && now - idleAt >= 1000) { idleAt = now; const idle = idleSeconds(); if (idle !== lastIdle) { lastIdle = idle; pet.webContents.send("desk-pet-idle", idle); } }
+    if (!OFFSCREEN() && now - idleAt >= 1000) { idleAt = now; const idle = effectiveIdleSeconds(now); if (idle !== lastIdle) { lastIdle = idle; pet.webContents.send("desk-pet-idle", idle); } }
     const point = screen.getCursorScreenPoint(), bounds = pet.getBounds(), sprite = spriteSize();
+    const cursorMoved = point.x !== lastScreenCursor.x || point.y !== lastScreenCursor.y;
+    if (cursorMoved) lastScreenCursor = { x: point.x, y: point.y, at: now };
     const rel: { x: number; y: number; cx?: number; cy?: number; mx?: number; my?: number } = { x: Math.round(point.x - (bounds.x + bounds.width / 2)), y: Math.round(point.y - (bounds.y + bounds.height - sprite.height * 0.55)) };
     // 键鼠互动桌面开着时，把光标在当前屏幕上的归一化坐标（0~1，右移增大）顺路带给宠物窗口，驱动小鼠标同向移动
     const prefsNow = options?.prefs();
@@ -315,6 +379,7 @@ function startTimers() {
       const disp = screen.getDisplayNearestPoint(point).bounds;
       rel.mx = Math.round(clamp((point.x - disp.x) / Math.max(1, disp.width), 0, 1) * 100) / 100;
       rel.my = Math.round(clamp((point.y - disp.y) / Math.max(1, disp.height), 0, 1) * 100) / 100;
+      if (cursorMoved) virtualMouse = { mx: rel.mx, my: rel.my };
     }
     // 光标在宠物窗口范围里：带上窗口内坐标，宠物窗口拿它判断是不是点在宠物身上（见文件开头：不用 forward 的鼠标钩子）。
     // 这时按像素比较，进出宠物身子不会晚一格
@@ -322,6 +387,8 @@ function startTimers() {
     const inside = cx >= 0 && cy >= 0 && cx < bounds.width && cy < bounds.height;
     lastInside = inside;
     if (inside) { rel.cx = cx; rel.cy = cy; }
+    // 光标停在屏幕某点超过 45ms 且最近正由 Raw Input 相对位移驱动时，不拿静止的中心坐标覆盖虚拟小鼠标
+    if (!cursorMoved && !inside && lastCursor.startsWith("raw:") && now - lastRawInputAt < 800) return;
     const key = inside ? `in:${cx},${cy}:${rel.mx ?? ""},${rel.my ?? ""}` : `${Math.round(rel.x / 4)},${Math.round(rel.y / 4)}:${rel.mx ?? ""},${rel.my ?? ""}`;
     if (key === lastCursor) return;
     lastCursor = key; movedAt = now;
@@ -338,10 +405,17 @@ function stopTimers() {
   watchers = [];
   if (inputMonitor) { inputMonitor.stop(); inputMonitor = null; }
   autoPasswordActive = false;
+  lastScreenCursor = { x: Number.NaN, y: Number.NaN, at: 0 };
+  virtualMouse = { mx: 0.5, my: 0.5 };
+  lastRawInputAt = 0;
   drag = null; lastIdle = -1;
 }
 
 function idleSeconds() { try { return powerMonitor.getSystemIdleTime(); } catch { return 0; } }
+function effectiveIdleSeconds(now = Date.now()) {
+  const sys = idleSeconds();
+  return lastRawInputAt ? Math.min(sys, Math.max(0, Math.floor((now - lastRawInputAt) / 1000))) : sys;
+}
 
 /* ---------------- 正在用的账号 ---------------- */
 
@@ -393,7 +467,7 @@ export function deskPetView() {
     sounds: Object.fromEntries(Object.entries(listPetSounds()).map(([kind, item]) => [kind, item!.at])),
     mini: prefs.deskPetMini ? miniPose(prefs.deskPetEdge) : null,
     quota: quota.quota, mood: quota.mood, account: quota.account, ...(quota.pools ? { pools: quota.pools } : {}),
-    mode: petMode(activity, idleSeconds()), phase: petPhase(activity), tasks: running.length, waiting: running.filter((task) => task.status === "waiting").length, asking: running.filter((task) => task.ask).length,
+    mode: petMode(activity, effectiveIdleSeconds()), phase: petPhase(activity), tasks: running.length, waiting: running.filter((task) => task.status === "waiting").length, asking: running.filter((task) => task.ask).length,
     // 在跑的子代理一共几个（主题包宠物按它换「同时忙好几件」的姿势）
     subagents: running.reduce((sum, task) => sum + (task.subagents ?? 0), 0),
   };
@@ -605,7 +679,8 @@ export function deskPetMenu() {
     { label: tr("隐藏桌宠"), click: () => o.hide() },
   ]);
   menuOpen = true;
-  menu.popup({ window: pet, callback: () => { menuOpen = false; } });
+  syncTopmostHelper(false);
+  menu.popup({ window: pet, callback: () => { menuOpen = false; keepOnTop(); } });
 }
 
 /** 把宠物放回主屏右下角（找不到宠物的时候用）。 */
@@ -747,8 +822,9 @@ function toggleBubble(view: BubbleView, open = false) {
     bubbleReady = true;
     if (!bubbleWantOpen || drag || flyTimer) return;
     placeBubble(); pushBubble();
-    target.setAlwaysOnTop(true, TOP_LEVEL);
+    target.setAlwaysOnTop(true, TOP_LEVEL, 2);
     target.show(); target.focus(); bubbleShown = true;
+    syncTopmostHelper(false);
     sendEvent({ type: "bubble", open: true });
   };
   if (fresh) target.once("ready-to-show", show); else show();
@@ -763,6 +839,7 @@ export function hideBubble() {
   }
   bubbleShown = false;
   bubble.hide();
+  syncTopmostHelper(false);
   sendEvent({ type: "bubble", open: false });
   if (bubbleTimer) clearTimeout(bubbleTimer);
   bubbleTimer = setTimeout(() => { if (bubble && !bubble.isDestroyed() && !bubble.isVisible()) bubble.destroy(); }, BUBBLE_DESTROY_MS);
@@ -840,8 +917,8 @@ function syncAsk(force = false) {
   next.setMenuBarVisibility(false);
   next.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   next.loadFile(path.join(__dirname, "..", "..", "renderer", "desk-pet-ask.html"), { query: { theme: options.prefs().theme } });
-  next.once("ready-to-show", () => { if (next.isDestroyed()) return; placeAsk(); next.setAlwaysOnTop(true, TOP_LEVEL); next.showInactive(); });
-  next.on("closed", () => { if (askWin === next) { askWin = null; lastAsk = ""; } });
+  next.once("ready-to-show", () => { if (next.isDestroyed()) return; placeAsk(); next.setAlwaysOnTop(true, TOP_LEVEL, 2); next.showInactive(); syncTopmostHelper(true); });
+  next.on("closed", () => { if (askWin === next) { askWin = null; lastAsk = ""; syncTopmostHelper(false); } });
   placeAsk();
 }
 

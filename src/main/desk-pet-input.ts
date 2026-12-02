@@ -1,13 +1,17 @@
 /*
- * 桌宠键鼠互动与密码框自动捂眼监听（Windows 独立后台轻量进程）。
+ * 桌宠键鼠互动、全屏置顶保活与密码框自动捂眼监听（Windows 独立后台轻量进程）。
  *
  * 设计要点：
  * 1. 绝不在 Electron 主进程 UI 线程安装全局钩子（避免主进程繁忙时拖卡整台电脑鼠标）。
- * 2. 独立子进程用 GetAsyncKeyState 轻量轮询（18ms）读取按键脉冲与鼠标左右键，不安装 WH_KEYBOARD_LL/WH_MOUSE_LL 钩子，
- *    任何情况下都不会阻滞系统输入；同时另起后台线程通过 Windows UI Automation 监听焦点 IsPassword 属性。
- * 3. 隐私优先：检测到焦点在密码框（IsPassword=true）时，子进程内立即停止输出任何按键（但仍排空 GetAsyncKeyState 的锁存位，
+ * 2. 独立子进程以 AboveNormal 优先级运行，优先通过隐藏消息窗口注册 Windows Raw Input（RIDEV_INPUTSINK）
+ *    接收硬件级键盘、鼠标按键与相对位移（WM_INPUT）——无需 WH_KEYBOARD_LL/WH_MOUSE_LL 钩子，
+ *    不阻滞系统输入、不被全屏游戏调用 GetAsyncKeyState 吃掉按键锁存位、且在 FPS/3D 游戏锁死光标时仍可读相对移动；
+ *    同时保留 GetAsyncKeyState 轻量化对齐兜底防卡键与兼容受限环境。
+ * 3. 通过异步零注入的 SetWinEventHook（EVENT_SYSTEM_FOREGROUND / SWITCHEND）与 Z-order 遮挡检测，
+ *    在全屏/无边框游戏覆盖桌宠时立即以 SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE) 无焦点拉回最顶层。
+ * 4. 隐私优先：检测到焦点在密码框（IsPassword=true）时，子进程内立即停止输出任何按键（但仍排空 GetAsyncKeyState 的锁存位，
  *    确保切出密码框后绝不会补发密码期间的按键）；按键仅在内存中瞬间触发动画，绝不记录、不落盘、不上传。
- * 4. 零残留：子进程监听 stdin 关闭与父进程 PID 存活，主进程停止/退出或关闭「键鼠互动桌面」时立刻退出。
+ * 5. 零残留：子进程监听 stdin 关闭与父进程 PID 存活，主进程停止/退出或关闭桌宠时立刻 PostQuitMessage 退出。
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
@@ -55,6 +59,7 @@ export type DeskPetInputEvent =
   | { type: "key"; key: string; row: number; col: number; hand: "left" | "right"; hold?: boolean }
   | { type: "keyup"; key: string; row: number; col: number; hand: "left" | "right" }
   | { type: "mouse"; left: boolean; right: boolean }
+  | { type: "mousedelta"; dx: number; dy: number }
   | { type: "password"; active: boolean };
 
 /** Windows 虚拟键码（VK）→ 极简像素键盘键位与展示字形。 */
@@ -199,16 +204,22 @@ export function parseHelperLine(line: string): DeskPetInputEvent | null {
   if (obj.t === "m") {
     return { type: "mouse", left: obj.l === 1 || obj.l === true, right: obj.r === 1 || obj.r === true };
   }
+  if (obj.t === "md") {
+    const dx = Number(obj.dx), dy = Number(obj.dy);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return null;
+    return { type: "mousedelta", dx: Math.round(dx), dy: Math.round(dy) };
+  }
   if (obj.t === "pw") {
     return { type: "password", active: obj.v === true || obj.v === 1 };
   }
   return null;
 }
 
-/** 生成纯 C#（直接 COM 调用 UIAutomationCore.dll，无 PowerShell/WPF）的轻量后台监听源码。 */
+/** 生成纯 C#（直接 COM 调用 UIAutomationCore.dll + Win32 Raw Input + 置顶守卫，无 PowerShell/WPF）的轻量后台监听源码。 */
 export function buildNativeHelperSource(): string {
   return [
     "using System;",
+    "using System.Collections.Generic;",
     "using System.Diagnostics;",
     "using System.Runtime.InteropServices;",
     "using System.Text;",
@@ -270,23 +281,106 @@ export function buildNativeHelperSource(): string {
     "",
     "public static class TpPetInput {",
     "  private const int UIA_EditControlTypeId = 50004;",
+    "  private const uint WM_INPUT = 0x00FF;",
+    "  private const uint WM_TIMER = 0x0113;",
+    "  private const uint WM_QUIT = 0x0012;",
+    "  private const uint WM_APP_TOP = 0x8001;",
+    "  private const uint RID_INPUT = 0x10000003;",
+    "  private const uint RIDEV_INPUTSINK = 0x00000100;",
+    "  private const uint RIM_TYPEMOUSE = 0;",
+    "  private const uint RIM_TYPEKEYBOARD = 1;",
+    "  private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;",
+    "  private const uint EVENT_SYSTEM_SWITCHEND = 0x0015;",
+    "  private const uint WINEVENT_OUTOFCONTEXT = 0x0000;",
+    "  private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;",
+    "  private const uint GW_HWNDPREV = 3;",
+    "  private const int GWL_EXSTYLE = -20;",
+    "  private const int WS_EX_TOPMOST = 0x00000008;",
+    "  private const uint SWP_NOSIZE = 0x0001;",
+    "  private const uint SWP_NOMOVE = 0x0002;",
+    "  private const uint SWP_NOACTIVATE = 0x0010;",
+    "  private const uint SWP_NOOWNERZORDER = 0x0200;",
+    "  private const int DWMWA_CLOAKED = 14;",
+    "  private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);",
+    "  private static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);",
+    "  private static readonly IntPtr TIMER_POLL = new IntPtr(1);",
+    "  private static readonly IntPtr TIMER_TOP_FAST = new IntPtr(2);",
+    "  private static readonly IntPtr TIMER_TOP_LATE = new IntPtr(3);",
+    "",
+    "  private delegate IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);",
+    "  private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);",
+    "",
+    "  [StructLayout(LayoutKind.Sequential)] private struct RECT { public int L, T, R, B; }",
+    "  [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }",
+    "  [StructLayout(LayoutKind.Sequential)] private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; }",
+    "  [StructLayout(LayoutKind.Sequential)] private struct GUITHREADINFO { public int cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }",
+    "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct WNDCLASSEXW { public uint cbSize, style; public WndProc lpfnWndProc; public int cbClsExtra, cbWndExtra; public IntPtr hInstance, hIcon, hCursor, hbrBackground; public string lpszMenuName, lpszClassName; public IntPtr hIconSm; }",
+    "  [StructLayout(LayoutKind.Sequential)] private struct RAWINPUTDEVICE { public ushort usUsagePage, usUsage; public uint dwFlags; public IntPtr hwndTarget; }",
+    "  [StructLayout(LayoutKind.Sequential)] private struct RAWINPUTHEADER { public uint dwType, dwSize; public IntPtr hDevice, wParam; }",
+    "",
     "  [DllImport(\"user32.dll\")] private static extern short GetAsyncKeyState(int vKey);",
     "  [DllImport(\"user32.dll\")] private static extern IntPtr GetForegroundWindow();",
     "  [DllImport(\"user32.dll\")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);",
     "  [DllImport(\"user32.dll\")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);",
     "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int maxCount);",
     "  [DllImport(\"user32.dll\", EntryPoint = \"GetWindowLongW\")] private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);",
+    "  [DllImport(\"user32.dll\")] private static extern bool IsWindow(IntPtr hWnd);",
+    "  [DllImport(\"user32.dll\")] private static extern bool IsWindowVisible(IntPtr hWnd);",
+    "  [DllImport(\"user32.dll\")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);",
+    "  [DllImport(\"user32.dll\")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);",
+    "  [DllImport(\"user32.dll\")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);",
+    "  [DllImport(\"user32.dll\")] private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);",
+    "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);",
+    "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowExW(uint exStyle, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);",
+    "  [DllImport(\"user32.dll\")] private static extern bool DestroyWindow(IntPtr hWnd);",
+    "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);",
+    "  [DllImport(\"user32.dll\")] private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);",
+    "  [DllImport(\"user32.dll\")] private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmod, WinEventDelegate proc, uint idProcess, uint idThread, uint dwFlags);",
+    "  [DllImport(\"user32.dll\")] private static extern bool UnhookWinEvent(IntPtr hHook);",
+    "  [DllImport(\"user32.dll\")] private static extern IntPtr SetTimer(IntPtr hWnd, IntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);",
+    "  [DllImport(\"user32.dll\")] private static extern bool KillTimer(IntPtr hWnd, IntPtr uIDEvent);",
+    "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);",
+    "  [DllImport(\"user32.dll\")] private static extern bool TranslateMessage(ref MSG lpMsg);",
+    "  [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] private static extern IntPtr DispatchMessageW(ref MSG lpMsg);",
+    "  [DllImport(\"user32.dll\")] private static extern void PostQuitMessage(int nExitCode);",
+    "  [DllImport(\"user32.dll\")] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);",
+    "  [DllImport(\"user32.dll\")] private static extern bool PostThreadMessageW(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);",
+    "  [DllImport(\"kernel32.dll\")] private static extern uint GetCurrentThreadId();",
+    "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string lpModuleName);",
     "  [DllImport(\"kernel32.dll\")] private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr min, IntPtr max, uint flags);",
-    "  [StructLayout(LayoutKind.Sequential)] private struct RECT { public int L, T, R, B; }",
-    "  [StructLayout(LayoutKind.Sequential)] private struct GUITHREADINFO { public int cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }",
+    "  [DllImport(\"dwmapi.dll\")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);",
+    "",
     "  private static volatile bool _stop = false;",
     "  private static volatile bool _isPw = false;",
+    "  private static volatile bool _inputOn = true;",
     "  private static int _pwClearStreak = 0;",
     "  private static readonly object _pwLock = new object();",
     "  private static readonly object _lk = new object();",
+    "  private static readonly object _stateLock = new object();",
+    "  private static readonly object _topLock = new object();",
     "  private static IntPtr _lastFg = IntPtr.Zero;",
     "  private static IntPtr _lastFocus = IntPtr.Zero;",
     "  private static IUIAutomation _uia = null;",
+    "  private static int _ppid = 0;",
+    "  private static uint _msgThreadId = 0;",
+    "  private static IntPtr _msgHwnd = IntPtr.Zero;",
+    "  private static bool _rawOk = false;",
+    "  private static int[] _vks = new int[0];",
+    "  private static readonly Dictionary<int, int> _vkIndex = new Dictionary<int, int>();",
+    "  private static bool[] _prev = new bool[0];",
+    "  private static bool[] _sentHold = new bool[0];",
+    "  private static int[] _lastRawTick = new int[0];",
+    "  private static bool _pL = false, _pR = false;",
+    "  private static int _lastRawMouseTick = 0;",
+    "  private static int _rawDx = 0, _rawDy = 0;",
+    "  private static IntPtr _rawBuf = IntPtr.Zero;",
+    "  private static int _rawBufCap = 0;",
+    "  private static readonly int _rawHdrSize = Marshal.SizeOf(typeof(RAWINPUTHEADER));",
+    "  private static IntPtr[] _topHwnds = new IntPtr[0];",
+    "  private static int _pollTicks = 0, _topTicks = 0, _bootTicks = 0;",
+    "  private static WndProc _wndProcDel;",
+    "  private static WinEventDelegate _winEventDel;",
     "",
     "  private static void Emit(string s) { lock (_lk) { try { Console.WriteLine(s); Console.Out.Flush(); } catch { _stop = true; } } }",
     "  private static void TrimWorkingSet() {",
@@ -298,7 +392,7 @@ export function buildNativeHelperSource(): string {
     "      if (v) { _pwClearStreak = 0; if (!_isPw) { _isPw = true; msg = \"{\\\"t\\\":\\\"pw\\\",\\\"v\\\":true}\"; } }",
     "      else if (_isPw) { if (++_pwClearStreak >= 2) { _pwClearStreak = 0; _isPw = false; msg = \"{\\\"t\\\":\\\"pw\\\",\\\"v\\\":false}\"; } }",
     "    }",
-    "    if (msg != null) Emit(msg);",
+    "    if (msg != null && _inputOn) Emit(msg);",
     "  }",
     "  private static bool IsClassicEditClass(string cls) {",
     "    if (string.IsNullOrEmpty(cls)) return false;",
@@ -329,13 +423,14 @@ export function buildNativeHelperSource(): string {
     "    } catch { return false; }",
     "  }",
     "  public static void OnFocusChanged(IUIAutomationElement sender) {",
-    "    if (_stop) return;",
+    "    if (_stop || !_inputOn) return;",
     "    try {",
     "      if (ClassicWin32IsPassword()) { SetPw(true); return; }",
     "      SetPw(ElementIsRealPassword(sender));",
     "    } catch { PollFocus(true); }",
     "  }",
     "  private static void PollFocus(bool forceUia) {",
+    "    if (!_inputOn) return;",
     "    try {",
     "      IntPtr fg = GetForegroundWindow();",
     "      IntPtr focusHwnd = IntPtr.Zero;",
@@ -372,17 +467,265 @@ export function buildNativeHelperSource(): string {
     "      }",
     "    } catch { SetPw(false); }",
     "  }",
+    "  private static int NormalizeRawVk(int vk, int makeCode, int flags) {",
+    "    if (vk == 0x10) {",
+    "      uint mapped = MapVirtualKeyW((uint)makeCode, 3);",
+    "      if (mapped == 0xA0 || mapped == 0xA1) return (int)mapped;",
+    "      return makeCode == 0x36 ? 0xA1 : 0xA0;",
+    "    }",
+    "    if (vk == 0x11) return (flags & 2) != 0 ? 0xA3 : 0xA2;",
+    "    if (vk == 0x12) return (flags & 2) != 0 ? 0xA5 : 0xA4;",
+    "    return vk;",
+    "  }",
+    "  private static void HandleRawInput(IntPtr lParam) {",
+    "    if (!_inputOn) return;",
+    "    uint size = 0;",
+    "    if (GetRawInputData(lParam, RID_INPUT, IntPtr.Zero, ref size, (uint)_rawHdrSize) != 0 || size == 0 || size > 4096) return;",
+    "    if (size > (uint)_rawBufCap) {",
+    "      if (_rawBuf != IntPtr.Zero) Marshal.FreeHGlobal(_rawBuf);",
+    "      _rawBufCap = (int)size;",
+    "      _rawBuf = Marshal.AllocHGlobal(_rawBufCap);",
+    "    }",
+    "    if (GetRawInputData(lParam, RID_INPUT, _rawBuf, ref size, (uint)_rawHdrSize) != size) return;",
+    "    uint dwType = (uint)Marshal.ReadInt32(_rawBuf, 0);",
+    "    int nowTick = Environment.TickCount;",
+    "    if (dwType == RIM_TYPEKEYBOARD && size >= (uint)(_rawHdrSize + 12)) {",
+    "      int makeCode = (ushort)Marshal.ReadInt16(_rawBuf, _rawHdrSize + 0);",
+    "      int flags = (ushort)Marshal.ReadInt16(_rawBuf, _rawHdrSize + 2);",
+    "      int rawVk = (ushort)Marshal.ReadInt16(_rawBuf, _rawHdrSize + 6);",
+    "      if (rawVk == 0 || rawVk == 0xFF) return;",
+    "      int vk = NormalizeRawVk(rawVk, makeCode, flags);",
+    "      int idx;",
+    "      if (!_vkIndex.TryGetValue(vk, out idx)) return;",
+    "      bool isUp = (flags & 1) != 0;",
+    "      bool pw = _isPw;",
+    "      string emit = null;",
+    "      lock (_stateLock) {",
+    "        _lastRawTick[idx] = nowTick;",
+    "        if (!isUp) {",
+    "          if (!_prev[idx]) {",
+    "            _prev[idx] = true;",
+    "            if (!pw) { _sentHold[idx] = true; emit = \"{\\\"t\\\":\\\"k\\\",\\\"vk\\\":\" + vk + \",\\\"h\\\":1}\"; }",
+    "          } else if (pw && _sentHold[idx]) {",
+    "            _sentHold[idx] = false;",
+    "          }",
+    "        } else {",
+    "          if (_prev[idx]) {",
+    "            _prev[idx] = false;",
+    "            if (_sentHold[idx]) { _sentHold[idx] = false; if (!pw) emit = \"{\\\"t\\\":\\\"ku\\\",\\\"vk\\\":\" + vk + \"}\"; }",
+    "          }",
+    "        }",
+    "      }",
+    "      if (emit != null) Emit(emit);",
+    "    } else if (dwType == RIM_TYPEMOUSE && size >= (uint)(_rawHdrSize + 20)) {",
+    "      int usFlags = (ushort)Marshal.ReadInt16(_rawBuf, _rawHdrSize + 0);",
+    "      int btnFlags = (ushort)Marshal.ReadInt16(_rawBuf, _rawHdrSize + 4);",
+    "      int lastX = Marshal.ReadInt32(_rawBuf, _rawHdrSize + 12);",
+    "      int lastY = Marshal.ReadInt32(_rawBuf, _rawHdrSize + 16);",
+    "      if ((usFlags & 1) == 0 && (lastX != 0 || lastY != 0)) {",
+    "        Interlocked.Add(ref _rawDx, lastX); Interlocked.Add(ref _rawDy, lastY);",
+    "      }",
+    "      if ((btnFlags & 0x000F) != 0) {",
+    "        string emit1 = null, emit2 = null;",
+    "        lock (_stateLock) {",
+    "          _lastRawMouseTick = nowTick;",
+    "          bool nL = _pL, nR = _pR;",
+    "          if ((btnFlags & 0x0001) != 0) nL = true;",
+    "          if ((btnFlags & 0x0004) != 0) nR = true;",
+    "          if (nL != _pL || nR != _pR) { _pL = nL; _pR = nR; emit1 = \"{\\\"t\\\":\\\"m\\\",\\\"l\\\":\" + (nL ? \"1\" : \"0\") + \",\\\"r\\\":\" + (nR ? \"1\" : \"0\") + \"}\"; }",
+    "          bool uL = _pL, uR = _pR;",
+    "          if ((btnFlags & 0x0002) != 0) uL = false;",
+    "          if ((btnFlags & 0x0008) != 0) uR = false;",
+    "          if (uL != _pL || uR != _pR) { _pL = uL; _pR = uR; emit2 = \"{\\\"t\\\":\\\"m\\\",\\\"l\\\":\" + (uL ? \"1\" : \"0\") + \",\\\"r\\\":\" + (uR ? \"1\" : \"0\") + \"}\"; }",
+    "        }",
+    "        if (emit1 != null) Emit(emit1);",
+    "        if (emit2 != null) Emit(emit2);",
+    "      }",
+    "    }",
+    "  }",
+    "  private static void PollTimerTick() {",
+    "    if (_stop) { PostQuitMessage(0); return; }",
+    "    if (_bootTicks < 130 && ++_bootTicks == 125) TrimWorkingSet();",
+    "    if (_inputOn) {",
+    "      int dx = Interlocked.Exchange(ref _rawDx, 0);",
+    "      int dy = Interlocked.Exchange(ref _rawDy, 0);",
+    "      if (dx != 0 || dy != 0) Emit(\"{\\\"t\\\":\\\"md\\\",\\\"dx\\\":\" + dx + \",\\\"dy\\\":\" + dy + \"}\");",
+    "      int nowTick = Environment.TickCount;",
+    "      bool cL = (GetAsyncKeyState(0x01) & 0x8000) != 0, cR = (GetAsyncKeyState(0x02) & 0x8000) != 0;",
+    "      string mouseEmit = null;",
+    "      lock (_stateLock) {",
+    "        int mouseAge = unchecked(nowTick - _lastRawMouseTick);",
+    "        if (!_rawOk || mouseAge > 120) {",
+    "          if (cL != _pL || cR != _pR) { _pL = cL; _pR = cR; mouseEmit = \"{\\\"t\\\":\\\"m\\\",\\\"l\\\":\" + (cL ? \"1\" : \"0\") + \",\\\"r\\\":\" + (cR ? \"1\" : \"0\") + \"}\"; }",
+    "        }",
+    "      }",
+    "      if (mouseEmit != null) Emit(mouseEmit);",
+    "      bool pw = _isPw;",
+    "      for (int i = 0; i < _vks.Length; i++) {",
+    "        short st = GetAsyncKeyState(_vks[i]);",
+    "        bool down = (st & 0x8000) != 0;",
+    "        bool pressedSince = (st & 0x0001) != 0;",
+    "        string emit = null;",
+    "        lock (_stateLock) {",
+    "          int age = unchecked(nowTick - _lastRawTick[i]);",
+    "          if (!_prev[i] && down) {",
+    "            if (!_rawOk || age > 60) {",
+    "              _prev[i] = true;",
+    "              if (!pw) { _sentHold[i] = true; emit = \"{\\\"t\\\":\\\"k\\\",\\\"vk\\\":\" + _vks[i] + \",\\\"h\\\":1}\"; }",
+    "            }",
+    "          } else if (!_prev[i] && !down && pressedSince) {",
+    "            if (!_rawOk && !pw) emit = \"{\\\"t\\\":\\\"k\\\",\\\"vk\\\":\" + _vks[i] + \"}\";",
+    "          } else if (_prev[i] && !down) {",
+    "            if (!_rawOk || age > 120) {",
+    "              _prev[i] = false;",
+    "              if (_sentHold[i]) { _sentHold[i] = false; if (!pw) emit = \"{\\\"t\\\":\\\"ku\\\",\\\"vk\\\":\" + _vks[i] + \"}\"; }",
+    "            }",
+    "          } else if (_prev[i] && down && pw && _sentHold[i]) {",
+    "            _sentHold[i] = false;",
+    "          }",
+    "        }",
+    "        if (emit != null) Emit(emit);",
+    "      }",
+    "    }",
+    "    if (++_topTicks >= 62) { _topTicks = 0; EnforceTopmost(false); }",
+    "    if (++_pollTicks >= 50) {",
+    "      _pollTicks = 0;",
+    "      if (_ppid > 0) {",
+    "        try { using (var p = Process.GetProcessById(_ppid)) { if (p == null || p.HasExited) { _stop = true; PostQuitMessage(0); } } } catch { _stop = true; PostQuitMessage(0); }",
+    "      }",
+    "    }",
+    "  }",
+    "  private static bool IsPopupMenu(IntPtr h) {",
+    "    if (h == IntPtr.Zero) return false;",
+    "    var sb = new StringBuilder(64);",
+    "    int n = GetClassNameW(h, sb, sb.Capacity);",
+    "    if (n <= 0) return false;",
+    "    string cls = sb.ToString(0, n);",
+    "    return cls == \"#32768\" || cls == \"DropDown\" || cls == \"Popup\" || cls == \"TaskSwitcherWnd\" || cls == \"MultitaskingViewFrame\" || cls == \"XamlExplorerHostIslandWindow\";",
+    "  }",
+    "  private static bool IsCloaked(IntPtr h) {",
+    "    int cloaked = 0;",
+    "    try { return DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0; } catch { return false; }",
+    "  }",
+    "  private static bool IsOwnHwnd(IntPtr h, IntPtr[] list) {",
+    "    for (int i = 0; i < list.Length; i++) if (list[i] == h) return true;",
+    "    return false;",
+    "  }",
+    "  private static bool IsTopmostStyle(IntPtr h) { return (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; }",
+    "  private static bool IsOwnOtherTopmost(IntPtr h) {",
+    "    if (_ppid <= 0 || h == IntPtr.Zero) return false;",
+    "    uint pid; GetWindowThreadProcessId(h, out pid);",
+    "    return pid == (uint)_ppid && IsTopmostStyle(h);",
+    "  }",
+    "  private static bool ShouldPromote(IntPtr[] list, bool force) {",
+    "    IntPtr pet = IntPtr.Zero;",
+    "    for (int i = 0; i < list.Length; i++) { if (IsWindow(list[i]) && IsWindowVisible(list[i])) { pet = list[i]; break; } }",
+    "    if (pet == IntPtr.Zero) return false;",
+    "    IntPtr fg = GetForegroundWindow();",
+    "    if (IsPopupMenu(fg) || (!IsOwnHwnd(fg, list) && IsOwnOtherTopmost(fg))) return false;",
+    "    if (!IsTopmostStyle(pet)) return true;",
+    "    RECT petRc;",
+    "    bool hasPetRc = GetWindowRect(pet, out petRc);",
+    "    IntPtr cur = GetWindow(pet, GW_HWNDPREV);",
+    "    bool covered = false;",
+    "    for (int steps = 0; cur != IntPtr.Zero && steps < 64; steps++, cur = GetWindow(cur, GW_HWNDPREV)) {",
+    "      if (!IsWindowVisible(cur) || IsOwnHwnd(cur, list) || IsCloaked(cur)) continue;",
+    "      if (IsPopupMenu(cur) || IsOwnOtherTopmost(cur)) return false;",
+    "      if (cur == fg) { covered = true; break; }",
+    "      RECT rc;",
+    "      if (hasPetRc && GetWindowRect(cur, out rc) && rc.R > rc.L && rc.B > rc.T && petRc.L < rc.R && petRc.R > rc.L && petRc.T < rc.B && petRc.B > rc.T) {",
+    "        covered = true; break;",
+    "      }",
+    "    }",
+    "    return force || covered;",
+    "  }",
+    "  private static void EnforceTopmost(bool force) {",
+    "    IntPtr[] list;",
+    "    lock (_topLock) { list = _topHwnds; }",
+    "    if (list == null || list.Length == 0) return;",
+    "    if (!ShouldPromote(list, force)) return;",
+    "    const uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;",
+    "    for (int i = 0; i < list.Length; i++) {",
+    "      IntPtr h = list[i];",
+    "      if (h != IntPtr.Zero && IsWindow(h) && IsWindowVisible(h)) SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);",
+    "    }",
+    "  }",
+    "  private static void OnWinEvent(IntPtr hook, uint evType, IntPtr hwnd, int idObj, int idChild, uint thr, uint time) {",
+    "    if (_stop || _msgHwnd == IntPtr.Zero) return;",
+    "    IntPtr[] list;",
+    "    lock (_topLock) { list = _topHwnds; }",
+    "    if (list == null || list.Length == 0) return;",
+    "    SetTimer(_msgHwnd, TIMER_TOP_FAST, 50, IntPtr.Zero);",
+    "    SetTimer(_msgHwnd, TIMER_TOP_LATE, 260, IntPtr.Zero);",
+    "  }",
+    "  private static IntPtr MessageWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {",
+    "    if (msg == WM_INPUT) { HandleRawInput(lParam); return IntPtr.Zero; }",
+    "    if (msg == WM_TIMER) {",
+    "      if (wParam == TIMER_POLL) { PollTimerTick(); return IntPtr.Zero; }",
+    "      if (wParam == TIMER_TOP_FAST) { KillTimer(hWnd, TIMER_TOP_FAST); EnforceTopmost(true); return IntPtr.Zero; }",
+    "      if (wParam == TIMER_TOP_LATE) { KillTimer(hWnd, TIMER_TOP_LATE); EnforceTopmost(false); return IntPtr.Zero; }",
+    "    }",
+    "    if (msg == WM_APP_TOP) { EnforceTopmost(true); return IntPtr.Zero; }",
+    "    return DefWindowProcW(hWnd, msg, wParam, lParam);",
+    "  }",
+    "  private static void ParseStdinCommand(string line) {",
+    "    if (string.IsNullOrEmpty(line)) return;",
+    "    if (line == \"ping\") { Emit(\"{\\\"t\\\":\\\"pong\\\"}\"); return; }",
+    "    if (line == \"input 1\" || line == \"input 0\") {",
+    "      bool next = line == \"input 1\";",
+    "      _inputOn = next;",
+    "      if (!next) {",
+    "        lock (_stateLock) {",
+    "          for (int i = 0; i < _sentHold.Length; i++) _sentHold[i] = false;",
+    "        }",
+    "        Interlocked.Exchange(ref _rawDx, 0); Interlocked.Exchange(ref _rawDy, 0);",
+    "        lock (_pwLock) { _isPw = false; _pwClearStreak = 0; }",
+    "      }",
+    "      return;",
+    "    }",
+    "    if (line == \"top\" || line.StartsWith(\"top \")) {",
+    "      var next = new List<IntPtr>();",
+    "      if (line.Length > 4) {",
+    "        string[] parts = line.Substring(4).Split(' ');",
+    "        for (int i = 0; i < parts.Length; i++) {",
+    "          long val;",
+    "          if (long.TryParse(parts[i], out val) && val != 0) next.Add(new IntPtr(val));",
+    "        }",
+    "      }",
+    "      lock (_topLock) { _topHwnds = next.ToArray(); }",
+    "      if (next.Count > 0 && _msgHwnd != IntPtr.Zero) PostMessageW(_msgHwnd, WM_APP_TOP, IntPtr.Zero, IntPtr.Zero);",
+    "    }",
+    "  }",
     "  public static void Main(string[] args) {",
     "    Console.OutputEncoding = new UTF8Encoding(false);",
-    "    int ppid = 0;",
-    "    if (args.Length > 0) int.TryParse(args[0], out ppid);",
-    "    int[] vks = new int[0];",
+    "    try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch {}",
+    "    try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch {}",
+    "    if (args.Length > 0) int.TryParse(args[0], out _ppid);",
     "    if (args.Length > 1 && !string.IsNullOrEmpty(args[1])) {",
     "      string[] parts = args[1].Split(',');",
-    "      vks = new int[parts.Length];",
-    "      for (int i = 0; i < parts.Length; i++) int.TryParse(parts[i], out vks[i]);",
+    "      _vks = new int[parts.Length];",
+    "      for (int i = 0; i < parts.Length; i++) {",
+    "        int.TryParse(parts[i], out _vks[i]);",
+    "        if (_vks[i] > 0 && !_vkIndex.ContainsKey(_vks[i])) _vkIndex[_vks[i]] = i;",
+    "      }",
     "    }",
-    "    var tIn = new Thread(() => { try { while (!_stop) { if (Console.In.Read() < 0) break; } } catch {} _stop = true; });",
+    "    _prev = new bool[_vks.Length];",
+    "    _sentHold = new bool[_vks.Length];",
+    "    _lastRawTick = new int[_vks.Length];",
+    "    for (int i = 0; i < _vks.Length; i++) _prev[i] = (GetAsyncKeyState(_vks[i]) & 0x8000) != 0;",
+    "    _pL = (GetAsyncKeyState(0x01) & 0x8000) != 0; _pR = (GetAsyncKeyState(0x02) & 0x8000) != 0;",
+    "    _msgThreadId = GetCurrentThreadId();",
+    "    var tIn = new Thread(() => {",
+    "      try {",
+    "        while (!_stop) {",
+    "          string line = Console.In.ReadLine();",
+    "          if (line == null) break;",
+    "          ParseStdinCommand(line.Trim());",
+    "        }",
+    "      } catch {}",
+    "      _stop = true;",
+    "      if (_msgThreadId != 0) PostThreadMessageW(_msgThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);",
+    "    });",
     "    tIn.IsBackground = true; tIn.Start();",
     "    var tUia = new Thread(() => {",
     "      IUIAutomation uia = null;",
@@ -395,7 +738,7 @@ export function buildNativeHelperSource(): string {
     "      } catch {}",
     "      PollFocus(true);",
     "      int uiaTick = 0;",
-    "      while (!_stop) { Thread.Sleep(450); if (_stop) break; PollFocus(++uiaTick % 5 == 0); }",
+    "      while (!_stop) { Thread.Sleep(450); if (_stop) break; if (_inputOn) PollFocus(++uiaTick % 5 == 0); }",
     "      _uia = null;",
     "      if (uia != null) {",
     "        try { if (h != null) uia.RemoveFocusChangedEventHandler(h); } catch {}",
@@ -403,38 +746,39 @@ export function buildNativeHelperSource(): string {
     "      }",
     "    });",
     "    tUia.IsBackground = true; tUia.SetApartmentState(ApartmentState.MTA); tUia.Start();",
-    "    bool[] prev = new bool[vks.Length];",
-    "    bool[] sentHold = new bool[vks.Length];",
-    "    for (int i = 0; i < vks.Length; i++) prev[i] = (GetAsyncKeyState(vks[i]) & 0x8000) != 0;",
-    "    bool pL = (GetAsyncKeyState(0x01) & 0x8000) != 0, pR = (GetAsyncKeyState(0x02) & 0x8000) != 0;",
-    "    Emit(\"{\\\"t\\\":\\\"ready\\\"}\");",
+    "    IntPtr hInst = GetModuleHandleW(null);",
+    "    _wndProcDel = new WndProc(MessageWndProc);",
+    "    var wc = new WNDCLASSEXW { cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEXW)), lpfnWndProc = _wndProcDel, hInstance = hInst, lpszClassName = \"TpPetRawInputWnd\" };",
+    "    RegisterClassExW(ref wc);",
+    "    _msgHwnd = CreateWindowExW(0, \"TpPetRawInputWnd\", \"\", 0, 0, 0, 0, 0, HWND_MESSAGE, IntPtr.Zero, hInst, IntPtr.Zero);",
+    "    if (_msgHwnd != IntPtr.Zero) {",
+    "      var rids = new RAWINPUTDEVICE[] {",
+    "        new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x06, dwFlags = RIDEV_INPUTSINK, hwndTarget = _msgHwnd },",
+    "        new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RIDEV_INPUTSINK, hwndTarget = _msgHwnd },",
+    "      };",
+    "      _rawOk = RegisterRawInputDevices(rids, (uint)rids.Length, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));",
+    "      SetTimer(_msgHwnd, TIMER_POLL, 16, IntPtr.Zero);",
+    "    }",
+    "    _winEventDel = new WinEventDelegate(OnWinEvent);",
+    "    IntPtr hFgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _winEventDel, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);",
+    "    IntPtr hSwHook = SetWinEventHook(EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_SWITCHEND, IntPtr.Zero, _winEventDel, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);",
+    "    Emit(\"{\\\"t\\\":\\\"ready\\\",\\\"raw\\\":\" + (_rawOk ? \"1\" : \"0\") + \"}\");",
     "    TrimWorkingSet();",
-    "    int ticks = 0;",
-    "    int bootTicks = 0;",
-    "    while (!_stop) {",
-    "      Thread.Sleep(10);",
-    "      if (_stop) break;",
-    "      if (bootTicks < 201 && ++bootTicks == 200) TrimWorkingSet();",
-    "      bool cL = (GetAsyncKeyState(0x01) & 0x8000) != 0, cR = (GetAsyncKeyState(0x02) & 0x8000) != 0;",
-    "      if (cL != pL || cR != pR) { pL = cL; pR = cR; Emit(\"{\\\"t\\\":\\\"m\\\",\\\"l\\\":\" + (cL ? \"1\" : \"0\") + \",\\\"r\\\":\" + (cR ? \"1\" : \"0\") + \"}\"); }",
-    "      bool pw = _isPw;",
-    "      for (int i = 0; i < vks.Length; i++) {",
-    "        short st = GetAsyncKeyState(vks[i]);",
-    "        bool down = (st & 0x8000) != 0;",
-    "        bool pressedSince = (st & 0x0001) != 0;",
-    "        if (!prev[i] && down) {",
-    "          prev[i] = true;",
-    "          if (!pw) { sentHold[i] = true; Emit(\"{\\\"t\\\":\\\"k\\\",\\\"vk\\\":\" + vks[i] + \",\\\"h\\\":1}\"); }",
-    "        } else if (!prev[i] && !down && pressedSince) {",
-    "          if (!pw) Emit(\"{\\\"t\\\":\\\"k\\\",\\\"vk\\\":\" + vks[i] + \"}\");",
-    "        } else if (prev[i] && !down) {",
-    "          prev[i] = false;",
-    "          if (sentHold[i]) { sentHold[i] = false; if (!pw) Emit(\"{\\\"t\\\":\\\"ku\\\",\\\"vk\\\":\" + vks[i] + \"}\"); }",
-    "        } else if (prev[i] && down && pw && sentHold[i]) {",
-    "          sentHold[i] = false;",
+    "    try {",
+    "      if (_msgHwnd != IntPtr.Zero) {",
+    "        MSG msg;",
+    "        while (!_stop && GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) {",
+    "          TranslateMessage(ref msg);",
+    "          DispatchMessageW(ref msg);",
     "        }",
+    "      } else {",
+    "        while (!_stop) { Thread.Sleep(16); PollTimerTick(); }",
     "      }",
-    "      if (++ticks >= 75) { ticks = 0; if (ppid > 0) { try { using (var p = Process.GetProcessById(ppid)) { if (p == null || p.HasExited) _stop = true; } } catch { _stop = true; } } }",
+    "    } finally {",
+    "      if (hFgHook != IntPtr.Zero) UnhookWinEvent(hFgHook);",
+    "      if (hSwHook != IntPtr.Zero) UnhookWinEvent(hSwHook);",
+    "      if (_msgHwnd != IntPtr.Zero) { KillTimer(_msgHwnd, TIMER_POLL); KillTimer(_msgHwnd, TIMER_TOP_FAST); KillTimer(_msgHwnd, TIMER_TOP_LATE); DestroyWindow(_msgHwnd); }",
+    "      if (_rawBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_rawBuf); _rawBuf = IntPtr.Zero; }",
     "    }",
     "  }",
     "}",
@@ -635,7 +979,8 @@ function buildWindowsHelperScript(parentPid: number): string {
     "    } catch { SetPw(false); }",
     "  }",
     "  public static void Run(int ppid, int[] vks) {",
-    "    var tIn = new Thread(() => { try { while (!_stop) { if (Console.In.Read() < 0) break; } } catch {} _stop = true; });",
+    "    try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch {}",
+    "    var tIn = new Thread(() => { try { while (!_stop) { if (Console.In.ReadLine() == null) break; } } catch {} _stop = true; });",
     "    tIn.IsBackground = true; tIn.Start();",
     "    var tUia = new Thread(() => {",
     "      AutomationFocusChangedEventHandler h = null;",
@@ -690,8 +1035,14 @@ export class DeskPetInputMonitor {
   private buffer = "";
   private running = false;
   private readyFlag = false;
+  private rawInputFlag = false;
   private lastPassword = false;
   private startSeq = 0;
+  private inputEnabled = true;
+  private topmostHwnds: string[] = [];
+  private restartTimer: NodeJS.Timeout | null = null;
+  private readyAt = 0;
+  private crashCount = 0;
 
   constructor(private readonly onEvent: (event: DeskPetInputEvent) => void) {}
 
@@ -703,8 +1054,48 @@ export class DeskPetInputMonitor {
     return this.readyFlag;
   }
 
+  get rawInput(): boolean {
+    return this.rawInputFlag;
+  }
+
   get passwordActive(): boolean {
     return this.lastPassword;
+  }
+
+  private sendCommand(cmd: string): void {
+    const proc = this.child;
+    if (!proc || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
+    try { proc.stdin.write(cmd + "\n"); } catch { /* ignore */ }
+  }
+
+  private syncHelperConfig(): void {
+    this.sendCommand(this.inputEnabled ? "input 1" : "input 0");
+    this.sendCommand(this.topmostHwnds.length ? `top ${this.topmostHwnds.join(" ")}` : "top");
+  }
+
+  /** 动态开关输入事件上报（关闭键鼠桌面或进极简模式时，仍可仅保留置顶守卫而不触发键鼠/UIA 开销）。 */
+  setInputEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.inputEnabled === next) return;
+    this.inputEnabled = next;
+    if (!next && this.lastPassword) {
+      this.lastPassword = false;
+      this.onEvent({ type: "password", active: false });
+    }
+    this.sendCommand(next ? "input 1" : "input 0");
+  }
+
+  /** 注册需要原生 Win32 强制置顶守卫的窗口句柄（按底→顶顺序：pet、askWin、bubble；传空数组暂停置顶）。 */
+  setTopmostHwnds(hwnds: string[]): void {
+    const clean = hwnds.filter((h) => /^\d+$/.test(h) && h !== "0");
+    const same = clean.length === this.topmostHwnds.length && clean.every((h, i) => h === this.topmostHwnds[i]);
+    this.topmostHwnds = clean;
+    if (!same) this.sendCommand(clean.length ? `top ${clean.join(" ")}` : "top");
+  }
+
+  /** 立即请求原生辅助进程执行一次无焦点 SetWindowPos(HWND_TOPMOST)。 */
+  nudgeTopmost(): void {
+    if (this.topmostHwnds.length) this.sendCommand(`top ${this.topmostHwnds.join(" ")}`);
   }
 
   start(): void {
@@ -712,17 +1103,21 @@ export class DeskPetInputMonitor {
     if (process.platform !== "win32") return;
     this.running = true;
     this.readyFlag = false;
+    this.rawInputFlag = false;
     this.buffer = "";
     this.lastPassword = false;
+    this.crashCount = 0;
+    this.readyAt = 0;
+    if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     const seq = ++this.startSeq;
 
     void ensureNativeHelperExe().then((exePath) => {
       if (!this.running || this.startSeq !== seq) return;
-      this.spawnHelper(exePath);
+      this.spawnHelper(exePath, seq);
     });
   }
 
-  private spawnHelper(nativeExe: string | null): void {
+  private spawnHelper(nativeExe: string | null, seq: number): void {
     const vkList = TRACKED_VKS.join(",");
     const proc = nativeExe
       ? spawn(nativeExe, [String(process.pid), vkList], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] })
@@ -752,8 +1147,15 @@ export class DeskPetInputMonitor {
       while (nl >= 0) {
         const line = this.buffer.slice(0, nl);
         this.buffer = this.buffer.slice(nl + 1);
-        if (line.trim() === '{"t":"ready"}') {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('{"t":"ready"')) {
           this.readyFlag = true;
+          this.readyAt = Date.now();
+          try {
+            const meta = JSON.parse(trimmed) as { raw?: unknown };
+            this.rawInputFlag = meta.raw === 1 || meta.raw === true;
+          } catch { this.rawInputFlag = false; }
+          this.syncHelperConfig();
         } else {
           const ev = parseHelperLine(line);
           if (ev) {
@@ -767,15 +1169,34 @@ export class DeskPetInputMonitor {
     });
 
     const cleanup = () => {
-      if (this.child === proc) {
-        this.child = null;
-        this.running = false;
-        this.readyFlag = false;
-        if (this.lastPassword) {
-          this.lastPassword = false;
-          this.onEvent({ type: "password", active: false });
-        }
+      if (this.child !== proc) return;
+      this.child = null;
+      const wasReadyFor = this.readyAt ? Date.now() - this.readyAt : 0;
+      this.readyFlag = false;
+      this.rawInputFlag = false;
+      this.readyAt = 0;
+      if (this.lastPassword) {
+        this.lastPassword = false;
+        this.onEvent({ type: "password", active: false });
       }
+      // 若是被意外终止（如会话切换、安全软件短暂干预），在运行态下有限退避自动拉起，避免桌宠永久失联
+      if (!this.running || this.startSeq !== seq) return;
+      if (wasReadyFor >= 10_000) this.crashCount = 0;
+      this.crashCount += 1;
+      if (this.crashCount > 5) {
+        this.running = false;
+        return;
+      }
+      const delay = this.crashCount === 1 ? 1000 : this.crashCount === 2 ? 3000 : 8000;
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (!this.running || this.startSeq !== seq) return;
+        void ensureNativeHelperExe().then((exePath) => {
+          if (!this.running || this.startSeq !== seq) return;
+          this.spawnHelper(exePath, seq);
+        });
+      }, delay);
+      this.restartTimer.unref?.();
     };
     proc.on("error", cleanup);
     proc.on("exit", cleanup);
@@ -785,6 +1206,10 @@ export class DeskPetInputMonitor {
     this.startSeq++;
     this.running = false;
     this.readyFlag = false;
+    this.rawInputFlag = false;
+    this.readyAt = 0;
+    this.crashCount = 0;
+    if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     const proc = this.child;
     this.child = null;
     this.buffer = "";
