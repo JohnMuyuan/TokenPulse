@@ -1,6 +1,32 @@
-# 当前接手入口 · `v0.4.13`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.14`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.13` · 2026-12-02 · 桌宠全屏游戏高优先级键鼠/置顶守卫、Windows 会话写入延迟活动修复与本地路由加固
+## 最新已发布版本 · `v0.4.14` · 2026-12-02 · 修复 `v0.4.13` 桌宠悬停误穿透无法拖动及跨进程异步置顶
+
+- **Git 与发布**。[TokenPulse v0.4.14](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.14) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `466628910`，发布时间 `2026-12-02T17:00:39Z`）。发布提交 `4e32b8c471625d148d6177c1e986b1b9d48b7354`（9 个文件）与签注标签 `v0.4.14`（`5025c7866567160a3d473fe7a4ecd085cbb23a73`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异秘密扫描 `CACHED_SECRET_HITS=0`。
+- **起因与根因**：用户升级 `v0.4.13` 后反馈桌宠无法拖动。Electron 实测复现确认：`v0.4.13` 中 `desk-pet.ts` 处理 Raw Input `mousedelta` 时仅判断 `now - lastScreenCursor.at < 45`、未实时检查系统绝对光标是否真的被锁定或是否落在桌宠窗口内，便发出不含 `cx`/`cy` 的 `desk-pet-cursor` 消息；渲染层 `desk-pet.js` 见 `rel.cx == null` 立刻触发 `setHover(false)` → `pet.setIgnoreMouseEvents(true)`，导致光标在桌宠上停顿 ≥45ms 后准备点击/拖动时被瞬间切成点击穿透。同时排查出跨进程 Win32 `SetWindowPos` 缺少 `SWP_ASYNCWINDOWPOS`、且拖拽期间置顶定时器未暂停两处并发隐患。
+- **发布内容**：
+  1. **修复 Raw Input `mousedelta` 误清悬停与点击穿透**（[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)、[desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)）：
+     - `handleInputEvent` 收到 `mousedelta` 时若正在拖拽或处于悬停交互态（`drag || interactive`）直接返回；非测试离屏态下实时读取 `screen.getCursorScreenPoint()`，若光标落在桌宠窗口范围内直接返回，若系统绝对坐标已移动则仅刷新 `lastScreenCursor.at`（保留 `x/y` 供 `cursorTimer` 正常同步）并返回；仅在系统光标真实停在同一坐标超过 `120ms`（锁光标 3D/FPS 游戏）时才发送带 `raw: true` 标记的相对位移。
+     - 渲染层 `api.onCursor` 增加 `if (rel.raw !== true)` 双重防线，相对位移事件绝不修改 `lastCursorIn` 或清除 `hovering` / 点击穿透状态。
+  2. **跨进程异步 `SetWindowPos` 与拖拽/滑行期暂停置顶重排**（[desk-pet-input.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet-input.ts)、[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)）：
+     - 原生 C# 辅助进程调用 `SetWindowPos(HWND_TOPMOST)` 补齐 `SWP_ASYNCWINDOWPOS`（`0x4000`），避免跨进程同步等待主进程 UI 线程；源码哈希变化后旧版缓存辅助 exe 会自动清理重建。
+     - `canRaisePet()` 在 `drag || flyTimer` 期间返回 `false`，`deskPetDrag("start")` 立即暂停辅助进程置顶守卫、`settle()` 落地后恢复；周期 `topTimer` 改为 `keepOnTop(false)`，仅在辅助进程检测到实际遮挡或丢失置顶时拉回。
+  3. **防回归测试与更新说明**（[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：新增 `SWP_ASYNCWINDOWPOS` 源码契约断言、悬停 150ms 后注入 `mousedelta` 与 `raw: true` 必须保持 `hover` 不切穿透的 UI 回归测试，以及 `0.4.14` 中英文更新日志。
+- **验证结果（升版 `0.4.14` 后全量通过）**：
+  - `npm test` 退出 `0`（`tsc` + **83/83** Node 套件全部通过，含 `test-desk-pet.cjs`、`test-memory-optimizations.cjs` 5/5 真机 `csc.exe` 编译 + Raw Input + 强杀重连、`test-features.cjs` 46/46 英文零漏翻、`test-audit-frontend.cjs` 9/9）。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`（**23/23**，含新增悬停防穿透与锁光标相对位移断言）与 `scripts/test-intro-ui.cjs`（**3/3**）均退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页脚本、`npm run test:update`、真机覆盖安装用户正式版软件并人工拖拽实测。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本 `0.4.14.0`（FileVersion `0.4.14`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.14`、`ASAR_CHECK_ASYNC_SWP=true`、`ASAR_CHECK_RAW_GUARD=true`、`ASAR_CHECK_RENDERER_RAW=true`、`ASAR_CHECK_INTRO_0414=true`、`ASAR_CHECK_I18N_0414=true`；`dist/latest.yml`（352 B）SHA512 与字节数同 `TokenPulse-0.4.14-Setup.exe` 完全一致（`YML_VERSION=0.4.14`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.14.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.14.md)。4 项附件均已上传至 Release `466628910`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致，`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/latest.yml`：`352` B，SHA256 `a97314b1ff3cc8af51c7b60f7ae691dd8c07e95c2c9f5fb5a3f423d4aaf7f81c`
+  - `dist/TokenPulse-0.4.14-Setup.exe`：`113,059,143` B，SHA256 `43fb901d6aac82b83c820168bf9f645aae19a6bc880dcc83bde512f1fbfd7772`
+  - `dist/TokenPulse-0.4.14-Setup.exe.blockmap`：`120,206` B，SHA256 `e2a478ef0ecb06bc399a9b8b9a76d90993ada34df66cfb6283cf84944078ac1d`
+  - `dist/TokenPulse-0.4.14-Portable.exe`：`112,801,982` B，SHA256 `7dd51a8c2c8190121dac3d6f0c99254d8d476036c2f2d4079af5c64250cbe121`
+- **占用与收尾**：打包与发布后本仓库及本轮测试相关进程 `REPO_OR_TEST_PROCS=0`（用户正在运行的正式软件未动）；`build/main/{desk-pet,desk-pet-input,index}.js`、`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}` 与 4 项 `v0.4.14` 发行产物共 9 项非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知边界与限制**：同 `v0.4.13`（DirectX 真独占全屏需切无边框窗口全屏；管理员运行的游戏受 Windows UIPI 隔离需按需以管理员启动 TokenPulse）。
+
+---
+
+## 历史已发布版本 · `v0.4.13` · 2026-12-02 · 桌宠全屏游戏高优先级键鼠/置顶守卫、Windows 会话写入延迟活动修复与本地路由加固
 
 - **Git 与发布**。[TokenPulse v0.4.13](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.13) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `466475215`，发布时间 `2026-12-02T15:03:07Z`）。发布提交 `3cb4d243f39497dd8c43f55edbcba0adbbb8c5c6`（17 个文件，打包合入本轮桌宠全屏高优先级升级、`usage.total_tokens` 补齐与前序工作区已验通的桌宠活动新鲜度/本地路由/测速修复）与签注标签 `v0.4.13`（`83f37989bc1e9f653da53e63c7c31c00cd3be75f`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异秘密扫描 `CACHED_SECRET_HITS=0`。
 - **发布内容**：
