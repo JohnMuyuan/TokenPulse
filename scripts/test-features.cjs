@@ -30,7 +30,7 @@ try {
   /* ---------------- 模型知识库 ---------------- */
   const bundled = knowledge.loadKnowledge();
   check("内置知识库能读到并通过校验", bundled.source === "bundled" && bundled.knowledge.prices.length > 10, bundled.knowledge.version);
-  check("单价从知识库来：Claude Opus / GPT-5.6 / 免费模型", pricing.priceOf("claude-opus-5")?.input === 5 && pricing.priceOf("gpt-5.6-sol")?.output === 20 /* 0.3.13：标价不同时按 LiteLLM（官方优惠价） */ && pricing.priceOf("nemotron-3-ultra-free")?.input === 0);
+  check("单价从知识库来：Claude Opus / GPT-5.6 / 免费模型", pricing.priceOf("claude-opus-5")?.input === 5 && pricing.priceOf("gpt-5.6-sol")?.output === 30 /* 2026.12.01 起 LiteLLM 恢复官方标准价 $5 / $30 */ && pricing.priceOf("nemotron-3-ultra-free")?.input === 0);
   check("认不出的型号不编价格", pricing.priceOf("totally-new-model") === null);
   // 日志里的型号常带日期：以前 claude-opus-4-1-20250805 落到 Opus 4.5 的价，只算了三分之一
   {
@@ -48,7 +48,7 @@ try {
   check("版本比较", knowledge.compareVersions("2026.10.01", "2026.09.24") > 0 && knowledge.compareVersions("2026.09.24.1", "2026.09.24") > 0 && knowledge.compareVersions("2026.09.24", "2026.09.24") === 0);
   check("格式不对的知识库拒收", knowledge.parseKnowledge({ schema: 2, version: "2026.09.30", prices: [] }) === null && knowledge.parseKnowledge({ schema: 1, version: "latest", prices: [] }) === null);
   const cleaned = knowledge.parseKnowledge({
-    schema: 1, version: "2026.12.01", updatedAt: "2026-12-01",
+    schema: 1, version: "2099.12.01", updatedAt: "2099-12-01",
     prices: [
       { match: "(unclosed", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
       { match: "negative", input: -1, output: 1, cacheRead: 0, cacheWrite: 0 },
@@ -67,7 +67,7 @@ try {
   {
     const day = knowledge.localDay(), past = knowledge.localDay(Date.now() - 3 * 86400000), future = knowledge.localDay(Date.now() + 3 * 86400000);
     knowledge.acceptKnowledge({
-      schema: 1, version: "2026.12.02", updatedAt: day,
+      schema: 1, version: "2099.12.02", updatedAt: day,
       prices: [
         { match: "^promo-old$", input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0, note: "过期优惠", until: past, promo: true },
         { match: "^promo-live$", input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0, note: "优惠中", until: future, promo: true },
@@ -82,10 +82,10 @@ try {
     check("单价说明：优惠价 + 标价不同 + 刚更新（去掉日期后缀也认）", notes?.promo?.note === "官方优惠" && notes.dispute?.openrouter.output === 10 && notes.changed?.previous.input === 5 && notes.price?.input === 4, JSON.stringify(notes));
     check("规则上的 promo / until 也算优惠价", knowledge.priceNotes("promo-live", pricing.priceOf("promo-live"))?.promo?.until === future);
     check("过期的标签不显示、没说明的型号返回 null", knowledge.priceNotes("old-label", null) === null && knowledge.priceNotes("promo-old", pricing.priceOf("promo-old")) === null);
-    check("格式不对的日期丢掉", knowledge.parseKnowledge({ schema: 1, version: "2026.12.03", prices: [{ match: "x", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, until: "明天", changedAt: "昨天", previous: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }], aliases: [] }).prices[0].until === undefined);
+    check("格式不对的日期丢掉", knowledge.parseKnowledge({ schema: 1, version: "2099.12.03", prices: [{ match: "x", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, until: "明天", changedAt: "昨天", previous: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }], aliases: [] }).prices[0].until === undefined);
     // 0.3.16：从家族估算换成实际标价的带 fromFallback；前后一样的不算变化
     knowledge.acceptKnowledge({
-      schema: 1, version: "2026.12.04", updatedAt: day, aliases: [],
+      schema: 1, version: "2099.12.04", updatedAt: day, aliases: [],
       prices: [
         { match: "^switched$", input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, note: "", auto: "switched", changedAt: day, previous: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, previousFallback: true },
         { match: "^repriced$", input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, note: "", auto: "repriced", changedAt: day, previous: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 } },

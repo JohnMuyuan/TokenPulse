@@ -353,7 +353,9 @@ const SHOW_MS = 7 * DAY;
 const SAMPLE_EVERY_MS = 10 * 60_000;
 const SAME_WINDOW_MS = 15 * 60_000;
 const LAG_MS = 5 * 60_000;
-/** 连续两次采样超过 6 小时且期间涨了点：视作长离线缺口，不冒充精确单段，但也不误标成家庭组。 */
+/** 采样点之后的时钟偏差容忍（1 分钟）：采样时刻之后几分钟才发出的本机请求不可能导致该采样点已出现的涨幅。 */
+const NEAR_AFTER_MS = 60_000;
+/** 连续两次采样超过 6 小时且期间涨了点：视作长离线缺口，不混入容量分母，但在有独享基准时仍按本机费用剥离外部消耗。 */
 const MAX_INTERVAL_GAP_MS = 6 * HOUR;
 
 const DEFAULT_MIX = { input: 1_000_000, cacheRead: 850_000, cacheWrite: 0, output: 30_000 };
@@ -992,10 +994,21 @@ type LocalIntervalSample = {
   effectiveCostUsd: number;
 };
 
+type UncertainIntervalSample = {
+  from: number;
+  to: number;
+  points: number;
+  deltaPct: number;
+  tokens: number;
+  costUsd: number;
+  effectiveCostUsd: number;
+  kind: "gap" | "near";
+};
+
 type SegmentAttribution = {
   localIntervals: LocalIntervalSample[];
   offIntervals: AgyOffInterval[];
-  uncertainIntervals: { from: number; to: number; points: number }[];
+  uncertainIntervals: UncertainIntervalSample[];
   rawUsedPct: number;
   offPoints: number;
 };
@@ -1051,14 +1064,26 @@ function analyzeSegmentIntervals(
     const delta = pt.used - peakUsed;
     prev = pt;
 
-    // 超过 6 小时未采样且期间净涨了点（例如电脑关机一整晚期间家人用过）：标为缺口不确定区间，不混入容量分母
+    // 超过 6 小时未采样且期间净涨了点（例如电脑关机一整晚期间家人用过）：不混入容量分母；
+    // 无本机请求直接记 offPoints，有少量本机请求记入 uncertainIntervals("gap") 以便后续按独享基准剥离外部占比。
     if (stepMs > MAX_INTERVAL_GAP_MS && delta >= 0.5 && stepDelta >= 0.5) {
       const gapRows = sliceRows(Math.max(anchor.at, consumedRowAt), pt.at);
       if (!gapRows.length) {
         out.offPoints += delta;
         out.offIntervals.push({ from: anchor.at, to: pt.at, points: Math.round(delta * 10) / 10, kind: "off" });
       } else {
-        out.uncertainIntervals.push({ from: anchor.at, to: pt.at, points: Math.round(delta * 10) / 10 });
+        const sum = summarizeRows(gapRows);
+        const effCost = gapRows.reduce((s, r) => s + rowEffectiveCost(r), 0);
+        out.uncertainIntervals.push({
+          from: anchor.at,
+          to: pt.at,
+          points: Math.round(delta * 10) / 10,
+          deltaPct: delta,
+          tokens: sum.tokens,
+          costUsd: sum.costUsd,
+          effectiveCostUsd: effCost,
+          kind: "gap",
+        });
       }
       consumedRowAt = Math.max(consumedRowAt, pt.at);
       peakUsed = pt.used;
@@ -1141,7 +1166,7 @@ function analyzeSegmentIntervals(
       continue;
     }
 
-    const nearAfter = sliceRows(to, Math.min(to + LAG_MS, now));
+    const nearAfter = sliceRows(to, Math.min(to + NEAR_AFTER_MS, now));
     if (!nearBefore.length && !nearAfter.length) {
       out.offPoints += delta;
       const prevOff = out.offIntervals.at(-1);
@@ -1152,7 +1177,16 @@ function analyzeSegmentIntervals(
         out.offIntervals.push({ from, to, points: Math.round(delta * 10) / 10, kind: "off" });
       }
     } else {
-      out.uncertainIntervals.push({ from, to, points: Math.round(delta * 10) / 10 });
+      out.uncertainIntervals.push({
+        from,
+        to,
+        points: Math.round(delta * 10) / 10,
+        deltaPct: delta,
+        tokens: 0,
+        costUsd: 0,
+        effectiveCostUsd: 0,
+        kind: "near",
+      });
     }
   }
 
@@ -1297,7 +1331,9 @@ function buildWindowInsight(
     let cleanTokens = 0;
     let cleanCost = 0;
     let coUsedPoints = 0;
+    let extraOffPoints = 0;
     const coUsedIntervals: AgyOffInterval[] = [];
+    const extraOffIntervals: AgyOffInterval[] = [];
     const minExcessPct = windowKind === "week" ? 0.25 : isFamily ? 0.25 : 1.0;
     const minKeepExpectedPct = windowKind === "week" ? 0.4 : 1.5;
     const ratioCutoff = isFamily ? 0.55 : 0.45;
@@ -1344,8 +1380,49 @@ function buildWindowInsight(
       }
     }
 
+    // 处理不确定区间（不混入容量分母，但不再因倒减公式把长离线缺口或零请求边界区误扣给本机）：
+    // - kind === "gap"（>6h 长离线缺口且含少量本机请求）：按 soloRefFullCost 估算本机理论占比，明显超额部分剥离为并发外部消耗
+    // - kind === "near"（区间内本机 0 请求且未被上一段本机区间吸附）：在家庭组/已确认存在外部消耗的池子里归入外部消耗
+    const hasObservedExternal = isFamily || attr.offPoints > 0 || coUsedPoints > 0;
+    for (const unc of attr.uncertainIntervals) {
+      if (unc.kind === "gap") {
+        if (soloRefFullCost > 0) {
+          const expectedLocalPct = (unc.effectiveCostUsd / soloRefFullCost) * 100;
+          const impliedFullCost = unc.deltaPct > 0 && unc.effectiveCostUsd > 0 ? (unc.effectiveCostUsd / unc.deltaPct) * 100 : 0;
+          if ((impliedFullCost === 0 || impliedFullCost < soloRefFullCost * 0.85) && unc.deltaPct - expectedLocalPct >= 0.15) {
+            const excessPct = Math.max(0, unc.deltaPct - expectedLocalPct);
+            coUsedPoints += excessPct;
+            coUsedIntervals.push({
+              from: unc.from,
+              to: unc.to,
+              points: Math.round(excessPct * 10) / 10,
+              kind: "co-used",
+            });
+            allExternalIntervals.push({ from: unc.from, to: unc.to });
+          }
+        }
+      } else if (unc.kind === "near") {
+        const overlapsHint =
+          windowKind === "week" &&
+          Boolean(externalHints?.some((h) => h.from < unc.to && h.to > unc.from));
+        if (hasObservedExternal || overlapsHint) {
+          extraOffPoints += unc.deltaPct;
+          extraOffIntervals.push({
+            from: unc.from,
+            to: unc.to,
+            points: Math.round(unc.deltaPct * 10) / 10,
+            kind: "off",
+          });
+          allExternalIntervals.push({ from: unc.from, to: unc.to });
+        }
+      }
+    }
+
+    const segOffPoints = attr.offPoints + extraOffPoints;
+    const segOffIntervals = extraOffIntervals.length ? [...attr.offIntervals, ...extraOffIntervals] : attr.offIntervals;
+
     if (segment === curSeg) {
-      curAttrResult = { ...attr, coUsedPoints, coUsedIntervals };
+      curAttrResult = { ...attr, offPoints: segOffPoints, offIntervals: segOffIntervals, coUsedPoints, coUsedIntervals };
     }
 
     // 若只有单次采样（尚无相邻采样点差值），且未产出污染/异常区间、窗口起始本机就有完整记录，退回整段观察值
@@ -1354,7 +1431,7 @@ function buildWindowInsight(
       segment.points.length === 1 &&
       targetPt.used >= MIN_CAPACITY_PCT &&
       attr.localIntervals.length === 0 &&
-      attr.offPoints === 0 &&
+      segOffPoints === 0 &&
       coUsedPoints === 0
     ) {
       const endBound = Math.min(segment.endAt, targetPt.at + 60_000, now);
@@ -1368,7 +1445,7 @@ function buildWindowInsight(
     }
 
     if (cleanPct < MIN_CAPACITY_PCT || cleanTokens <= 0) continue;
-    const excludedPct = Math.round((attr.offPoints + coUsedPoints) * 10) / 10;
+    const excludedPct = Math.round((segOffPoints + coUsedPoints) * 10) / 10;
     const rawUsedPct = Math.round(Math.max(cleanPct + excludedPct, targetPt.used) * 10) / 10;
     capacityHistory.push({
       at: targetPt.at,
@@ -1444,7 +1521,30 @@ function buildWindowInsight(
   let etaAt: number | null = null;
 
   const rawOffPoints = !ended && !soloMode && curAttrResult ? curAttrResult.offPoints : 0;
-  const rawCoUsedPoints = !ended && !soloMode && curAttrResult ? curAttrResult.coUsedPoints : 0;
+  let rawCoUsedPoints = !ended && !soloMode && curAttrResult ? curAttrResult.coUsedPoints : 0;
+  // 家庭组整窗费用一致性校准：当已有多窗口实测满额基准且本窗口已直接观测到家庭组外部消耗时，
+  // 若按区间累加后本机占比仍明显高于「本机窗口等效费用 ÷ 满额基准」（轻度并发漏网），将超额部分并入 coUsedPoints。
+  if (
+    !ended &&
+    !soloMode &&
+    isFamily &&
+    fullCostUsd != null &&
+    fullCostUsd > 0 &&
+    basis === "measured" &&
+    intervals >= 2 &&
+    rawOffPoints + rawCoUsedPoints >= 1 &&
+    local.tokens > 0
+  ) {
+    const localEffCost = windowRows.reduce((s, r) => s + rowEffectiveCost(r), 0);
+    if (localEffCost > 0) {
+      const costImpliedLocalPct = Math.min(used, (localEffCost / fullCostUsd) * 100);
+      const preCalExt = Math.min(used, preInitialExt + rawOffPoints + rawCoUsedPoints);
+      const preCalLocal = Math.max(0, used - preCalExt);
+      if (preCalLocal > costImpliedLocalPct * 1.25 && preCalLocal - costImpliedLocalPct >= 0.5) {
+        rawCoUsedPoints += preCalLocal - costImpliedLocalPct;
+      }
+    }
+  }
   const externalUsedPct = ended
     ? 0
     : Math.min(used, Math.round((preInitialExt + rawOffPoints + rawCoUsedPoints) * 10) / 10);
