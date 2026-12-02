@@ -1,6 +1,38 @@
-# 当前接手入口 · `v0.4.12`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.13`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.12` · 2026-12-02 · 修复 Antigravity 家庭组过夜缺口、边界区间与轻度并发归因偏高
+## 最新已发布版本 · `v0.4.13` · 2026-12-02 · 桌宠全屏游戏高优先级键鼠/置顶守卫、Windows 会话写入延迟活动修复与本地路由加固
+
+- **Git 与发布**。[TokenPulse v0.4.13](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.13) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `466475215`，发布时间 `2026-12-02T15:03:07Z`）。发布提交 `3cb4d243f39497dd8c43f55edbcba0adbbb8c5c6`（17 个文件，打包合入本轮桌宠全屏高优先级升级、`usage.total_tokens` 补齐与前序工作区已验通的桌宠活动新鲜度/本地路由/测速修复）与签注标签 `v0.4.13`（`83f37989bc1e9f653da53e63c7c31c00cd3be75f`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异秘密扫描 `CACHED_SECRET_HITS=0`。
+- **发布内容**：
+  1. **桌宠全屏游戏高优先级键鼠监听与原生置顶守卫**（[desk-pet-input.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet-input.ts)、[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)）：
+     - 独立原生 C# 辅助进程（`.NET Framework 4.x csc.exe` 编译缓存于 `dataDir()/bin/tp-pet-input-<hash>.exe`）进程与消息线程优先级提升至 `AboveNormal`，并在隐藏消息窗口（`HWND_MESSAGE`）注册硬件级 **Windows Raw Input**（`RegisterRawInputDevices` + `RIDEV_INPUTSINK`，监听键盘 `0x01/0x06` 与鼠标 `0x01/0x02`）：零全局钩子（对反作弊友好、不卡鼠标）、避免全屏游戏清空 `GetAsyncKeyState` 锁存位、在 3D/FPS 游戏锁死光标在中心时持续输出相对位移 `{"t":"md","dx":...,"dy":...}`（`Interlocked` 原子累积 + 16ms 批量上报）；保留 `GetAsyncKeyState` 兜底对齐防卡键，密码框隐私屏蔽严格生效。
+     - 辅助进程挂载异步零注入 `SetWinEventHook`（`EVENT_SYSTEM_FOREGROUND` / `EVENT_SYSTEM_SWITCHEND`，`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`）与 1s Z-order 遮挡检测（忽略不可见/DWM Cloaked 窗口、`#32768` 菜单、Alt+Tab 浮层及自家置顶托盘面板），在游戏遮挡时于 `+50ms` / `+260ms` 无焦点执行 Win32 `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)` 拉回最顶层；支持 `stdin` 实时指令（`input 1/0`、`top <hwnd...>`、`ping`）与异常退出有限退避自动重连（`1s → 3s → 8s`，最多 5 次，稳定 ≥10s 重置）。
+     - 桌宠主进程置顶层级升至最高合法层级 `screen-saver`（宠物 `relativeLevel=1`、气泡与提问卡片 `relativeLevel=2`），`TOPMOST_EVERY_MS` 收紧至 `1200ms`，宠物窗口显式设置 `backgroundThrottling: false` 防止游戏遮挡时渲染冻结；右键菜单或托盘面板打开时自动暂停拉回；接入 `mousedelta`（系统光标超过 `45ms` 未动时驱动小鼠标/视线并刷新 `effectiveIdleSeconds()` 防止游戏期间误睡）；关闭键鼠互动或极简模式下以 `input 0` 仅维持零轮询置顶守卫。
+  2. **修复 Windows 持续写句柄导致桌宠漏报干活与旧会话恢复**（[agent-activity.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-activity.ts)）：
+     - 解决 Windows 持续持有会话写句柄使文件 `mtime` 停在创建时刻而导致 Codex / Claude / Grok / DeepSeek Harness / pi 干活时桌宠漏报的问题：综合可信事件时间戳与实测文件大小增长判断活跃度（`ctime` 仅用于发现与重读，不误唤醒旧任务），统一覆盖主会话与子代理并保留等待/过期/未来时间守卫；移除 Codex 仅扫描最近 30 天日期目录的限制以支持恢复旧会话。
+  3. **加固本地路由跨协议响应、错误识别、Responses `total_tokens` 与 Codex 用量测速关联**（[agent-convert.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-convert.ts)、[agent-proxy.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-proxy.ts)、[route-ledger.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/route-ledger.ts)、[request-log.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/request-log.ts)）：
+     - 统一识别上游 SSE `error` / `response.failed` 与 HTTP 200 JSON 错误（记为失败、向客户端发送协议错误并终止上游流，持久日志仅写固定摘要不落盘错误原文）；每次跨协议转换生成唯一响应 ID；保留 `max_tokens` / `length` / `incomplete` 截断状态；修复 Anthropic 并行工具参数串位；补齐 Responses 增量事件元数据及 `usage.total_tokens`（适配严格校验该字段的新版 Codex `0.173+`）；OpenAI 协议互转保留 `service_tier`（含 `fast` / `ultrafast`，不污染 Anthropic，供应商 `requestBody` 显式覆盖仍优先）；核实并保持 `/codex/v1` 代理路径契约不变以免造成已有配置漂移。
+     - 转换响应的流式与非流式日志改为记录客户端实际收到的 `responseId` 并补齐非流式首字节测速；测速索引放宽不再强依赖 `returnedModel`，且无数值测速时不生成空 `timing` 遮挡日志估算。
+  4. **新增与扩展自动化测试、更新说明**（[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)、[test-memory-optimizations.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-memory-optimizations.cjs)、[test-agent-activity-freshness.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-agent-activity-freshness.cjs)、[test-backend-responses.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-backend-responses.cjs)、[test-request-timing.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-request-timing.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：3 套新测试已注册至 `package.json` 的 `npm test`（总计 **83** 套 Node 测试）；同步 `0.4.13` 中英文版本说明。
+- **验证结果（升版 `0.4.13` 后全量通过）**：
+  - 真机原生辅助程序冒烟：`csc.exe` 编译通过，`READY=true`、`RAW_INPUT=true`、`PriorityClass=32768`（`AboveNormal`），停止后辅助进程残余数为 `0`。
+  - `npm test` 退出 `0`（`tsc` + **83/83** Node 套件全部通过，含 `test-backend-responses.cjs` **24/24**、`test-agent-activity-freshness.cjs` **22/22**、`test-request-timing.cjs` **7/7**、`test-desk-pet.cjs` 含真机 Raw Input + 强杀重连、`test-features.cjs` **46/46** 英文零漏翻、`test-audit-frontend.cjs` **9/9**、`test-memory-optimizations.cjs` **5/5**）。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`（**23/23**，含 `getBackgroundThrottling() === false` 与锁光标 `mousedelta` 断言）与 `scripts/test-intro-ui.cjs`（**3/3**）均退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页脚本、`npm run test:update`、真实供应商线上 Ultrafast 实测、各类 DX 独占全屏/反作弊管理员游戏实玩测试，以及在用户已安装正式软件上覆盖安装实测。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本 `0.4.13.0`（FileVersion `0.4.13`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.13`、`ASAR_CHECK_RAW_INPUT=true`、`ASAR_CHECK_PET_TOPMOST=true`、`ASAR_CHECK_CONVERT_TOTAL_TOKENS=true`、`ASAR_CHECK_I18N_RAW_INPUT=true`；`dist/latest.yml`（352 B）SHA512 与字节数同 `TokenPulse-0.4.13-Setup.exe` 完全一致（`YML_VERSION=0.4.13`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.13.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.13.md)。4 项附件均已上传至 Release `466475215`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致，`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/latest.yml`：`352` B，SHA256 `0c1431bf1dc7fa972dfb635a93505572fd75b4d7bc0d910488444bf1de2ee590`
+  - `dist/TokenPulse-0.4.13-Setup.exe`：`113,058,549` B，SHA256 `f59a3162f4b8e08128b60ab3e985aee94b92b577cd697108a609e35bacb07b56`
+  - `dist/TokenPulse-0.4.13-Setup.exe.blockmap`：`120,121` B，SHA256 `aca837bd64e04947fadce0de9e3ab5b5a716662a2f1dce1b653f74491c7c8034`
+  - `dist/TokenPulse-0.4.13-Portable.exe`：`112,801,390` B，SHA256 `cd65e4d46d5ffa45b31e5b41671dd0f01376c82d0cd6c497b99adb47659fa46c`
+- **占用与收尾**：打包与发布后本仓库及本轮测试相关进程 `REPO_OR_TEST_PROCS=0`（仅保留用户已安装正式软件及其 `tp-pet-input-cd3668baffb7.exe` 未动）；`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}`、4 项 `v0.4.13` 发行产物与 `build/` 核心文件非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知边界与限制**：
+  - **DirectX 独占全屏（Exclusive Fullscreen）**：绕过 DWM 合成器的真独占全屏下，Windows 内核不允许普通桌面窗口浮于游戏之上，建议将游戏切换为无边框窗口全屏（Borderless Fullscreen）。
+  - **管理员权限游戏（Windows UIPI）**：游戏以管理员身份运行而 TokenPulse 以普通权限运行时，Windows 内核 UIPI 会隔离键鼠读取与 Z-order 抢占，用户可按需自行以管理员运行 TokenPulse（不做隐蔽提权/绕过）。
+  - **Codex Ultrafast 与历史测速**：`v0.4.13` 仅修复 OpenAI 协议互转时的 `service_tier` 透传（含 `ultrafast`），尚未提供原生 Ultrafast UI 开关或第三方 WebSocket 转发；直连期间未经过本地路由的历史请求首字/真实流速无法回溯。
+
+---
+
+## 历史已发布版本 · `v0.4.12` · 2026-12-02 · 修复 Antigravity 家庭组过夜缺口、边界区间与轻度并发归因偏高
 
 - **Git 与发布**。[TokenPulse v0.4.12](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.12) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `465833484`，发布时间 `2026-12-02T04:59:45Z`）。发布提交 `a10301b40b2701e03d19cf69727492c1a7229ec8`（已 rebase 至远端自动知识库提交 `2eb7921` `2026.12.01` 之上）与签注标签 `v0.4.12`（`9d764f063a0f88b89e407f36a8af5ca20546beac`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前差异扫描 `COMMIT_SECRET_HITS=0`。
 - **起因与根因核查**：用户询问 Antigravity 家庭组周归因（本机约 `8.7%` vs 家庭组/他端约 `15.9%`）是否准确。只读读取本机历史采样与请求记录交叉核验确认：当前窗口实际本机等效费用与实测满额基准比值仅约 `2.8%`，原算法高估本机约 `+5.8` 个百分点，源于三处叠加缺陷：
