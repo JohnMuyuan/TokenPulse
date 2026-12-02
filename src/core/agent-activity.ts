@@ -411,8 +411,16 @@ export function inferPi(lines: string[]): Inferred | null {
   return { status, since: since || first, at, tool, doneAt, ...(status === "done" && ended ? { ended } : {}) };
 }
 
-/** 推出来的状态再看文件多久没动：太久没动的不算在跑；工具调用卡太久写成「可能在等你」；在问你的马上就是在等你。 */
+/** Windows 持续持有写句柄时 mtime 可能不更新；以可信的事件时间和实际观察到的文件增长补足。 */
+function lastActivityAt(inferred: Inferred | null, fileAt: number, now: number) {
+  const at = inferred?.at;
+  const eventAt = at != null && Number.isFinite(at) && at > 0 && at <= now + 60_000 ? Math.min(at, now) : 0;
+  return Math.max(fileAt, eventAt);
+}
+
+/** 推出来的状态再看多久没动：太久没动的不算在跑；工具调用卡太久写成「可能在等你」；在问你的马上就是在等你。 */
 export function liveStatus(inferred: Inferred, mtimeMs: number, now: number): TaskStatus | null {
+  mtimeMs = lastActivityAt(inferred, mtimeMs, now);
   if (inferred.status === "done") return "done";
   if (inferred.ask || inferred.status === "waiting") return now - mtimeMs > ASK_STALE_MS ? null : "waiting";
   if (now - mtimeMs > STALE_MS) return null;
@@ -513,7 +521,7 @@ export function piHead(lines: string[]) {
 }
 
 type Entry = {
-  file: string; kind: TaskKind; size: number; mtimeMs: number; auxSize?: number; auxMtimeMs?: number;
+  file: string; kind: TaskKind; size: number; mtimeMs: number; ctimeMs?: number; changedAt?: number; auxSize?: number; auxMtimeMs?: number; auxCtimeMs?: number;
   task: AgentTask | null; inferred: Inferred | null; read: boolean; last?: TaskStatus | null; lastAsk?: string;
   knownChildren?: Set<string>; finishedChildren?: Set<string>; childNames?: Map<string, string>;
 };
@@ -521,7 +529,7 @@ type Entry = {
 type SubEntry = {
   file: string; kind: "claude" | "codex" | "grok" | "deepseek"; id: string; key: string;
   parent?: string; parentKey?: string; name: string;
-  size: number; mtimeMs: number; auxSize?: number; auxMtimeMs?: number; inferred: Inferred | null; read: boolean;
+  size: number; mtimeMs: number; ctimeMs?: number; changedAt?: number; auxSize?: number; auxMtimeMs?: number; auxCtimeMs?: number; inferred: Inferred | null; read: boolean;
 };
 type SubBucket = { count: number; at: number; children: SubagentBrief[]; ask?: AgentAsk };
 type AgyChildLike = {
@@ -627,7 +635,7 @@ export class ActivityScanner {
   private agy = new Map<string, AgyHolder>();
   constructor(private roots: ActivityRoots = defaultRoots(), private now: () => number = Date.now) {}
 
-  /** 两小时内动过的会话文件。Claude 只看 projects/<项目>/ 下直接的 .jsonl；Codex 只看最近 30 天的日期目录（兼顾 resume 旧会话）。 */
+  /** 两小时内变化的会话文件。日期目录是创建时间，Codex 恢复旧会话时必须检查旧日期；ctime 只用于发现，不作为活跃证据。 */
   private async discover(now: number) {
     const found: { file: string; kind: TaskKind }[] = [];
     for (const project of await list(this.roots.claude)) {
@@ -635,14 +643,12 @@ export class ActivityScanner {
       const dir = path.join(this.roots.claude, project.name);
       for (const item of await list(dir)) if (item.isFile() && item.name.endsWith(".jsonl")) found.push({ file: path.join(dir, item.name), kind: "claude" });
     }
-    const since = new Date(now - 30 * 86_400_000);
-    const floor = since.getFullYear() * 10000 + (since.getMonth() + 1) * 100 + since.getDate();
     for (const year of await list(this.roots.codex)) {
-      if (!year.isDirectory() || !/^\d{4}$/.test(year.name) || +year.name < since.getFullYear()) continue;
+      if (!year.isDirectory() || !/^\d{4}$/.test(year.name)) continue;
       for (const month of await list(path.join(this.roots.codex, year.name))) {
         if (!month.isDirectory() || !/^\d{2}$/.test(month.name)) continue;
         for (const day of await list(path.join(this.roots.codex, year.name, month.name))) {
-          if (!day.isDirectory() || !/^\d{2}$/.test(day.name) || +year.name * 10000 + +month.name * 100 + +day.name < floor) continue;
+          if (!day.isDirectory() || !/^\d{2}$/.test(day.name)) continue;
           const dir = path.join(this.roots.codex, year.name, month.name, day.name);
           for (const item of await list(dir)) if (item.isFile() && item.name.endsWith(".jsonl")) found.push({ file: path.join(dir, item.name), kind: "codex" });
         }
@@ -669,7 +675,11 @@ export class ActivityScanner {
       if (this.entries.has(file)) continue;
       try {
         const stat = await fs.stat(file);
-        if (now - stat.mtimeMs <= KEEP_MS) this.entries.set(file, { file, kind, size: -1, mtimeMs: stat.mtimeMs, task: null, inferred: null, read: false });
+        let changed = Math.max(stat.mtimeMs, stat.ctimeMs);
+        if (kind === "grok") {
+          try { const aux = await fs.stat(path.join(path.dirname(file), "events.jsonl")); changed = Math.max(changed, aux.mtimeMs, aux.ctimeMs); } catch { /* 没有旁路事件 */ }
+        }
+        if (now - changed <= KEEP_MS) this.entries.set(file, { file, kind, size: -1, mtimeMs: stat.mtimeMs, task: null, inferred: null, read: false });
       } catch { /* 刚好被删了 */ }
     }
     // 子代理：Claude 主会话旁边的 <会话 id>/subagents/，只收最近还在动的
@@ -682,7 +692,7 @@ export class ActivityScanner {
         if (this.subs.has(file)) continue;
         try {
           const stat = await fs.stat(file);
-          if (now - stat.mtimeMs <= SUB_STALE_MS) {
+          if (now - Math.max(stat.mtimeMs, stat.ctimeMs) <= KEEP_MS) {
             const id = path.basename(file, ".jsonl");
             this.subs.set(file, { file, kind: "claude", id, key: `claude:${id}`, parent: entry.file, name: "", size: -1, mtimeMs: stat.mtimeMs, inferred: null, read: false });
           }
@@ -730,16 +740,17 @@ export class ActivityScanner {
     for (const sub of [...this.subs.values()]) {
       let stat;
       try { stat = await fs.stat(sub.file); } catch { this.subs.delete(sub.file); continue; }
-      let auxSize = sub.auxSize, auxMtimeMs = sub.auxMtimeMs;
+      let auxSize = sub.auxSize, auxMtimeMs = sub.auxMtimeMs, auxCtimeMs = sub.auxCtimeMs;
       if (sub.kind === "grok") {
         try {
           const evStat = await fs.stat(path.join(path.dirname(sub.file), "events.jsonl"));
-          auxSize = evStat.size; auxMtimeMs = evStat.mtimeMs;
-        } catch { auxSize = undefined; auxMtimeMs = undefined; }
+          auxSize = evStat.size; auxMtimeMs = evStat.mtimeMs; auxCtimeMs = evStat.ctimeMs;
+        } catch { auxSize = undefined; auxMtimeMs = undefined; auxCtimeMs = undefined; }
       }
       const mtimeMs = Math.max(stat.mtimeMs, auxMtimeMs ?? 0);
-      if (!sub.read || stat.size !== sub.size || mtimeMs !== sub.mtimeMs || auxSize !== sub.auxSize) {
-        sub.size = stat.size; sub.mtimeMs = mtimeMs; sub.auxSize = auxSize; sub.auxMtimeMs = auxMtimeMs; sub.read = true;
+      if (!sub.read || stat.size !== sub.size || mtimeMs !== sub.mtimeMs || stat.ctimeMs !== sub.ctimeMs || auxSize !== sub.auxSize || auxCtimeMs !== sub.auxCtimeMs) {
+        if (sub.size >= 0 && (stat.size !== sub.size || auxSize !== sub.auxSize)) sub.changedAt = now;
+        sub.size = stat.size; sub.mtimeMs = mtimeMs; sub.ctimeMs = stat.ctimeMs; sub.auxSize = auxSize; sub.auxMtimeMs = auxMtimeMs; sub.auxCtimeMs = auxCtimeMs; sub.read = true;
         try {
           if (sub.kind === "deepseek") {
             const lines = zstdFrames(await fs.readFile(sub.file)).text.split("\n");
@@ -776,11 +787,12 @@ export class ActivityScanner {
             try {
               const evFile = path.join(dir, "events.jsonl");
               const evStat = await fs.stat(evFile);
-              if (!inferred || evStat.mtimeMs >= sub.mtimeMs - 2000) {
+              if (!inferred || Math.max(evStat.mtimeMs, evStat.ctimeMs) >= sub.mtimeMs - 2000) {
                 const evInferred = inferGrokEvents((await readEnds(evFile, evStat.size, inferGrokEvents)).tail);
                 if (!inferred) inferred = evInferred;
-                else if (evInferred && inferred.status !== "done" && evInferred.status === "waiting") {
-                  inferred = { ...inferred, status: "waiting", tool: evInferred.tool ?? inferred.tool };
+                else if (evInferred && evInferred.at >= inferred.at) {
+                  inferred = { ...inferred, at: evInferred.at };
+                  if (inferred.status !== "done" && evInferred.status === "waiting") inferred = { ...inferred, status: "waiting", tool: evInferred.tool ?? inferred.tool };
                 }
               }
             } catch { /* 没有 events.jsonl */ }
@@ -788,9 +800,10 @@ export class ActivityScanner {
           }
         } catch { sub.read = false; }
       }
+      const seenAt = lastActivityAt(sub.inferred, Math.max(sub.mtimeMs, sub.changedAt ?? 0), now);
       const staleLimit = sub.inferred?.ask ? ASK_STALE_MS : SUB_STALE_MS;
-      if (now - sub.mtimeMs > staleLimit) { this.subs.delete(sub.file); continue; }
-      const subLive = sub.inferred ? liveStatus(sub.inferred, sub.mtimeMs, now) : null;
+      if (now - seenAt > staleLimit) { this.subs.delete(sub.file); continue; }
+      const subLive = sub.inferred ? liveStatus(sub.inferred, seenAt, now) : null;
       if (!subLive || subLive === "done") continue;
       const displayName = clip(sub.name || sub.id.slice(0, 12), 36);
       const subAsk = sub.inferred?.ask ? { ...sub.inferred.ask, from: displayName } : undefined;
@@ -801,8 +814,8 @@ export class ActivityScanner {
         name: displayName,
         status: subLive === "waiting" ? "waiting" : "working",
         ...(sub.inferred?.tool ? { tool: sub.inferred.tool } : {}),
-        since: sub.inferred?.since || sub.mtimeMs,
-        updatedAt: sub.mtimeMs,
+        since: sub.inferred?.since || seenAt,
+        updatedAt: seenAt,
         ...(askText ? { ask: askText } : {}),
       };
       if (sub.parent) pushBucket(byFile, sub.parent, brief, subAsk);
@@ -874,11 +887,12 @@ export class ActivityScanner {
       try {
         const evFile = path.join(dir, "events.jsonl");
         const evStat = await fs.stat(evFile);
-        if (!inferred || evStat.mtimeMs >= entry.mtimeMs - 2000) {
+        if (!inferred || Math.max(evStat.mtimeMs, evStat.ctimeMs) >= entry.mtimeMs - 2000) {
           const evInferred = inferGrokEvents((await readEnds(evFile, evStat.size, inferGrokEvents)).tail);
           if (!inferred) inferred = evInferred;
-          else if (evInferred && inferred.status !== "done" && evInferred.status === "waiting") {
-            inferred = { ...inferred, status: "waiting", tool: evInferred.tool ?? inferred.tool };
+          else if (evInferred && evInferred.at >= inferred.at) {
+            inferred = { ...inferred, at: evInferred.at };
+            if (inferred.status !== "done" && evInferred.status === "waiting") inferred = { ...inferred, status: "waiting", tool: evInferred.tool ?? inferred.tool };
           }
         }
       } catch { /* 没有 events.jsonl 时只看 updates.jsonl */ }
@@ -988,16 +1002,17 @@ export class ActivityScanner {
     for (const entry of [...this.entries.values()]) {
       let stat;
       try { stat = await fs.stat(entry.file); } catch { this.entries.delete(entry.file); continue; }
-      let auxSize = entry.auxSize, auxMtimeMs = entry.auxMtimeMs;
+      let auxSize = entry.auxSize, auxMtimeMs = entry.auxMtimeMs, auxCtimeMs = entry.auxCtimeMs;
       if (entry.kind === "grok") {
         try {
           const evStat = await fs.stat(path.join(path.dirname(entry.file), "events.jsonl"));
-          auxSize = evStat.size; auxMtimeMs = evStat.mtimeMs;
-        } catch { auxSize = undefined; auxMtimeMs = undefined; }
+          auxSize = evStat.size; auxMtimeMs = evStat.mtimeMs; auxCtimeMs = evStat.ctimeMs;
+        } catch { auxSize = undefined; auxMtimeMs = undefined; auxCtimeMs = undefined; }
       }
       const mtimeMs = Math.max(stat.mtimeMs, auxMtimeMs ?? 0);
-      if (!entry.read || stat.size !== entry.size || mtimeMs !== entry.mtimeMs || auxSize !== entry.auxSize) {
-        entry.size = stat.size; entry.mtimeMs = mtimeMs; entry.auxSize = auxSize; entry.auxMtimeMs = auxMtimeMs;
+      if (!entry.read || stat.size !== entry.size || mtimeMs !== entry.mtimeMs || stat.ctimeMs !== entry.ctimeMs || auxSize !== entry.auxSize || auxCtimeMs !== entry.auxCtimeMs) {
+        if (entry.size >= 0 && (stat.size !== entry.size || auxSize !== entry.auxSize)) entry.changedAt = now;
+        entry.size = stat.size; entry.mtimeMs = mtimeMs; entry.ctimeMs = stat.ctimeMs; entry.auxSize = auxSize; entry.auxMtimeMs = auxMtimeMs; entry.auxCtimeMs = auxCtimeMs;
         try { await this.load(entry); } catch { entry.read = false; }
       }
     }
@@ -1013,7 +1028,7 @@ export class ActivityScanner {
     };
     for (const entry of [...this.entries.values()]) {
       const sub = entry.task ? mergeSub(byFile.get(entry.file), byKey.get(entry.task.key)) : undefined;
-      const seen = Math.max(entry.mtimeMs, sub?.at ?? 0);
+      const seen = Math.max(lastActivityAt(entry.inferred, Math.max(entry.mtimeMs, entry.changedAt ?? 0), now), sub?.at ?? 0);
       let inferred = entry.inferred;
       // 有子代理在跑：正常结束这一轮的后台子代理算在跑；出错或用户中断的不被子代理掩盖
       if (sub && sub.count > 0 && inferred?.status === "done" && inferred.ended !== "error" && inferred.ended !== "interrupted") {
@@ -1023,7 +1038,7 @@ export class ActivityScanner {
         inferred = { ...inferred, ask: sub.ask };
       }
       consider(entry, entry.task, inferred, seen, sub);
-      if (now - entry.mtimeMs > KEEP_MS) this.entries.delete(entry.file);
+      if (now - seen > KEEP_MS) this.entries.delete(entry.file);
     }
     // Antigravity：对话状态在它自己的对话列表库里（见 antigravity.ts 的 readAntigravityActivity），子代理 / Swarm worker 归入主对话的 subagents 与 children
     const agyDirs = [this.roots.antigravity, this.roots.antigravityCli].filter((dir): dir is string => !!dir);

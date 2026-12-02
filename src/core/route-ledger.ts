@@ -305,7 +305,7 @@ export type RouteTiming = {
   provider?: string;
   fast?: boolean;
 };
-export type RouteReturned = { requested?: string; returned: string; /** 回复开头报的型号，和结束时报的不一样才有（0.3.41）。 */ declared?: string; timing?: RouteTiming };
+export type RouteReturned = { requested?: string; returned?: string; /** 回复开头报的型号，和结束时报的不一样才有（0.3.41）。 */ declared?: string; timing?: RouteTiming };
 const returnedCache = new Map<string, { size: number; mtimeMs: number; index: Map<string, RouteReturned> }>();
 function returnedIndex(name: string): Map<string, RouteReturned> | null {
   const stat = peekLog(name);
@@ -315,15 +315,19 @@ function returnedIndex(name: string): Map<string, RouteReturned> | null {
   const index = new Map<string, RouteReturned>();
   try {
     for (const line of fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n")) {
-      if (!line.includes('"returnedModel"')) continue;
+      if (!line.includes('"responseId"')) continue;
       let row: Record<string, unknown>;
       try { row = JSON.parse(line); } catch { continue; }
-      if (typeof row.responseId !== "string" || typeof row.returnedModel !== "string" || !row.returnedModel) continue;
+      if (!row || typeof row.responseId !== "string" || !row.responseId) continue;
+      const returned = typeof row.returnedModel === "string" && row.returnedModel ? row.returnedModel : undefined;
       const num = (key: string) => (typeof row[key] === "number" && Number.isFinite(row[key] as number) && (row[key] as number) >= 0 ? { [key]: row[key] as number } : {});
       const timing: RouteTiming = { ...num("ms"), ...num("firstByteMs"), ...num("firstTokenMs"), ...num("tokensPerSec"), ...(typeof row.stream === "boolean" ? { stream: row.stream } : {}),
         ...(typeof row.path === "string" ? { path: row.path.slice(0, 200) } : {}), ...(row.pass === true ? { pass: true } : {}), ...(typeof row.provider === "string" ? { provider: row.provider.slice(0, 120) } : {}),
         ...(row.tier === "priority" || row.tier === "fast" ? { fast: true } : {}) };
-      index.set(row.responseId, { ...(typeof row.requestModel === "string" && row.requestModel ? { requested: row.requestModel } : {}), returned: row.returnedModel, ...(typeof row.declaredModel === "string" && row.declaredModel ? { declared: row.declaredModel.slice(0, 120) } : {}), timing });
+      // 型号核验与计时相互独立：未返回型号也可测速，只有型号元数据时不能压掉日志估算。
+      const measured = timing.ms != null || timing.firstByteMs != null || timing.firstTokenMs != null || timing.tokensPerSec != null;
+      if (!returned && !measured) continue;
+      index.set(row.responseId, { ...(typeof row.requestModel === "string" && row.requestModel ? { requested: row.requestModel } : {}), ...(returned ? { returned } : {}), ...(typeof row.declaredModel === "string" && row.declaredModel ? { declared: row.declaredModel.slice(0, 120) } : {}), ...(measured ? { timing } : {}) });
     }
   } catch { return null; }
   returnedCache.set(name, { size: stat.size, mtimeMs: stat.mtimeMs, index });

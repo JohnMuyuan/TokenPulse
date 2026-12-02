@@ -11,7 +11,7 @@ import zlib from "zlib";
 import { URL } from "url";
 import { StringDecoder } from "string_decoder";
 import type { Duplex } from "stream";
-import { clientError, convertJsonResponse, convertRequest, StreamBridge } from "./agent-convert";
+import { clientError, convertJsonResponse, convertRequest, hasResponseError, StreamBridge, UpstreamResponseError } from "./agent-convert";
 import { NATIVE_UPSTREAM, type AgentApp, type ProxyTarget, type Upstream } from "./agent-types";
 import { describeNetError, proxyFor, staleReuse, uncertainDelivery, upstreamRequest } from "./upstream-proxy";
 import { Grab } from "./ws-sniff";
@@ -67,7 +67,7 @@ export type ProxyLog = {
   /*
    * 型号核验用（0.3.35）：从上游回复里读到的响应 ID 和它实际用的型号。
    * 请求记录靠响应 ID 把 CLI 会话里的那次请求和这一条对上（见 route-ledger.ts 的 routeReturned）——
-   * Codex 的会话文件不记返回型号，只有这里能补上。接口格式转换过的转发没有（工具收到的 ID 不是上游的）。
+   * Codex 的会话文件不记返回型号，只有这里能补上。转换时记客户端收到的 ID，型号仍取自原始上游响应。
    */
   responseId?: string;
   returnedModel?: string;
@@ -412,7 +412,9 @@ async function forward(req: http.IncomingMessage, res: http.ServerResponse, app:
         const endAt = Date.now();
         observer!.end(() => {
           if (status >= 400) { finish({ kind: "fail", status, error: `HTTP ${status}`, terminal: true }); return; }
-          const usage = grab.usage ?? sniffUsage(seen.head.length < SNIFF_EDGE ? seen.head : seen.head + "\n" + seen.tail);
+          const sample = seen.head.length < SNIFF_EDGE ? seen.head : seen.head + "\n\n" + seen.tail;
+          if (hasResponseError(sample)) { finish({ kind: "fail", status: 502, error: "上游响应失败", terminal: true }); return; }
+          const usage = grab.usage ?? sniffUsage(sample);
           finish({ kind: "done", status, input: usage.input, output: usage.output, cacheRead: usage.cacheRead, ...(grab.responseId ? { responseId: grab.responseId, returnedModel: grab.model || undefined, declaredModel: grab.declared || undefined } : {}), timing: watch.result(usage.output, status, endAt), endAt });
         });
       });
@@ -566,7 +568,9 @@ export async function forwardPass(req: http.IncomingMessage, res: http.ServerRes
         res.end();
         const endAt = Date.now();
         const settle = () => {
-          const usage = grab.usage ?? sniffUsage(seen.head.length < SNIFF_EDGE ? seen.head : seen.head + "\n" + seen.tail);
+          const sample = seen.head.length < SNIFF_EDGE ? seen.head : seen.head + "\n\n" + seen.tail;
+          if (status < 400 && hasResponseError(sample)) { finish({ status: 502, error: "上游响应失败", ms: endAt - started, responseBytes: bytes }); return; }
+          const usage = grab.usage ?? sniffUsage(sample);
           const writing = firstAt ? endAt - (genAt || firstAt) : 0;
           finish({ status, ms: endAt - started, responseBytes: bytes, ...(firstAt ? { firstByteMs: firstAt - started } : {}), ...(firstTokenAt ? { firstTokenMs: firstTokenAt - started } : {}), input: usage.input, output: usage.output, ...(usage.cacheRead != null ? { cacheRead: usage.cacheRead } : {}),
             ...(status < 400 ? { ...speedOf(usage.output, writing), ...returnedOf(grab) } : {}),
@@ -891,6 +895,7 @@ function pipeConverted(upstream: http.IncomingMessage, res: http.ServerResponse,
     let done = false;
     const finish = (outcome: Outcome) => { if (done) return; done = true; decoder?.destroy(); resolve(outcome); };
     const failed = () => {
+      if (done) return;
       if (!res.headersSent) sendError(res, client, 502, "上游回复中途断开或无法解压"); else res.destroy();
       finish({ kind: "fail", status: 502, error: "上游回复中途断开或无法解压", terminal: true });
     };
@@ -912,39 +917,55 @@ function pipeConverted(upstream: http.IncomingMessage, res: http.ServerResponse,
       return;
     }
     const bridge = stream ? new StreamBridge(target.upstream, client, target.model || "model") : null;
+    const grab = new Grab();
+    const conversionFailed = (error: unknown) => {
+      if (done) return;
+      const summary = error instanceof UpstreamResponseError ? "上游响应失败" : "无法转换响应";
+      const message = error instanceof UpstreamResponseError ? error.message : summary;
+      // 保留失败状态，错误原文只送回请求方；已发送的流不能重试或补一个成功结束事件。
+      finish({ kind: "fail", status: 502, error: summary, terminal: true });
+      if (!res.destroyed) {
+        if (bridge) res.end(bridge.fail(message));
+        else if (!res.headersSent) sendError(res, client, 502, message);
+        else res.destroy();
+      }
+      upstream.destroy();
+    };
     const utf8 = new StringDecoder("utf8");
     if (stream) res.writeHead(status, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
     input.on("data", (chunk) => {
       if (done || res.destroyed) return;
-      const text = utf8.write(chunk);
-      watch.see(text);
-      if (bridge) res.write(bridge.push(text));
-      else chunks.push(Buffer.from(chunk));
+      try {
+        const text = utf8.write(chunk);
+        watch.see(text);
+        grab.feed(text);
+        if (bridge) res.write(bridge.push(text));
+        else chunks.push(Buffer.from(chunk));
+      } catch (error) { conversionFailed(error); }
     });
     input.on("end", () => {
       if (done) return;
       if (res.destroyed) { finish({ kind: "fail", status: 499, error: "客户端连接已关闭", terminal: true }); return; }
-      if (bridge) {
-        res.write(bridge.push(utf8.end()));
-        res.write(bridge.end());
-        res.end();
-        const usage = bridge.usage();
-        finish({ kind: "done", status, input: usage.input, output: usage.output, timing: watch.result(usage.output, status) });
-        return;
-      }
       try {
+        if (bridge) {
+          const tail = utf8.end();
+          grab.feed(tail);
+          res.write(bridge.push(tail));
+          res.write(bridge.end());
+          res.end();
+          const usage = bridge.usage();
+          finish({ kind: "done", status, input: usage.input, output: usage.output, ...returnedOf({ responseId: bridge.responseId, model: grab.model, declared: grab.declared }), timing: watch.result(usage.output, status) });
+          return;
+        }
         const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
         const json = convertJsonResponse(client, target.upstream, payload, target.model || "model");
         const encoded = JSON.stringify(json);
         res.writeHead(upstream.statusCode || 200, { "content-type": "application/json; charset=utf-8" });
         res.end(encoded);
         const usage = sniffUsage(encoded);
-        finish({ kind: "done", status, input: usage.input, output: usage.output });
+        finish({ kind: "done", status, input: usage.input, output: usage.output, ...returnedOf({ responseId: typeof json.id === "string" ? json.id : undefined, model: grab.model, declared: grab.declared }), timing: watch.result(usage.output, status) });
       } catch (error) {
-        const message = "无法转换响应";
-        if (!res.headersSent) sendError(res, client, 502, message);
-        else res.end();
-        finish({ kind: "fail", status: 502, error: message, terminal: true });
+        conversionFailed(error);
       }
     });
   });

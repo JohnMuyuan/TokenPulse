@@ -4,6 +4,7 @@
  * 客户端协议和供应商协议相同时不经过这里，原样流式转发。
  * 不同时，先收成同一种对话（文本 + 函数调用），再写成上游的请求，响应再写回客户端的协议。
  */
+import { randomUUID } from "crypto";
 import type { Upstream } from "./agent-types";
 
 type ToolDef = { name: string; description: string; schema: unknown };
@@ -305,8 +306,11 @@ export function convertRequest(client: Upstream, upstream: Upstream, raw: string
   const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as unknown;
   const norm = normFrom(client, parsed);
   if (upstream === "anthropic") return { path: "/v1/messages", json: anthropicBody(norm, model) };
-  if (upstream === "openai-chat") return { path: "/v1/chat/completions", json: chatBody(norm, model) };
-  return { path: "/v1/responses", json: responsesBody(norm, model) };
+  const json = upstream === "openai-chat" ? chatBody(norm, model) : responsesBody(norm, model);
+  const tier = asObj(parsed).service_tier;
+  // OpenAI 两种协议共用服务档位；转换不能把用户选的 Fast/Ultrafast 静默降回默认档。
+  if (client !== "anthropic" && typeof tier === "string" && tier) json.service_tier = tier;
+  return { path: upstream === "openai-chat" ? "/v1/chat/completions" : "/v1/responses", json };
 }
 
 function stopOf(value: string) {
@@ -315,9 +319,33 @@ function stopOf(value: string) {
   return "end_turn";
 }
 
+/** 原始错误只回给发起请求的客户端，代理日志使用固定错误摘要。 */
+export class UpstreamResponseError extends Error {}
+
+function responseError(payload: unknown, event = ""): string | null {
+  const body = asObj(payload), response = asObj(body.response);
+  const type = textOf(body.type) || event;
+  if (!body.error && !response.error && type !== "error" && type !== "response.failed" && body.status !== "failed") return null;
+  const error = body.error || response.error;
+  return textOf(asObj(error).message) || textOf(body.message) || textOf(error) || "上游响应失败";
+}
+
+/** 透明转发旁路检查已有的首尾采样；只解析完整 JSON/SSE 帧，避免把正文里的错误字样误认为失败。 */
+export function hasResponseError(text: string): boolean {
+  try { return responseError(JSON.parse(text)) !== null; } catch { /* SSE 或截断的采样 */ }
+  const buffer = new SseBuffer();
+  for (const frame of [...buffer.push(text), ...buffer.flush()]) {
+    try { if (responseError(JSON.parse(frame.data), frame.event)) return true; } catch { /* 跳过不完整帧 */ }
+  }
+  return false;
+}
+
 /** 从上游的一条 JSON 里取出增量。非流式的整段响应也走这里。 */
 export function deltasOf(upstream: Upstream, event: string, payload: unknown): Delta[] {
   const body = asObj(payload);
+  const type = textOf(body.type) || event;
+  const error = responseError(body, event);
+  if (error) throw new UpstreamResponseError(error);
   const out: Delta[] = [];
   if (upstream === "openai-chat") {
     const choice = asObj(asArr(body.choices)[0]);
@@ -339,7 +367,6 @@ export function deltasOf(upstream: Upstream, event: string, payload: unknown): D
     return out;
   }
   if (upstream === "openai-responses") {
-    const type = textOf(body.type) || event;
     if (type === "response.output_text.delta") out.push({ kind: "text", text: textOf(body.delta) });
     const item = asObj(body.item);
     const outIdx = typeof body.output_index === "number" && Number.isInteger(body.output_index) ? body.output_index : undefined;
@@ -359,7 +386,7 @@ export function deltasOf(upstream: Upstream, event: string, payload: unknown): D
           if (text) out.push({ kind: "text", text });
         }
       }
-      out.push({ kind: "stop", reason: "end_turn" });
+      out.push({ kind: "stop", reason: body.status === "incomplete" ? "max_tokens" : "end_turn" });
       const usage = asObj(body.usage);
       if (Object.keys(usage).length) out.push({ kind: "usage", input: Number(usage.input_tokens) || 0, output: Number(usage.output_tokens) || 0 });
       return out;
@@ -373,7 +400,6 @@ export function deltasOf(upstream: Upstream, event: string, payload: unknown): D
     }
     return out.filter((delta) => delta.kind !== "text" || delta.text);
   }
-  const type = textOf(body.type) || event;
   if (type === "message_start") {
     const usage = asObj(asObj(body.message).usage);
     if (Object.keys(usage).length) out.push({ kind: "usage", input: Number(usage.input_tokens) || 0, output: Number(usage.output_tokens) || 0 });
@@ -406,7 +432,11 @@ class Emitter {
   private index = -1;
   private open: "text" | "tool" | null = null;
   private text = "";
-  private calls: { id: string; name: string; args: string }[] = [];
+  private calls: { id: string; itemId: string; name: string; args: string }[] = [];
+  readonly responseId: string;
+  private readonly textId = "msg_" + randomUUID().replace(/-/g, "");
+  private readonly responseOrder: ("text" | number)[] = [];
+  private sequence = 0;
   private usage = { input: 0, output: 0 };
   private stop = "end_turn";
   private currentId = "";
@@ -416,7 +446,10 @@ class Emitter {
   /** Responses 流式的 item.id → call_id（参数分片带的是 item_id）。 */
   private byItemId = new Map<string, string>();
 
-  constructor(private readonly client: Upstream, private readonly model: string) {}
+  constructor(private readonly client: Upstream, private readonly model: string) {
+    const prefix = client === "anthropic" ? "msg" : client === "openai-chat" ? "chatcmpl" : "resp";
+    this.responseId = prefix + "_" + randomUUID().replace(/-/g, "");
+  }
 
   push(delta: Delta): string {
     if (delta.kind === "usage") {
@@ -434,7 +467,7 @@ class Emitter {
       this.currentId = delta.id || `tool_${this.calls.length}`;
       // 上游给的 id 重复了（或都没给）：后来的换个不重名的，否则客户端下一轮带回的 tool_result 对不上
       if (this.calls.some((call) => call.id === this.currentId)) this.currentId = `${this.currentId}_${this.calls.length}`;
-      this.calls.push({ id: this.currentId, name: delta.name, args: "" });
+      this.calls.push({ id: this.currentId, itemId: "fc_" + randomUUID().replace(/-/g, ""), name: delta.name, args: "" });
       this.activeCallIndex = this.calls.length - 1;
       if (delta.index != null) this.byIndex.set(delta.index, this.currentId);
       if (delta.itemId) this.byItemId.set(delta.itemId, this.currentId);
@@ -466,6 +499,12 @@ class Emitter {
     return this.chatEnd();
   }
 
+  fail(message: string) {
+    if (this.client === "openai-responses") return this.responseEvent("error", { code: "server_error", message, param: null });
+    const error = clientError(this.client, message);
+    return this.client === "anthropic" ? this.sse("error", error) : `data: ${JSON.stringify(error)}\n\n`;
+  }
+
   readUsage() {
     return { input: this.usage.input, output: this.usage.output };
   }
@@ -479,18 +518,21 @@ class Emitter {
         try { input = JSON.parse(call.args || "{}"); } catch { input = {}; }
         content.push({ type: "tool_use", id: call.id, name: call.name, input });
       }
-      return { id: "msg_tokenpulse", type: "message", role: "assistant", model: this.model, stop_reason: this.calls.length ? "tool_use" : this.stop, content, usage: { input_tokens: this.usage.input, output_tokens: this.usage.output } };
+      return { id: this.responseId, type: "message", role: "assistant", model: this.model, stop_reason: this.stop === "max_tokens" ? "max_tokens" : this.calls.length ? "tool_use" : this.stop, content, usage: { input_tokens: this.usage.input, output_tokens: this.usage.output } };
     }
     if (this.client === "openai-chat") {
       const message: Obj = { role: "assistant", content: this.text || null };
       if (this.calls.length) message.tool_calls = this.calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.args || "{}" } }));
-      return { id: "chatcmpl_tokenpulse", object: "chat.completion", model: this.model, choices: [{ index: 0, message, finish_reason: this.calls.length ? "tool_calls" : this.stop === "max_tokens" ? "length" : "stop" }], usage: { prompt_tokens: this.usage.input, completion_tokens: this.usage.output, total_tokens: this.usage.input + this.usage.output } };
+      return { id: this.responseId, object: "chat.completion", model: this.model, choices: [{ index: 0, message, finish_reason: this.stop === "max_tokens" ? "length" : this.calls.length ? "tool_calls" : "stop" }], usage: { prompt_tokens: this.usage.input, completion_tokens: this.usage.output, total_tokens: this.usage.input + this.usage.output } };
     }
     if (this.client === "openai-responses") {
-      const output: Obj[] = [];
-      if (this.text) output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: this.text }] });
-      for (const call of this.calls) output.push({ type: "function_call", call_id: call.id, name: call.name, arguments: call.args || "{}" });
-      return { id: "resp_tokenpulse", object: "response", model: this.model, output, usage: { input_tokens: this.usage.input, output_tokens: this.usage.output } };
+      const status = this.stop === "max_tokens" ? "incomplete" : "completed";
+      const output = this.responseOrder.map((entry): Obj => {
+        if (entry === "text") return { id: this.textId, type: "message", role: "assistant", status, content: [{ type: "output_text", text: this.text, annotations: [] }] };
+        const call = this.calls[entry];
+        return { id: call.itemId, type: "function_call", status, call_id: call.id, name: call.name, arguments: call.args || "{}" };
+      });
+      return { id: this.responseId, object: "response", model: this.model, status, incomplete_details: status === "incomplete" ? { reason: "max_output_tokens" } : null, output, usage: { input_tokens: this.usage.input, output_tokens: this.usage.output, total_tokens: this.usage.input + this.usage.output } };
     }
     const parts: Obj[] = [];
     if (this.text) parts.push({ text: this.text });
@@ -507,10 +549,12 @@ class Emitter {
   }
 
   private anthropic(delta: Delta) {
+    // Chat/Responses 可交错输出多个工具参数；汇齐后按 Anthropic 的顺序块发送，避免关闭后继续写或串参。
+    if (delta.kind === "tool-start" || delta.kind === "tool-args") return "";
     let out = "";
     if (!this.started) {
       this.started = true;
-      out += this.sse("message_start", { type: "message_start", message: { id: "msg_tokenpulse", type: "message", role: "assistant", model: this.model, content: [], stop_reason: null, usage: { input_tokens: this.usage.input, output_tokens: 0 } } });
+      out += this.sse("message_start", { type: "message_start", message: { id: this.responseId, type: "message", role: "assistant", model: this.model, content: [], stop_reason: null, usage: { input_tokens: this.usage.input, output_tokens: 0 } } });
     }
     if (delta.kind === "text") {
       if (this.open !== "text") {
@@ -521,15 +565,6 @@ class Emitter {
       }
       out += this.sse("content_block_delta", { type: "content_block_delta", index: this.index, delta: { type: "text_delta", text: delta.text } });
     }
-    if (delta.kind === "tool-start") {
-      if (this.open) out += this.sse("content_block_stop", { type: "content_block_stop", index: this.index });
-      this.index += 1;
-      this.open = "tool";
-      out += this.sse("content_block_start", { type: "content_block_start", index: this.index, content_block: { type: "tool_use", id: this.currentId, name: delta.name, input: {} } });
-    }
-    if (delta.kind === "tool-args" && this.open === "tool") {
-      out += this.sse("content_block_delta", { type: "content_block_delta", index: this.index, delta: { type: "input_json_delta", partial_json: delta.args } });
-    }
     return out;
   }
 
@@ -537,36 +572,78 @@ class Emitter {
     if (!this.started) this.started = true;
     let out = this.open ? this.sse("content_block_stop", { type: "content_block_stop", index: Math.max(this.index, 0) }) : "";
     if (!this.open && this.index < 0) {
-      out += this.sse("message_start", { type: "message_start", message: { id: "msg_tokenpulse", type: "message", role: "assistant", model: this.model, content: [], usage: { input_tokens: this.usage.input, output_tokens: 0 } } });
+      out += this.sse("message_start", { type: "message_start", message: { id: this.responseId, type: "message", role: "assistant", model: this.model, content: [], usage: { input_tokens: this.usage.input, output_tokens: 0 } } });
     }
-    out += this.sse("message_delta", { type: "message_delta", delta: { stop_reason: this.calls.length ? "tool_use" : this.stop }, usage: { output_tokens: this.usage.output } });
+    for (const call of this.calls) {
+      this.index += 1;
+      out += this.sse("content_block_start", { type: "content_block_start", index: this.index, content_block: { type: "tool_use", id: call.id, name: call.name, input: {} } });
+      out += this.sse("content_block_delta", { type: "content_block_delta", index: this.index, delta: { type: "input_json_delta", partial_json: call.args || "{}" } });
+      out += this.sse("content_block_stop", { type: "content_block_stop", index: this.index });
+    }
+    out += this.sse("message_delta", { type: "message_delta", delta: { stop_reason: this.stop === "max_tokens" ? "max_tokens" : this.calls.length ? "tool_use" : this.stop }, usage: { output_tokens: this.usage.output } });
     out += this.sse("message_stop", { type: "message_stop" });
     return out;
   }
 
   private chat(delta: Delta) {
-    if (delta.kind === "text") return `data: ${JSON.stringify({ id: "chatcmpl_tokenpulse", object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { content: delta.text }, finish_reason: null }] })}\n\n`;
-    if (delta.kind === "tool-start") return `data: ${JSON.stringify({ id: "chatcmpl_tokenpulse", object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { tool_calls: [{ index: this.activeCallIndex, id: this.currentId, type: "function", function: { name: delta.name, arguments: "" } }] }, finish_reason: null }] })}\n\n`;
-    if (delta.kind === "tool-args") return `data: ${JSON.stringify({ id: "chatcmpl_tokenpulse", object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { tool_calls: [{ index: this.activeCallIndex, function: { arguments: delta.args } }] }, finish_reason: null }] })}\n\n`;
+    if (delta.kind === "text") return `data: ${JSON.stringify({ id: this.responseId, object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { content: delta.text }, finish_reason: null }] })}\n\n`;
+    if (delta.kind === "tool-start") return `data: ${JSON.stringify({ id: this.responseId, object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { tool_calls: [{ index: this.activeCallIndex, id: this.currentId, type: "function", function: { name: delta.name, arguments: "" } }] }, finish_reason: null }] })}\n\n`;
+    if (delta.kind === "tool-args") return `data: ${JSON.stringify({ id: this.responseId, object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { tool_calls: [{ index: this.activeCallIndex, function: { arguments: delta.args } }] }, finish_reason: null }] })}\n\n`;
     return "";
   }
 
   private chatEnd() {
-    return `data: ${JSON.stringify({ id: "chatcmpl_tokenpulse", object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: {}, finish_reason: this.calls.length ? "tool_calls" : this.stop === "max_tokens" ? "length" : "stop" }], usage: { prompt_tokens: this.usage.input, completion_tokens: this.usage.output } })}\n\ndata: [DONE]\n\n`;
+    return `data: ${JSON.stringify({ id: this.responseId, object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: {}, finish_reason: this.stop === "max_tokens" ? "length" : this.calls.length ? "tool_calls" : "stop" }], usage: { prompt_tokens: this.usage.input, completion_tokens: this.usage.output } })}\n\ndata: [DONE]\n\n`;
+  }
+
+  private responseEvent(type: string, fields: Obj) {
+    return this.sse(type, { type, sequence_number: this.sequence++, ...fields });
   }
 
   private responses(delta: Delta) {
+    let out = "";
     if (!this.started) {
       this.started = true;
+      out += this.responseEvent("response.created", { response: { ...this.json(), status: "in_progress", incomplete_details: null, output: [], usage: null } });
     }
-    if (delta.kind === "text") return this.sse("response.output_text.delta", { type: "response.output_text.delta", delta: delta.text });
-    if (delta.kind === "tool-start") return this.sse("response.output_item.added", { type: "response.output_item.added", item: { type: "function_call", call_id: this.currentId, name: delta.name, arguments: "" } });
-    if (delta.kind === "tool-args") return this.sse("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", delta: delta.args });
-    return "";
+    if (delta.kind === "text") {
+      let index = this.responseOrder.indexOf("text");
+      if (index < 0) {
+        index = this.responseOrder.length;
+        this.responseOrder.push("text");
+        out += this.responseEvent("response.output_item.added", { output_index: index, item: { id: this.textId, type: "message", role: "assistant", status: "in_progress", content: [] } });
+        out += this.responseEvent("response.content_part.added", { item_id: this.textId, output_index: index, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      }
+      out += this.responseEvent("response.output_text.delta", { item_id: this.textId, output_index: index, content_index: 0, delta: delta.text });
+    }
+    if (delta.kind === "tool-start") {
+      const call = this.calls[this.activeCallIndex];
+      const index = this.responseOrder.length;
+      this.responseOrder.push(this.activeCallIndex);
+      out += this.responseEvent("response.output_item.added", { output_index: index, item: { id: call.itemId, type: "function_call", status: "in_progress", call_id: call.id, name: call.name, arguments: "" } });
+    }
+    if (delta.kind === "tool-args") {
+      const call = this.calls[this.activeCallIndex];
+      if (call) out += this.responseEvent("response.function_call_arguments.delta", { item_id: call.itemId, output_index: this.responseOrder.indexOf(this.activeCallIndex), delta: delta.args });
+    }
+    return out;
   }
 
   private responsesEnd() {
-    return this.sse("response.completed", { type: "response.completed", response: this.json() });
+    const response = this.json();
+    let out = "";
+    if (!this.started) out += this.responseEvent("response.created", { response: { ...response, status: "in_progress", output: [], usage: null } });
+    for (const [index, item] of (response.output as Obj[]).entries()) {
+      if (item.type === "function_call") {
+        out += this.responseEvent("response.function_call_arguments.done", { item_id: item.id, output_index: index, arguments: item.arguments });
+      } else {
+        const part = (item.content as Obj[])[0];
+        out += this.responseEvent("response.output_text.done", { item_id: item.id, output_index: index, content_index: 0, text: part.text });
+        out += this.responseEvent("response.content_part.done", { item_id: item.id, output_index: index, content_index: 0, part });
+      }
+      out += this.responseEvent("response.output_item.done", { output_index: index, item });
+    }
+    return out + this.responseEvent(this.stop === "max_tokens" ? "response.incomplete" : "response.completed", { response });
   }
 }
 
@@ -611,6 +688,13 @@ export class StreamBridge {
     }
     return out + this.emitter.end();
   }
+
+  fail(message: string) {
+    return this.emitter.fail(message);
+  }
+
+  /** 客户端实际收到的响应 ID，用于关联转发测速与 CLI 用量记录。 */
+  get responseId() { return this.emitter.responseId; }
 
   usage() {
     return this.emitter.readUsage();

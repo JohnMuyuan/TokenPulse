@@ -956,7 +956,7 @@ function pendingGrokPool(seen: Set<string>, query: RequestQuery): RequestRecord[
 function withRoute(record: RequestRecord): RequestRecord | null {
   if (record.kind === "cc-switch" || record.kind === "antigravity" || !record.responseId) return null;
   const hit = routeReturned(record.responseId, record.at);
-  return hit ? { ...record, proxy: { ...(hit.requested ? { requested: hit.requested } : {}), returned: hit.returned, ...(hit.declared ? { declared: hit.declared } : {}), via: "tokenpulse" }, ...(hit.timing ? { timing: hit.timing } : {}) } : null;
+  return hit ? { ...record, ...(hit.returned ? { proxy: { ...(hit.requested ? { requested: hit.requested } : {}), returned: hit.returned, ...(hit.declared ? { declared: hit.declared } : {}), via: "tokenpulse" as const } } : {}), ...(hit.timing ? { timing: hit.timing } : {}) } : null;
 }
 
 export function queryRequests(query: RequestQuery): RequestPage {
