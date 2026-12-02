@@ -524,10 +524,80 @@ try {
     assert.ok(Math.abs(aggSmallPro - (10 * 2 + 1 * 12)) < 1e-6, `500 条 20K 小请求汇总不误触 >200K 档（${aggSmallPro}）`);
     pass('Gemini 4 per-model pricing and >200K tiered long-context pricing (without false triggers on aggregated buckets)');
   }
+
+  // 13. 家庭组归因准确性回归：>6h 长离线缺口按费用剥离（真离线独享不误扣）、零请求边界区（含采样后 3 分钟请求）不倒扣给本机、轻度并发整窗校准
+  {
+    const aRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-agy-attr-'));
+    const prevDir = process.env.TOKENPULSE_DATA_DIR;
+    process.env.TOKENPULSE_DATA_DIR = aRoot;
+    try {
+      const aNow = Date.UTC(2026, 11, 2, 12, 0, 0);
+      const w1Reset = aNow - 14 * 24 * H;
+      const w2Reset = aNow - 7 * 24 * H;
+      const w3Reset = aNow + 5 * 24 * H;
+      const w3Start = w3Reset - 7 * 24 * H;
+      const mkHist = (at, five, fReset, wk, wRes) => ({ at, groups: [{ key: KEY, used: five, resetAt: iso(fReset), weekUsed: wk, weekResetAt: iso(wRes) }] });
+      const mkG = (at, cost) => ({ at, model: 'gemini-4-neon', effort: 'high', tokens: Math.round(cost * 2e6), input: Math.round(cost * 1.98e6), output: Math.round(cost * 2e4), cacheRead: Math.round(cost * 1.8e6), cacheWrite: 0, reasoning: 0, costUsd: cost, calls: 5, requests: 5, source: 'Antigravity', kind: 'antigravity' });
+      const aHist = [];
+      const aRows = [];
+      // 前两周干净独享样本（满周 = $2,000）
+      for (const wRes of [w1Reset, w2Reset]) {
+        for (let i = 0; i < 4; i++) {
+          const s = wRes - (5 - i) * 24 * H;
+          aHist.push(mkHist(s, 0, s + 5 * H, i * 5, wRes));
+          aHist.push(mkHist(s + 2 * H, 20, s + 5 * H, (i + 1) * 5, wRes));
+          aRows.push(mkG(s + H, 100)); // $100 / 5% = $2,000
+        }
+      }
+      // 本周：
+      // (a) 0 -> 1.0%：本机 + 家庭轻度并发（本机花 $10 ≈ 0.5%，家人同时用 0.5%）
+      // (b) 1.0 -> 1.6%（本机 0 请求，采样后 3 分钟本机才发请求 → 不可能逆时导致已观测涨幅，必须归 offPoints）
+      // (c) 1.6 -> 6.0%（9 小时过夜缺口 +4.4%，本机仅有 $0.70 ≈ 0.035% 请求 → 绝不能把 +4.4% 倒扣给本机）
+      // (d) 6.0 -> 10.0%（本机离线真花了 $80 ≈ 4.0%，耗时 7 小时缺口 → 应完整保留给本机不被误扣）
+      const t0 = w3Start + 2 * H;
+      aHist.push(mkHist(t0, 0, t0 + 5 * H, 0, w3Reset));
+      aHist.push(mkHist(t0 + 20 * 60_000, 4, t0 + 5 * H, 1.0, w3Reset));
+      aRows.push(mkG(t0 + 10 * 60_000, 10)); // 0.5%
+      // 区间 (t0+20m, t0+40m] 内 0 请求，但 t0+43m 有请求（3 分钟后）
+      aHist.push(mkHist(t0 + 40 * 60_000, 6.4, t0 + 5 * H, 1.6, w3Reset));
+      aRows.push(mkG(t0 + 43 * 60_000, 1)); // 0.05%
+      aHist.push(mkHist(t0 + 50 * 60_000, 6.6, t0 + 5 * H, 1.65, w3Reset));
+      // 9 小时过夜缺口：1.65 -> 6.05 (+4.4%)，本机只花 $0.70
+      const tGap1 = t0 + 50 * 60_000 + 9 * H;
+      aRows.push(mkG(t0 + 50 * 60_000 + 30 * 60_000, 0.7));
+      aHist.push(mkHist(tGap1, 18, tGap1 + 5 * H, 6.05, w3Reset));
+      // 7 小时离线真独享缺口：6.05 -> 10.05 (+4.0%)，本机真花 $80
+      const tGap2 = tGap1 + 7 * H;
+      aRows.push(mkG(tGap1 + 2 * H, 80));
+      aHist.push(mkHist(tGap2, 16, tGap2 + 5 * H, 10.05, w3Reset));
+
+      fs.writeFileSync(path.join(aRoot, 'antigravity-quota.json'), JSON.stringify({
+        last: { at: tGap2, ok: true, plan: 'Ultra', groups: [{ key: KEY, title: 'Gemini Models', models: ['Gemini 4 Neon'], used: 16, resetAt: iso(tGap2 + 5 * H), week: { used: 10.05, resetAt: iso(w3Reset) } }] },
+        history: aHist,
+        notified: {},
+      }));
+      const qA = new mod.AntigravityQuota({ now: () => tGap2 + 60_000, fetcher: async () => null });
+      qA.recentRows = () => aRows;
+      // 本机总花 $10 + $1 + $0.70 + $80 = $91.70，满周 $2,000 → 真实本机占比约 4.6%，家庭组约 5.5%
+      const wkFam = qA.buildInsight(tGap2 + 60_000, 'antigravity', undefined, aRows, { mode: 'family', familyShared: true, familyPeers: [] }).groups[0].week;
+      assert.ok(wkFam.shared.offPoints >= 0.5, `采样 3 分钟后的请求不再掩盖零请求外部区间（offPoints=${wkFam.shared.offPoints}）`);
+      assert.ok(wkFam.shared.coUsedPoints >= 4.0, `9 小时过夜缺口中的家庭消耗被准确剥离（coUsedPoints=${wkFam.shared.coUsedPoints}）`);
+      assert.ok(wkFam.shared.localUsedPct >= 4.2 && wkFam.shared.localUsedPct <= 5.2, `本机占比收敛到真实 ~4.6% 且离线独享 $80 未被误扣（实际 ${wkFam.shared.localUsedPct}%）`);
+      assert.ok(wkFam.shared.externalUsedPct >= 4.9 && wkFam.shared.externalUsedPct <= 5.9, `家庭组占比收敛到真实 ~5.5%（实际 ${wkFam.shared.externalUsedPct}%）`);
+      // solo 模式不受家庭组校准影响
+      const wkSolo = qA.buildInsight(tGap2 + 60_000, 'antigravity', undefined, aRows, { mode: 'solo', familyShared: false, familyPeers: [] }).groups[0].week;
+      assert.equal(wkSolo.shared.externalUsedPct, 0);
+      assert.equal(wkSolo.shared.localUsedPct, 10.1);
+      pass('family attribution strips overnight gap excess, post-sample zero-request intervals, and mild co-usage without harming offline solo spend');
+    } finally {
+      process.env.TOKENPULSE_DATA_DIR = prevDir;
+      try { fs.rmSync(aRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
 } finally {
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ }
 }
-console.log(`\n${checks}/12 antigravity capacity & family-group checks`);
+console.log(`\n${checks}/13 antigravity capacity & family-group checks`);
