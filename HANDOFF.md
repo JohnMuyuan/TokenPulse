@@ -1,6 +1,39 @@
-# 当前接手入口 · `v0.4.11`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.12`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.11` · 2026-12-01 · 修复接入 `pi` 的模型无法识图与本地路由跨协议图片转换
+## 最新已发布版本 · `v0.4.12` · 2026-12-02 · 修复 Antigravity 家庭组过夜缺口、边界区间与轻度并发归因偏高
+
+- **Git 与发布**。[TokenPulse v0.4.12](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.12) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `465833484`，发布时间 `2026-12-02T04:59:45Z`）。发布提交 `a10301b40b2701e03d19cf69727492c1a7229ec8`（已 rebase 至远端自动知识库提交 `2eb7921` `2026.12.01` 之上）与签注标签 `v0.4.12`（`9d764f063a0f88b89e407f36a8af5ca20546beac`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前差异扫描 `COMMIT_SECRET_HITS=0`。
+- **起因与根因核查**：用户询问 Antigravity 家庭组周归因（本机约 `8.7%` vs 家庭组/他端约 `15.9%`）是否准确。只读读取本机历史采样与请求记录交叉核验确认：当前窗口实际本机等效费用与实测满额基准比值仅约 `2.8%`，原算法高估本机约 `+5.8` 个百分点，源于三处叠加缺陷：
+  1. **>6 小时过夜/长离线缺口整段算给本机**：`analyzeSegmentIntervals()` 将超过 `6h` 且夹有少量本机请求的采样间隔整段丢进 `uncertainIntervals`，随后 `buildWindowInsight()` 用 `localUsedPct = used - externalUsedPct` 倒减，导致该 9.2h 过夜缺口内 `+4.4%` 外部涨幅（本机仅 `$0.69`）全部算在本机头上。
+  2. **零请求边界区间误归本机**：采样后容忍窗口过宽（±5 分钟），使采样后 2–5 分钟发出的本机请求掩盖该零请求区间的真实外部涨幅；落入 `uncertainIntervals` 且未被上一段本机区间吸附的零请求边界区间同样在倒减时算给本机（合计 `+1.4%`）。
+  3. **家庭组轻度并发滑入本机**：单区间隐含满额尚未跌破并发阈值的小幅叠加外部消耗，在多个区间累积后使本机归因偏高于整窗费用占比。
+- **发布内容**：
+  1. **修复 Antigravity 家庭组三项归因偏差**（[antigravity-quota.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/antigravity-quota.ts)）：
+     - 新增 `NEAR_AFTER_MS = 60_000`，将采样时刻之后的时钟容忍窗口从 5 分钟收紧为 1 分钟，避免后续请求掩盖已发生的外部涨幅。
+     - 丰富 `UncertainIntervalSample`（保留 `points` 兼容 `timeline()`，新增 `deltaPct`、`tokens`、`costUsd`、`effectiveCostUsd`、`kind: "gap" | "near"`）。
+     - 对 `kind === "gap"`（>6h 含本机请求缺口）：继续不污染 `capacityHistory` / `soloRefFullCost`；在 `buildWindowInsight()` 中当存在独享基准 `soloRefFullCost > 0`、隐含满额低于 `0.85 × soloRefFullCost` 且外部超额 `deltaPct - expectedLocalPct >= 0.15` 时，仅把外部超额部分剥离进 `coUsedPoints` / `coUsedIntervals`，真正离线独享的大额本机消耗仍完整保留给本机。
+     - 对 `kind === "near"`（区间内零本机请求且未被上一段吸附）：当窗口已有实测外部消耗或与外部提示重叠时，将 `deltaPct` 计入 `extraOffPoints` / `extraOffIntervals`，不再倒扣给本机。
+     - 家庭组整窗费用一致性校准：仅在当前窗口未结束、非 `solo` 模式、已确认家庭组、存在实测满额基准（`intervals >= 2`）且窗口内已直接观测到外部消耗（`rawOffPoints + rawCoUsedPoints >= 1`）时，若逐区间统计的本机占比仍高于 `costImpliedLocalPct × 1.25` 且差值 `>= 0.5` 个百分点，将漏网的轻度并发涨幅并入 `rawCoUsedPoints`。
+  2. **测试与知识库同步适配**（[test-antigravity-capacity.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-antigravity-capacity.cjs)、[test-features.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-features.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：
+     - `test-antigravity-capacity.cjs` 新增第 13 项综合回归（覆盖 >6h 过夜缺口剥离、>6h 离线独享保留、采样后 3 分钟零请求外部区间、家庭组轻度并发整窗校准及 `solo` 模式豁免）。
+     - 适配远端 `2026.12.01` 自动知识库提交 `2eb7921`：同步 `test-features.cjs` 中 `gpt-5.6-sol` 恢复的标准输出价（`$30`）并将硬编码未来版本测试夹具从 `2026.12.01..04` 改为 `2099.12.01..04`，消除日历到期误报。
+     - 补充 `0.4.12` 中英文更新说明。
+- **验证结果（rebase 至 `2eb7921` 并升版 `0.4.12` 后全量通过）**：
+  - `npm test` 退出 `0`（`tsc` + **80/80** Node 套件，含 `test-antigravity-capacity.cjs` **13/13**、`test-antigravity-timeline.cjs` **7/7**、`test-antigravity-accounts.cjs` **10/10**、`test-audit-antigravity.cjs` **7/7**、`test-audit-frontend.cjs` **9/9**、`test-features.cjs` **46/46** 英文零漏翻、`test-memory-optimizations.cjs` **5/5**）。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-antigravity-ui.cjs`（**8/8**）与 `test-intro-ui.cjs`（**3/3**）均一次通过退出 `0`。
+  - 本机只读实测对照（未写入任何用户数据，指标已脱敏）：Gemini 周窗口（总用 `25.4%`、满额基准 `$2,053.60`、本机费用 `$59.50`）归因由修复前虚高 `+5.82%` 校准为**本机 `2.9%` / 家庭组·他端 `22.5%`**（费用占比交叉核验 `2.90%`，差 `0.00%`）；Gemini 5h 窗口（总用 `8.2%`、满额基准 `$437.38`、本机费用 `$6.83`）校准为**本机 `1.6%` / 家庭组·他端 `6.6%`**（交叉核验 `1.56%`，差 `0.04%`）；Claude/GPT 周窗口 `100%` 保持本机 `0%` / 外部 `100%`。
+  - 未执行项：`npm run test:ui` 其余无关子页脚本、`npm run test:update` 以及在用户已安装正式版软件上覆盖安装实测。
+- **Windows 构建与线上资产校验**：`npm run dist`（图标 + `tsc` + `electron-builder --publish never`）退出 `0`，`dist/win-unpacked/TokenPulse.exe` 产品版本为 `0.4.12.0`（FileVersion `0.4.12`）；`app.asar` 头部核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.12`、`ASAR_KB_VERSION=2026.12.01`、`ASAR_AGY_FIX=true`、`ASAR_INTRO_0412=true`；`dist/latest.yml`（352 B）SHA512 与字节数同 `TokenPulse-0.4.12-Setup.exe` 完全一致（`YML_VERSION=0.4.12`、`YML_SHA512_MATCH=true`、`YML_SIZE_MATCH=true`）。发布说明在 [release-0.4.12.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.12.md)。4 项附件均已上传至 Release `465833484`（远端 `state: uploaded`，字节数与 SHA256 同本地逐字节一致）：
+  - `dist/latest.yml`：`352` B，SHA256 `636e98d0a49d0a7eb0e37f18fa9abe9ce02eda94b04c175ede04d6ee83b43762`
+  - `dist/TokenPulse-0.4.12-Setup.exe`：`113,049,785` B，SHA256 `8f6b636e1f11a25d169161f9dc5b339e693d8fbc5c68ff5fced0205edac6db86`
+  - `dist/TokenPulse-0.4.12-Setup.exe.blockmap`：`120,143` B，SHA256 `7ef386bca2dffed5b589066763758cf67faadaf649e31189e3545856f8a8f21b`
+  - `dist/TokenPulse-0.4.12-Portable.exe`：`112,792,630` B，SHA256 `06b1390ba6fe2829179cd171bdcf139b8bc85953fb4224d35d9b72e65e669b0a`
+- **占用与收尾**：打包与发布后本仓库关联进程 `REPO_PROCS=0`；`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}`、4 项 `v0.4.12` 发行产物及 4 项 `build/` 核心产物共 10 项非破坏性独占打开（`FileShare.None`）检查 `LOCKED_COUNT=0`，全部句柄已在 `finally` 立即关闭；终端停在项目根目录。
+- **已知限制**：当家庭组池子尚无实测满额基准（干净参考区间 `< 2`）或当前窗口内尚未直接观测到外部消耗（`rawOffPoints + rawCoUsedPoints < 1`）时，整窗费用一致性校准保持保守不触发，以免将用户自身模型权重变动或纯独享消耗误算为他端。
+
+---
+
+## 历史已发布版本 · `v0.4.11` · 2026-12-01 · 修复接入 `pi` 的模型无法识图与本地路由跨协议图片转换
 
 - **Git 与发布**。[TokenPulse v0.4.11](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.11) 已正式公开（`draft: false`、`prerelease: false`、`Latest`，Release ID `465081379`，发布时间 `2026-12-01T16:48:54Z`）。发布提交 `00e82cc534ba66f4de87f714717c2d21b43e3a51` 与签注标签 `v0.4.11`（`6ce8fdcaf47886384671d9d08347766e16ba32f0`）已 `git push --atomic` 至 `origin/main`；`package.json`、`package-lock.json`、`renderer/intro.js` 更新说明与 `renderer/i18n.js` 英文翻译均已同步。本 HANDOFF 收尾另有一条 docs 提交；原有未跟踪目录 `clawd-pet-extracted/` 保持未动；提交前暂存差异扫描 `CACHED_SECRET_HITS=0`。
 - **起因与根因**：用户定位到 `v0.4.10` 的 `writePi()` 写入 `~/.pi/agent/models.json` 时把 `input` 硬编码为 `["text"]`，导致通过 TokenPulse 接入 `pi` 的模型无法识图且无 UI 开关可配；同时排查发现本地路由跨协议转换模块 `agent-convert.ts` 在 OpenAI Chat / Anthropic / OpenAI Responses 互转时只抽取文本块，也会丢弃图片输入与工具返回的图片。
