@@ -1811,7 +1811,7 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     const nativeSrc = input.buildNativeHelperSource();
     assert.ok(nativeSrc.includes('ProcessPriorityClass.AboveNormal'), '原生辅助进程提升至 AboveNormal 优先级');
     assert.ok(nativeSrc.includes('RegisterRawInputDevices') && nativeSrc.includes('RIDEV_INPUTSINK'), '原生辅助进程启用硬件级 Raw Input 监听');
-    assert.ok(nativeSrc.includes('SetWinEventHook') && nativeSrc.includes('SetWindowPos'), '原生辅助进程启用前景事件与 Win32 强制置顶保活');
+    assert.ok(nativeSrc.includes('SetWinEventHook') && nativeSrc.includes('SetWindowPos') && nativeSrc.includes('SWP_ASYNCWINDOWPOS'), '原生辅助进程启用前景事件与异步 Win32 强制置顶保活');
 
     // 3. 极简键鼠桌面状态机：右移=右移、按键飘字、密码框捂眼清空并屏蔽飘字、Clawd 珊瑚橙小钳子识别
     require('../renderer/pet-desk.js');

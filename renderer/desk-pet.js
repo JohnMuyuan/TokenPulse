@@ -822,12 +822,15 @@
     cursorAt = Date.now();
     if (capTimer && capFps < petFps) retuneFrameCap();
     // 点击穿透时收不到 mousemove（主进程不再用 forward 的全局鼠标钩子）：用主进程轮询到的窗口内坐标判断鼠标在不在宠物身上。
-    // 光标已经出了窗口范围（cx 为空）而还挂着 hover：漏掉的 mouseleave，补上
-    if (rel.cx != null) lastCursorIn = { x: rel.cx, y: rel.cy };
-    else lastCursorIn = null;
-    if (!dragging && !press) {
-      if (rel.cx != null) setHover(hitAt(rel.cx, rel.cy));
-      else if (hovering) setHover(false);
+    // 光标已经出了窗口范围（cx 为空）而还挂着 hover：漏掉的 mouseleave，补上；
+    // Raw Input 相对位移事件（raw: true）不含窗口内坐标，绝不能拿来清除 hover / 切回点击穿透！
+    if (rel.raw !== true) {
+      if (rel.cx != null) lastCursorIn = { x: rel.cx, y: rel.cy };
+      else lastCursorIn = null;
+      if (!dragging && !press) {
+        if (rel.cx != null) setHover(hitAt(rel.cx, rel.cy));
+        else if (hovering) setHover(false);
+      }
     }
     if (!ctl) return;
     // 鼠标位置是按屏幕算的：宠物贴左边时左右翻着、倒挂时上下左右都反着，眼睛要反过来看
