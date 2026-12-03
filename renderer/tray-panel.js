@@ -54,16 +54,27 @@
    * 一条额度：名字、细进度条、已用百分比、什么时候重置。
    * 进度条上那根小竖线是「时间走到哪了」：填充超过它，就是用得比时间走得快。用到 85% 变橙，满了变红。
    */
-  function bar(kind, label, window, now) {
+  function bar(kind, label, window, now, fresh = true) {
     if (!window) return null;
     const used = Math.max(0, Math.min(100, window.used));
+    const hasProj = fresh && used < 100 && window.projected != null && Number.isFinite(window.projected) && window.projected > used + 0.5;
     const track = svg('svg', { class: 'tp-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
     track.append(svg('rect', { class: 'track', x: 0, y: 1, width: 100, height: 4, rx: 2 }));
+    if (hasProj) {
+      const projW = Math.max(used, Math.min(100, window.projected));
+      const projTone = used >= 100 ? 'full' : (window.runsOut || used >= 85 ? 'hot' : kind);
+      track.append(svg('rect', { class: `proj ${projTone}`, x: 0, y: 1, width: projW.toFixed(2), height: 4, rx: 2 }));
+      track.append(svg('rect', { class: `proj-cap ${projTone}`, x: Math.max(0, Math.min(98.8, projW - 1.2)).toFixed(2), y: 1, width: 1.2, height: 4, rx: 0.6 }));
+    }
     if (used > 0) track.append(svg('rect', { class: `fill ${kind}` + (used >= 100 ? ' full' : used >= 85 ? ' hot' : ''), x: 0, y: 1, width: Math.max(1.5, used).toFixed(2), height: 4, rx: 2 }));
     if (window.pace >= 0 && window.pace < 100) track.append(svg('rect', { class: 'pace', x: Math.max(0, Math.min(99.2, window.pace - .4)).toFixed(2), y: 0, width: .8, height: 6 }));
     const reset = until(window.resetAt, now);
     const ahead = window.pace >= 0 && used > window.pace + 3;
-    return el('div', { class: 'tp-line', 'data-window': kind, title: window.pace >= 0 ? L(`已用 ${Math.round(used)}%，时间过了 ${Math.round(window.pace)}%${ahead ? '：用得比时间走得快' : ''}`, `${Math.round(used)}% used, ${Math.round(window.pace)}% of the time gone${ahead ? ': using faster than time passes' : ''}`) : null }, [
+    const projNote = hasProj ? L(`，重置时预计 ${Math.round(window.projected)}%`, `, ${Math.round(window.projected)}% projected at reset`) : '';
+    const tip = window.pace >= 0
+      ? L(`已用 ${Math.round(used)}%，时间过了 ${Math.round(window.pace)}%${ahead ? '：用得比时间走得快' : ''}`, `${Math.round(used)}% used, ${Math.round(window.pace)}% of the time gone${ahead ? ': using faster than time passes' : ''}`) + projNote
+      : (hasProj ? L(`已用 ${Math.round(used)}%${projNote}`, `${Math.round(used)}% used${projNote}`) : null);
+    return el('div', { class: 'tp-line', 'data-window': kind, title: tip }, [
       el('span', { class: 'tp-label', text: label }),
       track,
       el('b', { text: `${Math.round(used)}%`, translate: 'no' }),
@@ -88,10 +99,10 @@
     const body = pools
       ? pools.map(pool => el('div', { class: 'tp-pool', 'data-pool': pool.id }, [
           el('div', { class: 'tp-pool-head', text: pool.label, translate: 'no' }),
-          bar('five', '5 小时', pool.five, now),
-          bar('week', '周', pool.week, now),
+          bar('five', '5 小时', pool.five, now, !stale),
+          bar('week', '周', pool.week, now, !stale),
         ]))
-      : [bar('five', '5 小时', five, now), bar('week', '周', week, now)];
+      : [bar('five', '5 小时', five, now, !stale), bar('week', '周', week, now, !stale)];
     return el('section', { class: 'tp-card' + (stale ? ' stale' : ''), role: 'listitem', 'data-kind': account.kind }, [
       el('div', { class: 'tp-name' }, [avatar(account.kind), el('b', { text: account.name || NAMES[account.kind] || account.kind, title: account.name, translate: 'no' }), account.plan ? el('span', { class: 'tp-plan', text: account.plan, translate: 'no' }) : null]),
       ...body,

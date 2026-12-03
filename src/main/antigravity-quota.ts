@@ -3198,10 +3198,13 @@ function buildPetWindow(
   kind: "five" | "week",
   now: number,
   prefs: PressurePrefs,
+  projectedRaw?: number,
+  ratePerHRaw?: number,
 ): PetQuotaWindow {
   const expired = resetAt != null && resetAt <= now;
   const used = expired ? 0 : clampPct(rawUsed);
   const effEta = expired ? undefined : etaAt;
+  const hasProj = !expired && projectedRaw != null && Number.isFinite(projectedRaw) && (ratePerHRaw == null || ratePerHRaw > 0);
   const spanMs = kind === "five" ? FIVE_MS : WEEK_MS;
   const endAt = endAtRaw ?? resetAt;
   const startAt = startAtRaw ?? (endAt != null ? endAt - spanMs : undefined);
@@ -3210,6 +3213,8 @@ function buildPetWindow(
     used,
     ...(resetAt != null ? { resetAt } : {}),
     ...(effEta != null ? { etaAt: effEta } : {}),
+    ...(hasProj ? { projectedAtReset: Math.max(0, Math.min(200, projectedRaw!)) } : {}),
+    ...(ratePerHRaw != null && Number.isFinite(ratePerHRaw) ? { ratePerH: ratePerHRaw } : {}),
     ...(startAt != null && endAt != null && endAt > startAt
       ? {
           elapsedH: Math.max(0, Math.min(now, endAt) - startAt) / HOUR,
@@ -3254,6 +3259,8 @@ function slotToPetAccount(
       "five",
       now,
       prefs,
+      ig?.five?.projected ?? undefined,
+      ig?.five?.ratePerHour ?? undefined,
     );
     const weekWin = group.week
       ? buildPetWindow(
@@ -3265,6 +3272,8 @@ function slotToPetAccount(
           "week",
           now,
           prefs,
+          ig?.week?.projected ?? undefined,
+          ig?.week?.ratePerHour ?? undefined,
         )
       : null;
     const poolId = quotaPoolId(group.models, group.title) || group.key;

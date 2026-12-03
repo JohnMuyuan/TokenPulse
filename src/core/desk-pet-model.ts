@@ -96,7 +96,7 @@ export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPe
 
 type Account = Snapshot["accounts"][number];
 export type PetAccountKind = Account["kind"] | "antigravity";
-export type PetQuotaWindow = Pick<WindowReport, "used" | "resetAt" | "etaAt" | "pressure" | "elapsedH" | "leftH">;
+export type PetQuotaWindow = Pick<WindowReport, "used" | "resetAt" | "etaAt" | "pressure" | "elapsedH" | "leftH" | "projectedAtReset" | "ratePerH">;
 export type PetQuotaPool = {
   /** 额度池标识（如 pool:gemini、pool:3p）。 */
   id: string;

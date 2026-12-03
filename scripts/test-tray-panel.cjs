@@ -55,6 +55,36 @@ assert.deepEqual(agyCard.pools?.map(p => [p.id, p.label, p.five?.used, p.week?.u
   ['pool:gemini', 'Gemini', 15, 12],
   ['pool:3p', 'Claude', 72, 45],
 ], '托盘面板保留 Antigravity 各独立额度池的 5h 与周窗口');
+// 预计消耗字段提取与边界过滤（仅上升且未满时输出 projected，最高封顶 200）
+const projData = trayPanelData({
+  totals: { today: { tokens: 0, costUsd: 0 } },
+  accounts: [{
+    kind: 'claude', plan: 'max', lastCheckedAt: now - 1000,
+    five: { used: 38, resetAt: now + 3600000, projectedAtReset: 74.24, ratePerH: 6, pressure: 'none' },
+    week: { used: 55, resetAt: now + 86400000, projectedAtReset: 245, ratePerH: 10, pressure: 'high' },
+  }, {
+    kind: 'chatgpt', plan: 'plus', lastCheckedAt: now - 1000,
+    five: { used: 45, resetAt: now + 3600000, projectedAtReset: 45, ratePerH: 0, pressure: 'none' },
+    week: { used: 100, resetAt: now + 86400000, projectedAtReset: 130, ratePerH: 5, pressure: 'high' },
+  }],
+}, 'light', a => a.kind);
+assert.equal(projData.accounts[0].five.projected, 74.2);
+assert.equal(projData.accounts[0].week.projected, 200);
+assert.equal('projected' in projData.accounts[1].five, false, '无新增趋势时不带 projected');
+assert.equal('projected' in projData.accounts[1].week, false, '已满 100% 时不带 projected');
+
+// Antigravity 携带 insight 预测时透传 projectedAtReset 到托盘窗口
+const agyInsightProj = agyQuotaAccounts({
+  installed: true, running: true, loading: false, history: [], registeredCount: 1, multiAccount: false,
+  accounts: [{
+    id: 'antigravity:a1', displayName: '主号', accountHint: '', inLocal: true, cloudAuth: true, usable: true, autoRenew: true, waitLocal: false, needsLogin: false, shareMode: 'auto', familyShared: false, familyPeers: [], loading: false, history: [],
+    last: { at: now - 1000, ok: true, tier: 'Ultra', groups: [{ key: 'claude', title: 'Claude', models: ['claude'], used: 40, remaining: 60, resetAt: new Date(now + 2 * 3600e3).toISOString(), week: { used: 58, remaining: 42, resetAt: new Date(now + 3 * 86400e3).toISOString() } }] },
+    insight: { groups: [{ key: 'claude', title: 'Claude', models: ['claude'], five: { used: 40, ratePerHour: 12, projected: 86, etaAt: null }, week: { used: 58, ratePerHour: 0.7, projected: 105, etaAt: now + 2 * 86400e3 } }] },
+  }],
+}, now, { week: 'default', five: 'relaxed' });
+const agyProjTray = trayPanelData(null, 'dark', a => a.kind, [], agyInsightProj);
+assert.equal(agyProjTray.accounts[0].five.projected, 86);
+assert.equal(agyProjTray.accounts[0].week.projected, 105);
 console.log('PASS tray panel: data picked from the snapshot, clamped, accounts without quota skipped, background accounts marked, Antigravity multi-account merged');
 
 const size = { width: 340, height: 400 }, work = { x: 0, y: 0, width: 1920, height: 1040 };
