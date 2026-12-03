@@ -751,7 +751,24 @@ body[data-page="overview"] .subtitle { display: none; }
 
 .track { position: relative; height: 4px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
 :root[data-theme=dark] .track { background: var(--tile-neutral); }
+.track-proj {
+  position: absolute; inset: 0 auto 0 0; height: 100%; border-radius: 99px;
+  --proj-hue: var(--accent);
+  background: color-mix(in oklab, var(--proj-hue) 32%, transparent);
+  transform-origin: left center; pointer-events: none;
+}
+:root[data-theme=dark] .track-proj { background: color-mix(in oklab, var(--proj-hue) 34%, transparent); }
+.track-proj::after {
+  content: ""; position: absolute; inset: 0 0 0 auto; width: 2px; border-radius: 99px;
+  background: color-mix(in oklab, var(--proj-hue) 74%, transparent);
+}
+.window-track .track-proj::after { width: 2.5px; }
+.track-proj.five { --proj-hue: var(--card-accent, var(--ring-five)); }
+.track-proj.week { --proj-hue: var(--ring-week); }
+.track-proj.warning { --proj-hue: var(--warn); }
+.track-proj.critical { --proj-hue: var(--danger); }
 .track-fill {
+  position: relative; z-index: 1;
   display: block; height: 100%; border-radius: 99px;
   background: var(--accent);
   transform-origin: left center;
@@ -977,6 +994,20 @@ td.n { font-variant-numeric: tabular-nums; }
 .quota-trend .trend-line { fill: none; stroke: var(--accent); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
 .quota-trend .trend-area { fill: var(--accent); opacity: .1; }
 .quota-trend .trend-dot { fill: var(--surface); stroke: var(--accent); stroke-width: 2.4; }
+.quota-trend .trend-now { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 2 3; pointer-events: none; }
+.quota-trend .trend-proj-area { fill: var(--accent); opacity: .045; pointer-events: none; }
+.quota-trend .trend-proj-area.warning { fill: var(--warn); opacity: .065; }
+.quota-trend .trend-proj { fill: none; stroke: var(--accent); stroke-opacity: .42; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 5 5; pointer-events: none; }
+.quota-trend .trend-proj.warning { stroke: var(--warn); stroke-opacity: .52; }
+.quota-trend .trend-proj-flat { fill: none; stroke: var(--accent); stroke-opacity: .28; stroke-width: 1.8; stroke-dasharray: 3 4; pointer-events: none; }
+.quota-trend .trend-proj-flat.warning { stroke: var(--danger); stroke-opacity: .36; }
+.quota-trend .trend-proj-dot { fill: var(--surface); stroke: var(--accent); stroke-opacity: .68; stroke-width: 2; pointer-events: none; }
+.quota-trend .trend-proj-dot.warning { stroke: var(--warn); stroke-opacity: .84; }
+.quota-trend .trend-proj-label {
+  fill: var(--accent); font-size: 11px; font-weight: 600; font-family: var(--font); font-variant-numeric: tabular-nums;
+  paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; pointer-events: none;
+}
+.quota-trend .trend-proj-label.warning { fill: var(--warn); }
 
 #rhythm { display: flex; flex-direction: column; flex: 1; }
 .rhythm-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
@@ -1059,7 +1090,18 @@ td.n { font-variant-numeric: tabular-nums; }
 .window-number strong { font: 650 48px/1 var(--font-display); letter-spacing: -.035em; }
 .window-number span { color: var(--muted); font-size: 14px; }
 .window-track { height: 11px; margin-bottom: 9px; }
-.window-meta { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+.window-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.window-meta-used { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.proj-meta { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.proj-meta.warn { color: var(--warn); font-weight: 600; }
+.proj-swatch {
+  display: inline-block; width: 12px; height: 5px; border-radius: 99px; flex: none;
+  --proj-hue: var(--accent);
+  background: color-mix(in oklab, var(--proj-hue) 34%, transparent);
+  border-inline-end: 2px solid color-mix(in oklab, var(--proj-hue) 78%, transparent);
+}
+.proj-swatch.warning { --proj-hue: var(--warn); }
+.proj-swatch.critical { --proj-hue: var(--danger); }
 .prediction-line {
   display: flex; align-items: center; gap: 10px;
   margin: 18px 0; padding: 13px 15px;
@@ -1888,7 +1930,7 @@ main.entering .quota-window-grid .panel + .panel { --stagger: 2; }
 main.entering .quota-history-grid .panel { --stagger: 3; }
 main.entering .records-panel { --stagger: 1; }
 
-main.entering .track-fill { animation: grow-x 1s var(--ease) both .25s; }
+main.entering .track-fill, main.entering .track-proj { animation: grow-x 1s var(--ease) both .25s; }
 main.entering .ring-value { animation: ring-draw 1.2s var(--ease) both .2s; }
 main.entering .rank-row, main.entering .source-row, main.entering .rhythm-row, main.entering tbody tr {
   animation: fade-up .5s var(--ease) both;
@@ -1898,6 +1940,7 @@ main.entering .rank-row, main.entering .source-row, main.entering .rhythm-row, m
 .chart-enter .trend-line { animation: draw 1.4s var(--ease) both .2s; }
 .chart-enter .trend-area { animation: fade-in .8s var(--ease) both .6s; }
 .chart-enter .trend-dot { animation: pop-in .4s var(--spring) both 1.3s; }
+.chart-enter .trend-proj, .chart-enter .trend-proj-flat, .chart-enter .trend-proj-area, .chart-enter .trend-proj-dot, .chart-enter .trend-proj-label { animation: fade-in .55s var(--ease) both 1.15s; }
 .chart-enter .line-path { animation: draw .55s var(--ease) both; }
 .chart-enter .line-area { animation: fade-in .45s var(--ease) both .12s; }
 .chart-enter .line-dot { animation: pop-in .32s var(--spring) both .38s; }
@@ -2072,6 +2115,8 @@ main.entering .rank-row, main.entering .source-row, main.entering .rhythm-row, m
 @media (forced-colors: active) {
   .stat, .quota-card, .panel, .track, .source-stack { border: 1px solid CanvasText; }
   .track-fill, .source-stack-seg, .rhythm-pulse-bar.peak { background: Highlight; }
+  .track-proj { background: transparent; border: 1px dashed Highlight; }
+  .track-proj::after { display: none; }
   .rank-fill { border-inline-start: 3px solid Highlight; }
 }
 

@@ -995,20 +995,39 @@ function modelWeekEnded(row) { return row.resetAt != null && row.resetAt <= Date
 function modelWeekReset(row) {
   return modelWeekEnded(row) ? '旧窗口已结束，正在等待新数据' : row.resetAt ? `${duration(row.resetAt - Date.now())}后重置 · ${date(row.resetAt)}` : '接口未提供重置时间';
 }
-function modelWeekMini(row) {
+function modelWeekMini(row, account = null) {
   const ended = modelWeekEnded(row);
   return el('div', { class: 'quota-mini model-week', 'data-model': row.model }, [
     el('div', { class: 'quota-mini-head' }, [modelWeekTitle(row), el('span', { class: 'mini-used' }, [el('span', { class: 'num', text: ended ? '等待确认' : `已用 ${percent(row.used)}` })])]),
-    ended ? el('div', { class: 'track' }) : track(row.used, row.used >= 75, '已用额度'),
+    ended ? el('div', { class: 'track' }) : track(row.used, row.used >= 75, '已用额度', '', row.window && account ? projectedSpec(row.window, account) : null),
     el('div', { class: 'mini-reset' }, [icon('clock'), el('span', { 'data-reset-at': !ended && row.resetAt ? row.resetAt : null, 'data-reset-format': 'full', text: modelWeekReset(row) })])
   ]);
 }
-function track(pct, warning = false, label = '已用额度', identity = '') {
+/** 周期结束预计消耗比例（仅采样有效、窗口未满、有正斜率且明显高于当前已用时才画延伸段）。 */
+function projectedSpec(win, account) {
+  if (!win || waitingReset(account, win) || isStale(account) || win.used >= 100 || win.ratePerH === 0) return null;
+  const p = win.projectedAtReset;
+  if (p == null || !Number.isFinite(p) || p <= win.used + 0.5) return null;
+  const warn = pressured(win);
+  const tip = warn && p >= 100
+    ? `已用 ${percent(win.used)} · 重置时预计使用 ${percent(p)}（预计提前用完）`
+    : `已用 ${percent(win.used)} · 重置时预计使用 ${percent(p)}`;
+  return { projected: p, warn, tip };
+}
+function track(pct, warning = false, label = '已用额度', identity = '', extra = null) {
   // identity：双环卡片里进度条用和环一样的身份色（5 小时 / 周），预警改由文字颜色表达；快用完（≥90%）仍然变红。
+  const clamped = Math.max(0, Math.min(100, pct));
   const tone = pct >= 90 ? ' critical' : identity ? ` ${identity}` : warning ? ' warning' : '';
   const fill = el('span', { class: 'track-fill' + tone });
-  fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-  return el('div', { class: 'track', role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.min(100, Math.max(0, pct)) }, [fill]);
+  fill.style.width = `${clamped}%`;
+  const hasProj = extra && extra.projected != null && Number.isFinite(extra.projected) && clamped < 100 && extra.projected > clamped + 0.5;
+  let proj = null;
+  if (hasProj) {
+    const projTone = pct >= 90 ? ' critical' : extra.warn ? ' warning' : identity ? ` ${identity}` : warning ? ' warning' : '';
+    proj = el('span', { class: 'track-proj' + projTone, 'aria-hidden': 'true' });
+    proj.style.width = `${Math.max(clamped, Math.min(100, extra.projected))}%`;
+  }
+  return el('div', { class: 'track', role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': clamped, title: hasProj && extra.tip ? extra.tip : null }, [proj, fill]);
 }
 /** 最后一次查询成功的时间。采样历史数值不变时 15 分钟才记一条，不能拿它判断过期。 */
 function checkedAt(account) { return account?.lastCheckedAt ?? account?.lastSampleAt; }
@@ -1229,11 +1248,11 @@ function quotaCard({ kind, key, account }, pool = null) {
       ]);
       tracks.push(el('div', { class: 'quota-mini' }, [
         el('div', { class: 'quota-mini-head' }, [title, usedText]),
-        pending ? el('div', { class: 'track' }) : track(win.used, pressured(win), '已用额度', both ? name : ''),
+        pending ? el('div', { class: 'track' }) : track(win.used, pressured(win), '已用额度', both ? name : '', projectedSpec(win, account)),
         el('div', { class: 'mini-reset' }, [icon('clock'), el('span', { 'data-reset-at': !pending && win.resetAt ? win.resetAt : null, 'data-reset-format': 'full', text: resetFullText(win.resetAt, pending) })])
       ]));
     }
-    for (const row of account.modelWeeks || []) tracks.push(modelWeekMini(row));
+    for (const row of account.modelWeeks || []) tracks.push(modelWeekMini(row, account));
     if (tracks.length) body.push(el('div', { class: 'quota-tracks' }, tracks));
   } else {
     body.push(el('div', { class: 'quota-hero' }, [
@@ -1819,8 +1838,19 @@ function windowPanel(label, report, account) {
   if (!report) { panel.append(empty('接口未提供此窗口')); return panel; }
   const pending = waitingReset(account, report), stale = isStale(account), unknown = stale || pending;
   panel.append(el('div', { class: 'window-number' }, [el('strong', { text: pending ? '—' : percent(Math.max(0, 100 - report.used)) }), el('span', { text: stale ? '上次采样剩余' : '剩余额度' })]));
-  const bar = pending ? el('div', { class: 'track' }) : track(report.used, pressured(report)); bar.classList.add('window-track'); panel.append(bar);
-  panel.append(el('div', { class: 'window-meta' }, [el('span', { text: pending ? '等待采样确认' : `已用 ${percent(report.used)}` }), el('span', { 'data-reset-at': !pending && report.resetAt ? report.resetAt : null, 'data-reset-format': 'short', text: resetShortText(report.resetAt, pending) })]));
+  const proj = projectedSpec(report, account);
+  const bar = pending ? el('div', { class: 'track' }) : track(report.used, pressured(report), '已用额度', '', proj); bar.classList.add('window-track'); panel.append(bar);
+  const projTone = report.used >= 90 ? ' critical' : proj?.warn || pressured(report) ? ' warning' : '';
+  panel.append(el('div', { class: 'window-meta' }, [
+    pending ? el('span', { text: '等待采样确认' }) : el('span', { class: 'window-meta-used' }, [
+      el('span', { text: `已用 ${percent(report.used)}` }),
+      proj ? el('span', { class: 'proj-meta' + (proj.warn ? ' warn' : '') }, [
+        el('i', { class: 'proj-swatch' + projTone, 'aria-hidden': 'true' }),
+        el('span', { text: `重置时预计使用 ${percent(proj.projected)}` }),
+      ]) : null,
+    ]),
+    el('span', { 'data-reset-at': !pending && report.resetAt ? report.resetAt : null, 'data-reset-format': 'short', text: resetShortText(report.resetAt, pending) }),
+  ]));
   const caution = pressured(report) || unknown;
   panel.append(el('div', { class: 'prediction-line' + (caution ? ' caution' : '') }, [icon(caution ? 'alert' : 'trend'), prediction(report, account)]));
   // 周额度窗口里再列按型号单独算的周额度（Claude Max 的 Fable）：和总的周额度分开计，哪个先用完都会被限制
@@ -1831,7 +1861,7 @@ function windowPanel(label, report, account) {
         const ended = modelWeekEnded(row);
         return el('div', { class: 'model-week-row', 'data-model': row.model }, [
           el('div', { class: 'model-week-line' }, [modelWeekTitle(row), el('span', { class: 'num', text: ended ? '等待确认' : `剩余 ${percent(Math.max(0, 100 - row.used))}` })]),
-          ended ? el('div', { class: 'track' }) : track(row.used, row.used >= 75, '已用额度'),
+          ended ? el('div', { class: 'track' }) : track(row.used, row.used >= 75, '已用额度', '', row.window ? projectedSpec(row.window, account) : null),
           el('div', { class: 'mini-reset' }, [icon('clock'), ...(ended ? [el('span', { text: modelWeekReset(row) })] : [el('span', { text: `已用 ${percent(row.used)}` }), ' · ', el('span', { 'data-reset-at': row.resetAt || null, 'data-reset-format': 'full', text: modelWeekReset(row) })])]),
           ended || !row.window ? null : modelWeekDetail(row.window, account)
         ]);
@@ -1975,13 +2005,15 @@ function capacityPanel(account) {
   panel.draw = draw;
   return panel;
 }
-function trendChart(host, points, animate) {
+function trendChart(host, points, animate, account = null) {
   host.replaceChildren();
   if (points.length < 3 || points.at(-1).at - points[0].at < 3600000) { unwatchChartHost(host); host.dataset.drawnWidth = ''; host.append(empty('采样跨度不足 1 小时，继续记录后显示趋势')); return; }
   const measured = Math.round(host.clientWidth);
   host.dataset.drawnWidth = String(measured);
   const w = Math.max(320, measured || Math.round(host.parentElement?.clientWidth || 0) || 460), h = host.clientHeight || 190, left = 38, right = 12, top = 16, bottom = 28;
-  const from = points[0].at, span = points.at(-1).at - from;
+  const last = points.at(-1), week = account?.week, projSpec = week ? projectedSpec(week, account) : null;
+  const hasForecast = Boolean(projSpec && week.resetAt != null && week.resetAt > last.at + 5 * 60000 && week.resetAt - points[0].at <= 10 * 86400000 && last.pct < 100 && projSpec.projected > last.pct + 0.5);
+  const from = points[0].at, endAt = hasForecast ? week.resetAt : last.at, span = endAt - from;
   const xAt = at => left + (at - from) / span * (w - left - right);
   const yAt = pct => top + (1 - Math.min(100, pct) / 100) * (h - top - bottom);
   const node = svg('svg', { viewBox: `0 0 ${w} ${h}`, role: 'img', 'aria-label': '当前周窗口的额度已用百分比' });
@@ -1993,14 +2025,46 @@ function trendChart(host, points, animate) {
   const line = xy.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
   const baseY = yAt(0).toFixed(1);
   node.append(svg('path', { class: 'trend-area', d: `${line} L${xy.at(-1)[0].toFixed(1)},${baseY} L${xy[0][0].toFixed(1)},${baseY} Z` }));
+  if (hasForecast) {
+    const lastX = xy.at(-1)[0], lastY = xy.at(-1)[1], endX = xAt(endAt), warn = projSpec.warn ? ' warning' : '';
+    node.append(svg('line', { class: 'trend-now', x1: lastX.toFixed(1), x2: lastX.toFixed(1), y1: top, y2: baseY }));
+    if (projSpec.projected >= 100) {
+      const rawHitAt = week.runsOutBeforeReset && week.etaAt && week.etaAt > last.at && week.etaAt < endAt
+        ? week.etaAt
+        : last.at + (100 - last.pct) / Math.max(0.5, projSpec.projected - last.pct) * (endAt - last.at);
+      const hitAt = Math.max(last.at + 60000, Math.min(endAt, rawHitAt));
+      const hitX = xAt(hitAt), hitY = yAt(100);
+      node.append(svg('path', { class: 'trend-proj-area' + warn, d: `M${lastX.toFixed(1)},${lastY.toFixed(1)} L${hitX.toFixed(1)},${hitY.toFixed(1)} L${endX.toFixed(1)},${hitY.toFixed(1)} L${endX.toFixed(1)},${baseY} L${lastX.toFixed(1)},${baseY} Z` }));
+      node.append(svg('path', { class: 'trend-proj' + warn, d: `M${lastX.toFixed(1)},${lastY.toFixed(1)} L${hitX.toFixed(1)},${hitY.toFixed(1)}` }));
+      if (endX - hitX > 3) node.append(svg('path', { class: 'trend-proj-flat' + warn, d: `M${hitX.toFixed(1)},${hitY.toFixed(1)} L${endX.toFixed(1)},${hitY.toFixed(1)}` }));
+      node.append(svg('circle', { class: 'trend-proj-dot' + warn, cx: hitX.toFixed(1), cy: hitY.toFixed(1), r: 3.5 }));
+      const labelX = Math.max(left + 48, Math.min(w - right - 4, hitX - 4));
+      const tag = svg('text', { class: 'trend-proj-label' + warn, x: labelX.toFixed(1), y: (hitY + 15).toFixed(1), 'text-anchor': 'end' });
+      tag.textContent = w >= 420 ? `预计 ${date(hitAt)} 触顶` : '预计触顶';
+      node.append(tag);
+    } else {
+      const endY = yAt(projSpec.projected);
+      node.append(svg('path', { class: 'trend-proj-area' + warn, d: `M${lastX.toFixed(1)},${lastY.toFixed(1)} L${endX.toFixed(1)},${endY.toFixed(1)} L${endX.toFixed(1)},${baseY} L${lastX.toFixed(1)},${baseY} Z` }));
+      node.append(svg('path', { class: 'trend-proj' + warn, d: `M${lastX.toFixed(1)},${lastY.toFixed(1)} L${endX.toFixed(1)},${endY.toFixed(1)}` }));
+      node.append(svg('circle', { class: 'trend-proj-dot' + warn, cx: endX.toFixed(1), cy: endY.toFixed(1), r: 3.5 }));
+      const labelY = endY < top + 16 ? endY + 15 : endY - 8;
+      const tag = svg('text', { class: 'trend-proj-label' + warn, x: (endX - 4).toFixed(1), y: labelY.toFixed(1), 'text-anchor': 'end' });
+      tag.textContent = `预计 ${percent(projSpec.projected)}`;
+      node.append(tag);
+    }
+  }
   node.append(svg('path', { class: 'trend-line', d: line, pathLength: 1, 'stroke-dasharray': 1 }));
   node.append(svg('circle', { class: 'trend-dot', cx: xy.at(-1)[0], cy: xy.at(-1)[1], r: 4 }));
-  for (const [at, x, anchor] of [[from, left, 'start'], [points.at(-1).at, w - right, 'end']]) { const text = svg('text', { class: 'axis', x, y: h - 6, 'text-anchor': anchor }); text.textContent = date(at); node.append(text); }
+  const startLabel = svg('text', { class: 'axis', x: left, y: h - 6, 'text-anchor': 'start' }); startLabel.textContent = date(from); node.append(startLabel);
+  if (hasForecast && xy.at(-1)[0] - left > 76 && (w - right) - xy.at(-1)[0] > 96) {
+    const nowLabel = svg('text', { class: 'axis', x: xy.at(-1)[0].toFixed(1), y: h - 6, 'text-anchor': 'middle' }); nowLabel.textContent = '现在'; node.append(nowLabel);
+  }
+  const endLabel = svg('text', { class: 'axis', x: w - right, y: h - 6, 'text-anchor': 'end' }); endLabel.textContent = hasForecast ? `${date(endAt)} 重置` : date(last.at); node.append(endLabel);
   host.append(node);
   playChart(host, animate);
-  watchChartHost(host, () => trendChart(host, points, false));
+  watchChartHost(host, () => trendChart(host, points, false, account));
   if (!measured) requestAnimationFrame(() => {
-    if (host.isConnected && Math.round(host.clientWidth) > 0 && Number(host.dataset.drawnWidth || 0) === 0) trendChart(host, points, false);
+    if (host.isConnected && Math.round(host.clientWidth) > 0 && Number(host.dataset.drawnWidth || 0) === 0) trendChart(host, points, false, account);
   });
 }
 /** 额度页顶上的标签：一个账号一个。账号有变化（新登录、删除、调顺序）才重建，平时只切换选中。 */
@@ -2312,7 +2376,8 @@ function renderQuota() {
   const hourly = el('div', { class: 'chart' });
   const history = el('article', { class: 'panel' }, [el('div', { class: 'panel-heading' }, [el('h2', { text: '最近 24 小时 · 官方会话用量' })]), hourly, el('p', { class: 'sample-caption', text: '仅统计本机归属该官方账号的会话。横轴按本地时间，含当前未结束的小时。' })]);
   const trend = el('div', { class: 'chart quota-trend' });
-  const trendPanel = el('article', { class: 'panel' }, [el('div', { class: 'panel-heading' }, [el('h2', { text: '本周额度采样' })]), trend, el('p', { class: 'sample-caption', text: `手动重置次数：${account.resetCredits ?? '接口未提供'} · 活跃时间占比：${account.week?.activeShare == null ? '样本不足' : percent(account.week.activeShare * 100)}` })]);
+  const hasTrendForecast = Boolean(account.week && projectedSpec(account.week, account) && account.trend?.length >= 3 && account.trend.at(-1).at - account.trend[0].at >= 3600000 && account.week.resetAt != null && account.week.resetAt > account.trend.at(-1).at + 5 * 60000 && account.week.resetAt - account.trend[0].at <= 10 * 86400000 && account.trend.at(-1).pct < 100 && projectedSpec(account.week, account).projected > account.trend.at(-1).pct + 0.5);
+  const trendPanel = el('article', { class: 'panel' }, [el('div', { class: 'panel-heading' }, [el('h2', { text: '本周额度采样' }), hasTrendForecast ? el('span', { class: 'section-tag', text: '实线已采样 · 虚线预计至重置' }) : null]), trend, el('p', { class: 'sample-caption', text: `手动重置次数：${account.resetCredits ?? '接口未提供'} · 活跃时间占比：${account.week?.activeShare == null ? '样本不足' : percent(account.week.activeShare * 100)}` })]);
   host.append(el('div', { class: 'quota-history-grid' }, [markLayout(history, 'quota:hourly'), markLayout(trendPanel, 'quota:samples')]));
   // 时间线紧跟在这两张图下面
   if (quotaTimelineNode) host.append(quotaTimelineNode);
@@ -2321,7 +2386,7 @@ function renderQuota() {
   host.append(markLayout(accountRequestsPanel(account, meta), 'quota:account'));
   const animate = entering();
   chart(hourly, account.hourly, 'tokens', true, animate);
-  trendChart(trend, account.trend, animate);
+  trendChart(trend, account.trend, animate, account);
   capacity.draw(animate);
   syncSegs();
 }

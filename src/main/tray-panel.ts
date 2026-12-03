@@ -42,7 +42,7 @@ export type TrayPanelAccount = {
   pools?: TrayPanelPool[];
 };
 /** pace：这个窗口的时间已经过了百分之几（没法算时是 -1）。已用比它多，就是用得比时间走得快。 */
-export type TrayPanelWindow = { used: number; resetAt: number; etaAt: number; runsOut: boolean; pace: number };
+export type TrayPanelWindow = { used: number; resetAt: number; etaAt: number; runsOut: boolean; pace: number; projected?: number };
 /** 一个工具现在用的是哪家供应商，以及能换成哪些。 */
 export type TrayPanelAgent = { app: string; label: string; current: string; readOnly: boolean; providers: { id: string; name: string; active: boolean }[] };
 export type TrayPanelData = { now: number; theme: "light" | "dark"; today: { tokens: number; costUsd: number }; accounts: TrayPanelAccount[]; agents: TrayPanelAgent[] };
@@ -68,10 +68,19 @@ export function setupTrayPanel(next: Options) { options = next; }
 
 /** 从快照（以及 Antigravity 等额外额度源）挑出面板要用的那几项；不带邮箱以外的任何账号信息。 */
 export function trayPanelData(snapshot: Snapshot | null, theme: "light" | "dark", title: (account: TraySourceAccount) => string, agents: TrayPanelAgent[] = [], extraAccounts: TraySourceAccount[] = []): TrayPanelData {
-  const pick = (window: TraySourceAccount["five"]): TrayPanelWindow | null => window
-    ? { used: Math.max(0, Math.min(100, window.used)), resetAt: window.resetAt ?? 0, etaAt: window.etaAt ?? 0, runsOut: window.pressure === "high",
-        pace: window.elapsedH != null && window.leftH != null && window.elapsedH + window.leftH > 0 ? Math.max(0, Math.min(100, window.elapsedH / (window.elapsedH + window.leftH) * 100)) : -1 }
-    : null;
+  const pick = (window: TraySourceAccount["five"]): TrayPanelWindow | null => {
+    if (!window) return null;
+    const used = Math.max(0, Math.min(100, window.used));
+    const hasProj = window.projectedAtReset != null && Number.isFinite(window.projectedAtReset) && window.ratePerH !== 0 && used < 100 && window.projectedAtReset > used + 0.5;
+    return {
+      used,
+      resetAt: window.resetAt ?? 0,
+      etaAt: window.etaAt ?? 0,
+      runsOut: window.pressure === "high",
+      pace: window.elapsedH != null && window.leftH != null && window.elapsedH + window.leftH > 0 ? Math.max(0, Math.min(100, window.elapsedH / (window.elapsedH + window.leftH) * 100)) : -1,
+      ...(hasProj ? { projected: Math.round(Math.min(200, window.projectedAtReset!) * 10) / 10 } : {}),
+    };
+  };
   const allAccounts: TraySourceAccount[] = [...(snapshot?.accounts ?? []), ...extraAccounts];
   return {
     now: Date.now(), theme, agents,

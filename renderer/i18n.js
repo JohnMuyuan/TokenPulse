@@ -32,6 +32,10 @@
     "对话读取失败，请重试。": "Couldn't read this conversation. Please try again.",
     "移除失败，请重试。": "Couldn't remove it. Please try again.",
     "已用完": "Used up",
+    "现在": "Now",
+    "最近 24 小时": "Last 24 hours",
+    "预计触顶": "Projected to hit 100%",
+    "实线已采样 · 虚线预计至重置": "Solid: sampled · Dashed: projected to reset",
     "这个窗口没有实测": "No measured data for this window",
     "已保存到本地": "Saved to disk",
     "已复制图片": "Image copied",
@@ -3647,7 +3651,9 @@
     '修复 v0.4.13 桌宠无法拖动与悬停瞬间穿透的问题（v0.4.14）': 'Fix Desk Pet Unable to Drag & Hover Flipping to Click-Through in v0.4.13 (v0.4.14)',
     '修复开启键鼠互动桌面时 Raw Input 相对位移事件（mousedelta）未校验真实光标位置与窗口命中就抢发无坐标光标消息、导致鼠标在桌宠上停顿后准备点击/拖拽时被瞬间切回点击穿透的问题；同时为跨进程 Win32 SetWindowPos 补齐 SWP_ASYNCWINDOWPOS 异步标志并在拖拽/甩飞期间暂停置顶重排，确保桌宠拖拽与全屏游戏置顶兼得。': 'Fixes a v0.4.13 regression where Raw Input relative mouse-delta events fired without verifying whether the real cursor moved or sat inside the pet window, sending windowless cursor updates that flipped hover back to click-through right before clicking or dragging. Also adds SWP_ASYNCWINDOWPOS to cross-process SetWindowPos calls and pauses topmost re-assertion while dragging or flinging the pet.',
     '修复桌宠任务完成后无庆祝动作与无提示音的问题（v0.4.16）': 'Fix Desk Pet Missing Celebration & Completion Chime (v0.4.16)',
-    '修复 Antigravity 任务收尾写入摘要库/对话库触发 SQLITE_BUSY 锁冲突时误清空桌宠会话跟踪态、以及大对话库刷盘延迟或续接旧会话导致漏报任务完成的问题；同步为提示音的 AudioContext 挂起状态增加超时熔断与自动重建兜底，避免切换音频设备或休眠唤醒后提示音永久静默。': 'Fixes Antigravity task completions being missed when SQLITE_BUSY write/checkpoint locks on conversation_summaries.db cleared desk pet tracking state, as well as Windows WAL cache staleness, delayed final-reply flushes on large conversation DBs, and resumed older sessions. Also adds timeout recovery and automatic AudioContext recreation when audio playback stalls in a suspended or interrupted state after device switches or wake.'
+    '修复 Antigravity 任务收尾写入摘要库/对话库触发 SQLITE_BUSY 锁冲突时误清空桌宠会话跟踪态、以及大对话库刷盘延迟或续接旧会话导致漏报任务完成的问题；同步为提示音的 AudioContext 挂起状态增加超时熔断与自动重建兜底，避免切换音频设备或休眠唤醒后提示音永久静默。': 'Fixes Antigravity task completions being missed when SQLITE_BUSY write/checkpoint locks on conversation_summaries.db cleared desk pet tracking state, as well as Windows WAL cache staleness, delayed final-reply flushes on large conversation DBs, and resumed older sessions. Also adds timeout recovery and automatic AudioContext recreation when audio playback stalls in a suspended or interrupted state after device switches or wake.',
+    '新增周期结束额度预计消耗的半透明延伸显示（v0.4.17）': 'Projected End-of-Cycle Quota Usage Overlay on Bars & Trend Chart (v0.4.17)',
+    '在总览额度卡片、额度详情宽进度条、Claude 按型号周额度、Antigravity 分组双窗口以及托盘小面板进度条上，于实色已用进度条后追加同色半透明浅色延伸段与柔和端帽以直观展示重置时预计用量，并在预计提前耗尽且达到预警阈值时同步转为琥珀色提醒；「本周额度采样」折线图同步从最新采样点向重置时刻延伸半透明虚线预测轨迹与提前触顶标注。': 'Adds a translucent lighter extension bar with a soft end-cap marker after the solid used bar across overview quota cards, detail window bars, Claude per-model weekly bars, Antigravity dual-window group bars, and tray panel bars, shifting to amber when high-pressure early depletion is projected. Also extends the weekly quota sample line chart from the latest sample toward the reset timestamp with a translucent dashed forecast line and early-exhaustion marker.'
     };
     return _en;
   }
@@ -4003,6 +4009,8 @@
     P('其中 ' + N + ' 条请求没记录思考等级（旧日志或客户端没写），单独放在「未记录等级」轨道。', m => `${m[1]} requests have no recorded effort (older logs or the client did not write it) and sit in the “Effort not recorded” lane.`),
     P('官方额度已用 ' + N + '%', m => `Quota used ${m[1]}%`),
     P('(上|下)一个(5 小时|周(?:额度)?)周期', m => `${m[1] === '上' ? 'Previous' : 'Next'} ${m[2].startsWith('周') ? 'weekly' : '5-hour'} cycle`),
+    P('周已用 ([\\d.]+%) · 重置时预计使用 ([\\d.]+%)（预计提前用完）', m => `Weekly used ${m[1]} · ${m[2]} projected at reset (runs out early)`),
+    P('周已用 ([\\d.]+%) · 重置时预计使用 ([\\d.]+%)', m => `Weekly used ${m[1]} · ${m[2]} projected at reset`),
     P('周已用 ([\\d.]+%) · 剩 ([\\d.]+%)', m => `Weekly used ${m[1]} · ${m[2]} left`),
     P('周已用 ([\\d.]+%)', m => `Weekly used ${m[1]}`),
     P('(.+?)后 · 共 (\\d+) 个型号', m => `in ${v(m[1])} · ${m[2]} models in group`),
@@ -4061,7 +4069,11 @@
     P('按最近趋势，预计约 (.+?) 后达到上限，距重置只差 (.+?)，稍微放慢即可', m => `At the recent pace, the limit is reached in about ${v(m[1])}, only ${v(m[2])} before the reset — slowing down a little is enough`),
     P('按最近趋势，预计约 (.+?) 后达到上限', m => `At the recent pace, the limit is reached in about ${v(m[1])}`),
     P('按最近趋势，重置时预计使用 (.+)', m => `At the recent pace, about ${m[1]} will be used by the reset`),
+    P('已用 ([\\d.]+%) · 重置时预计使用 ([\\d.]+%)（预计提前用完）', m => `Used ${m[1]} · ${m[2]} projected at reset (runs out early)`),
+    P('已用 ([\\d.]+%) · 重置时预计使用 ([\\d.]+%)', m => `Used ${m[1]} · ${m[2]} projected at reset`),
     P('重置时预计使用 (.+)', m => `${m[1]} projected at reset`),
+    P('预计 (.+) 触顶', m => `Projected 100% · ${m[1]}`),
+    P('预计 ([\\d.]+%)', m => `${m[1]} projected`),
     P('按整窗容量折算：剩余约 (.+) Tokens', m => `By window capacity: about ${m[1]} tokens left`),
     P('· 剩约 (.+)', m => `· about ${m[1]} left`),
     P('剩约 (.+)', m => `about ${v(m[1])} left`),

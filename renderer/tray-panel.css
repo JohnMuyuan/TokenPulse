@@ -44,6 +44,14 @@ body.tp-body { display: block; font-family: var(--font); color: var(--text); -we
 .tp-line small { min-width: 96px; overflow: hidden; color: var(--muted); font-size: 11px; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .tp-bar { display: block; width: 100%; height: 8px; overflow: visible; }
 .tp-bar .track { fill: var(--line-strong); opacity: .6; }
+.tp-bar .proj.five { fill: var(--ring-five); fill-opacity: .32; }
+.tp-bar .proj.week { fill: var(--ring-week); fill-opacity: .34; }
+.tp-bar .proj.hot { fill: var(--warn); fill-opacity: .36; }
+.tp-bar .proj.full { fill: var(--danger); fill-opacity: .34; }
+.tp-bar .proj-cap.five { fill: var(--ring-five); fill-opacity: .74; }
+.tp-bar .proj-cap.week { fill: var(--ring-week); fill-opacity: .74; }
+.tp-bar .proj-cap.hot { fill: var(--warn); fill-opacity: .78; }
+.tp-bar .proj-cap.full { fill: var(--danger); fill-opacity: .78; }
 .tp-bar .fill.five { fill: var(--ring-five); }
 .tp-bar .fill.week { fill: var(--ring-week); }
 .tp-bar .fill.hot { fill: var(--warn); }

@@ -197,6 +197,19 @@
     if (f.ratePerH === 0) return '这个窗口里还没有新增用量';
     return `按最近的速度，重置时大约用到 ${percent(Math.min(100, f.projected))}`;
   }
+  function agyProjSpec(group, windowKind = 'five', acc = undefined) {
+    const target = windowKind === 'week' ? (group?.week || groupInsightOf(group)?.week) : group;
+    if (!target || ended(target) || stale(acc) || target.used >= 100) return null;
+    const f = forecast(group, windowKind);
+    if (!f || f.ratePerH === 0 || f.projected == null || !Number.isFinite(f.projected) || f.projected <= target.used + 0.5) return null;
+    const shown = Math.min(200, f.projected);
+    const warn = Boolean(f.etaAt) || target.used >= 75;
+    const prefix = windowKind === 'week' ? '周已用' : '已用';
+    const tip = f.etaAt
+      ? `${prefix} ${percent(target.used)} · 重置时预计使用 ${percent(shown)}（预计提前用完）`
+      : `${prefix} ${percent(target.used)} · 重置时预计使用 ${percent(shown)}`;
+    return { projected: shown, warn, tip };
+  }
 
   /* ---------------- 本机用量（扫描到的 Antigravity 对话） ---------------- */
 
@@ -361,11 +374,19 @@
       el('span', { text: stale() ? '上次查到的剩余' : '剩余额度' }),
       el('small', { class: 'agy-win-pill', text: '5 小时窗口' }),
     ]));
-    const bar = done ? el('div', { class: 'track' }) : track(group.used, group.used >= 75);
+    const fiveProj = agyProjSpec(group, 'five');
+    const bar = done ? el('div', { class: 'track' }) : track(group.used, group.used >= 75, '已用额度', '', fiveProj);
     bar.classList.add('window-track');
     panel.append(bar);
+    const fiveSwatchTone = group.used >= 90 ? ' critical' : fiveProj?.warn ? ' warning' : '';
     panel.append(el('div', { class: 'window-meta' }, [
-      el('span', { text: done ? '等待查询确认' : `已用 ${percent(group.used)}` }),
+      done ? el('span', { text: '等待查询确认' }) : el('span', { class: 'window-meta-used' }, [
+        el('span', { text: `已用 ${percent(group.used)}` }),
+        fiveProj ? el('span', { class: 'proj-meta' + (fiveProj.warn ? ' warn' : '') }, [
+          el('i', { class: 'proj-swatch' + fiveSwatchTone, 'aria-hidden': 'true' }),
+          el('span', { text: `重置时预计使用 ${percent(fiveProj.projected)}` }),
+        ]) : null,
+      ]),
       el('span', { text: resetText(group) }),
     ]));
     const f = forecast(group, 'five');
@@ -391,8 +412,10 @@
       const weekDone = ended(week);
       const wf = forecast(group, 'week');
       const weekCaution = Boolean(wf?.etaAt) || (!weekDone && week.used >= 75);
-      const weekBar = weekDone ? el('div', { class: 'track' }) : track(week.used, week.used >= 75, '周已用额度');
+      const weekProj = agyProjSpec(group, 'week');
+      const weekBar = weekDone ? el('div', { class: 'track' }) : track(week.used, week.used >= 75, '周已用额度', '', weekProj);
       weekBar.classList.add('window-track', 'agy-week-track');
+      const weekSwatchTone = week.used >= 90 ? ' critical' : weekProj?.warn ? ' warning' : '';
       const showWeekShared = !weekDone && weekShared && weekShared.mode !== 'solo' && weekShared.externalUsedPct >= 0.5;
       panel.append(el('div', { class: 'agy-week-box' }, [
         el('div', { class: 'agy-week-head' }, [
@@ -407,7 +430,13 @@
         ]),
         weekBar,
         el('div', { class: 'window-meta agy-week-meta' }, [
-          el('span', { text: weekDone ? '等待查询确认' : `周已用 ${percent(week.used)}` }),
+          weekDone ? el('span', { text: '等待查询确认' }) : el('span', { class: 'window-meta-used' }, [
+            el('span', { text: `周已用 ${percent(week.used)}` }),
+            weekProj ? el('span', { class: 'proj-meta' + (weekProj.warn ? ' warn' : '') }, [
+              el('i', { class: 'proj-swatch' + weekSwatchTone, 'aria-hidden': 'true' }),
+              el('span', { text: `重置时预计使用 ${percent(weekProj.projected)}` }),
+            ]) : null,
+          ]),
           el('span', { text: resetText(week) }),
         ]),
         showWeekShared
@@ -1799,12 +1828,12 @@
           el('span', { class: 'mini-label' }, [el('i', { class: 'agy-dot', 'aria-hidden': 'true' }), groupName(group)]),
           el('span', { class: 'mini-used' }, [el('span', { class: 'num', text: done ? '等待确认' : `已用 ${percent(group.used)}` })]),
         ]),
-        done ? el('div', { class: 'track' }) : track(group.used, group.used >= 75),
+        done ? el('div', { class: 'track' }) : track(group.used, group.used >= 75, '已用额度', '', agyProjSpec(group, 'five', lead)),
         el('div', { class: 'mini-reset' }, [icon('clock'), el('span', { text: resetText(group) })]),
       ];
       if (group.week) {
         const weekDone = ended(group.week);
-        const weekTrack = weekDone ? el('div', { class: 'track agy-week-track' }) : track(group.week.used, group.week.used >= 75, '周已用额度');
+        const weekTrack = weekDone ? el('div', { class: 'track agy-week-track' }) : track(group.week.used, group.week.used >= 75, '周已用额度', '', agyProjSpec(group, 'week', lead));
         weekTrack.classList.add('agy-week-track');
         rows.push(el('div', { class: 'agy-mini-week' }, [
           el('div', { class: 'agy-mini-week-head' }, [

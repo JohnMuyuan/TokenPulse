@@ -46,6 +46,10 @@ app.on('web-contents-created', (_, contents) => contents.once('did-finish-load',
 
     await open('qa-mild');
     assert.equal(await fillClass(), 'track-fill', '只差一点点就用完：进度条保持默认色');
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .window-panel .track-proj')?.className`), 'track-proj', 'watch 级别预计延伸段保持默认色');
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .window-panel .track-proj')?.style.width`), '100%', '超过 100% 预计延伸段封顶铺满');
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .window-panel .proj-meta')?.classList.contains('warn')`), false);
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .quota-trend .trend-proj')?.getAttribute('class')`), 'trend-proj', '采样趋势折线图画出默认色预计延伸线');
     const mildLine = await text(`${DETAIL} .prediction-line`);
     assert.match(mildLine, /后达到上限，距重置只差 .+，稍微放慢即可/, mildLine);
     assert.equal(await evaluate(`document.querySelector('${DETAIL} .prediction-line').classList.contains('caution')`), false);
@@ -57,6 +61,9 @@ app.on('web-contents-created', (_, contents) => contents.once('did-finish-load',
 
     await open('qa-heavy');
     assert.equal(await fillClass(), 'track-fill warning', '重置前断档三成：进度条变黄');
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .window-panel .track-proj')?.className`), 'track-proj warning', 'high 压力预计延伸段同步变黄');
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .window-panel .proj-meta')?.classList.contains('warn')`), true);
+    assert.equal(await evaluate(`document.querySelector('${DETAIL} .quota-trend .trend-proj')?.getAttribute('class')`), 'trend-proj warning', '采样趋势折线图预计线同步变黄');
     const heavyLine = await text(`${DETAIL} .prediction-line`);
     assert.match(heavyLine, /按最近趋势，预计约 .+ 后达到上限$/, heavyLine);
     assert.equal(await evaluate(`document.querySelector('${DETAIL} .prediction-line').classList.contains('caution')`), true);
@@ -66,9 +73,10 @@ app.on('web-contents-created', (_, contents) => contents.once('did-finish-load',
     // 首页卡片：同一家只有一张卡，主角是顺位第一的 qa-mild；徽标和小进度条也按同一规则
     await evaluate("navigate('overview')");
     await until("document.querySelector('.quota-card.claude .track-fill')");
-    const card = await evaluate("(c => ({ who: c.querySelector('.plan.who')?.textContent.trim(), badge: c.querySelector('.badge').textContent.trim(), fill: c.querySelector('.track-fill').className, warnText: Boolean(c.querySelector('.warn-text')), foot: c.querySelector('.quota-card-foot span').textContent.trim() }))(document.querySelector('.quota-card.claude'))");
+    const card = await evaluate("(c => ({ who: c.querySelector('.plan.who')?.textContent.trim(), badge: c.querySelector('.badge').textContent.trim(), fill: c.querySelector('.track-fill').className, proj: c.querySelector('.track-proj')?.className || '', tip: c.querySelector('.track')?.title || '', warnText: Boolean(c.querySelector('.warn-text')), foot: c.querySelector('.quota-card-foot span').textContent.trim() }))(document.querySelector('.quota-card.claude'))");
     assert.ok(card.who.includes('qa-mild'), JSON.stringify(card));
-    assert.deepEqual({ badge: card.badge, fill: card.fill, warnText: card.warnText }, { badge: '用量偏高', fill: 'track-fill', warnText: false }, JSON.stringify(card));
+    assert.deepEqual({ badge: card.badge, fill: card.fill, proj: card.proj, warnText: card.warnText }, { badge: '用量偏高', fill: 'track-fill', proj: 'track-proj', warnText: false }, JSON.stringify(card));
+    assert.match(card.tip, /已用 60\.0% · 重置时预计使用 103\.2%/);
     assert.match(card.foot, /后达到上限/);
     await shot('overview');
     pass('the overview card follows the same rule for badge, bar colour and used-percent text');
@@ -103,6 +111,10 @@ app.on('web-contents-created', (_, contents) => contents.once('did-finish-load',
     const english = await text(`${DETAIL} .prediction-line`);
     assert.ok(!/[一-鿿]/.test(english), 'untranslated prediction: ' + english);
     assert.match(english, /only .+ before the reset/);
+    const enMeta = await text(`${DETAIL} .window-meta`);
+    const enTip = await evaluate(`document.querySelector('${DETAIL} .window-panel .track')?.title || ''`);
+    const enTrend = await text(`${DETAIL} [data-layout="quota:samples"]`);
+    for (const sample of [enMeta, enTip, enTrend]) assert.ok(!/[一-鿿]/.test(sample), 'untranslated quota UI text: ' + sample);
     pass('the gentler forecast sentence is translated');
 
     console.log('quota pressure UI checks passed');

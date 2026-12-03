@@ -56,8 +56,8 @@ app.whenReady().then(async () => {
     // 有账号时：一张卡一个账号，每个窗口一条直线进度条（带「时间走到哪」的竖线），会在重置前用完的给一句提醒
     const now = Date.now(), H = 3600000;
     panel.webContents.send('tray-panel', { now, theme: 'dark', today: { tokens: 2500000, costUsd: 1.5 }, accounts: [
-      { kind: 'claude', name: 'Claude · QA', plan: 'max', checkedAt: now, five: { used: 90, resetAt: now + 2 * H, etaAt: now + H / 2, runsOut: true, pace: 60 }, week: { used: 40, resetAt: now + 80 * H, etaAt: 0, runsOut: false, pace: -1 } },
-      { kind: 'grok', name: 'Grok', plan: '', checkedAt: now - 2 * H, five: null, week: { used: 10, resetAt: now + 100 * H, etaAt: 0, runsOut: false, pace: 30 } },
+      { kind: 'claude', name: 'Claude · QA', plan: 'max', checkedAt: now, five: { used: 90, resetAt: now + 2 * H, etaAt: now + H / 2, runsOut: true, pace: 60, projected: 130 }, week: { used: 40, resetAt: now + 80 * H, etaAt: 0, runsOut: false, pace: -1, projected: 82 } },
+      { kind: 'grok', name: 'Grok', plan: '', checkedAt: now - 2 * H, five: null, week: { used: 10, resetAt: now + 100 * H, etaAt: 0, runsOut: false, pace: 30, projected: 55 } },
     ], agents: [
       { app: 'codex', label: 'Codex', current: 'Relay B', readOnly: false, providers: [{ id: 'p-a', name: '官方登录', active: false }, { id: 'p-b', name: 'Relay B', active: true }] },
       { app: 'grok', label: 'Grok CLI', current: '', readOnly: true, providers: [{ id: 'p-c', name: 'Pool', active: false }] },
@@ -65,11 +65,15 @@ app.whenReady().then(async () => {
     await until(() => js("document.querySelectorAll('.tp-card').length === 2"), '两张卡');
     const cards = await js(`[...document.querySelectorAll('.tp-card')].map(c => ({ kind: c.dataset.kind, name: c.querySelector('.tp-name b').textContent, plan: c.querySelector('.tp-plan')?.textContent || '',
       lines: [...c.querySelectorAll('.tp-line')].map(l => [l.dataset.window, l.querySelector('.tp-label').textContent, l.querySelector('b').textContent, l.querySelector('small').textContent, l.querySelector('.fill')?.getAttribute('class') || '', l.querySelector('.fill')?.getAttribute('width') || '', l.querySelector('.pace')?.getAttribute('x') || '']),
+      proj: [...c.querySelectorAll('.tp-line')].map(l => [l.querySelector('.proj')?.getAttribute('class') || '', l.querySelector('.proj')?.getAttribute('width') || '', l.querySelector('.proj-cap')?.getAttribute('x') || '', l.title || '']),
       warn: [...c.querySelectorAll('.tp-warn')].map(w => w.textContent), stale: c.classList.contains('stale'), logo: !!c.querySelector('.tp-avatar path'), rings: c.querySelectorAll('circle').length }))`);
     assert.equal(cards[0].plan, 'max'); assert.equal(cards[0].logo, true); assert.equal(cards[0].rings, 0, '不再画圆环');
     assert.deepEqual(cards[0].lines.map(l => l.slice(0, 3)), [['five', '5 小时', '90%'], ['week', '周', '40%']]);
     assert.match(cards[0].lines[0][3], /^2 小时 0 分后重置$/); assert.match(cards[0].lines[1][3], /^\d+月\d+日 \d\d:\d\d重置$/);
     assert.deepEqual(cards[0].lines.map(l => l.slice(4)), [['fill five hot', '90.00', '59.60'], ['fill week', '40.00', '']], '填充长度 = 已用；竖线在时间走到的位置，没有起止时间就不画');
+    assert.deepEqual(cards[0].proj.map(p => p.slice(0, 3)), [['proj hot', '100.00', '98.80'], ['proj week', '82.00', '80.80']], '半透明预计段与端帽宽度及颜色正确');
+    assert.match(cards[0].proj[1][3], /重置时预计 82%/);
+    assert.deepEqual(cards[1].proj.map(p => p.slice(0, 2)), [['', '']], '过期卡片不画预计延伸段');
     assert.match(cards[0].warn[0], /^按现在的速度，5 小时额度约 30 分钟后用完$/);
     assert.deepEqual(cards[1].lines.map(l => l.slice(0, 3)), [['week', '周', '10%']]); assert.equal(cards[1].stale, true); assert.match(cards[1].warn[0], /超过 30 分钟没有更新/);
     assert.equal(await js('document.documentElement.dataset.theme'), 'dark', '主题变了跟着变');
