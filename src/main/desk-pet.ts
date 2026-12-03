@@ -361,12 +361,12 @@ function startTimers() {
   for (const dir of scanner.watchRoots()) {
     try {
       const watcher = fs.watch(dir, { recursive: true, persistent: false }, (event, name) => {
-        // Antigravity 的对话状态在 conversation_summaries.db、conversations/<id>.db（WAL 模式，先写 -wal）及 swarm/members.json
+        // Antigravity 的对话状态在 conversation_summaries.db、conversations/<id>.db（WAL 模式，先写 -wal / -shm）及 swarm/members.json
         const rel = String(name || "");
-        if (!rel || !/\.jsonl(\.zstd)?$|\.db(-wal)?$|members\.json$|subagents[\\/][^\\/]+\.json$/.test(rel)) return;
+        if (!rel || !/\.jsonl(\.zstd)?$|\.db(-(wal|shm))?$|members\.json$|subagents[\\/][^\\/]+\.json$/.test(rel)) return;
         if (/members\.json$|subagents[\\/][^\\/]+\.json$/.test(rel)) invalidateAntigravitySwarmCache();
-        else if (/\.db(-wal)?$/.test(rel)) noteAntigravityFileChanged(path.join(dir, rel));
-        if (event === "rename" || (!rel.endsWith(".db") && !rel.endsWith(".db-wal") && !rel.endsWith("members.json") && !scanner?.knows(path.join(dir, rel)))) scanner?.poke();
+        else if (/\.db(-(wal|shm))?$/.test(rel)) noteAntigravityFileChanged(path.join(dir, rel));
+        if (event === "rename" || (!/\.db(-(wal|shm))?$/.test(rel) && !rel.endsWith("members.json") && !scanner?.knows(path.join(dir, rel)))) scanner?.poke();
         soon();
       });
       watcher.on("error", () => { watcher.close(); watchers = watchers.filter((item) => item !== watcher); });
