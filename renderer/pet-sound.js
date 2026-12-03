@@ -17,8 +17,8 @@
   };
   /** 低沉的两种用三角波，听起来更「提醒」；做完、在问你、等你用正弦波加一点高八度，像铃铛。 */
   const SOFT = new Set(['done', 'ask', 'waiting']);
-  const CUSTOM_MAX_S = 5, FADE_S = 0.3, IDLE_CLOSE_MS = 8000;
-  let audio = null, pendingPlay = null, idleCloseTimer = null;
+  const CUSTOM_MAX_S = 5, FADE_S = 0.3, IDLE_CLOSE_MS = 8000, RESUME_TIMEOUT_MS = 1500;
+  let audio = null, pendingPlay = null, idleCloseTimer = null, resumeTimer = null;
   /** 自己选的音频：种类 → 解码好的 AudioBuffer（空闲关闭 AudioContext 后释放）与原始字节（按需再解码）。 */
   const custom = {}, customBytes = {}, tokens = {};
 
@@ -29,16 +29,30 @@
     }
   }
 
+  function cancelResumeTimer() {
+    if (resumeTimer != null) {
+      if (typeof clearTimeout === 'function') clearTimeout(resumeTimer);
+      resumeTimer = null;
+    }
+  }
+
+  function discardContext(ctx) {
+    if (!ctx) return;
+    if (audio === ctx) audio = null;
+    for (const k of Object.keys(custom)) delete custom[k];
+    try {
+      if (ctx.state !== 'closed') {
+        const p = ctx.close?.();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
   /** 提示音播完空闲一段时间后关闭 AudioContext，让 Chromium 回收 ~100 MB 的 AudioService 进程。 */
   function closeIdleContext() {
     if (!audio || pendingPlay) return;
-    const ctx = audio;
-    audio = null;
-    for (const k of Object.keys(custom)) delete custom[k];
-    try {
-      const p = ctx.close?.();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    } catch { /* ignore */ }
+    cancelResumeTimer();
+    discardContext(audio);
   }
 
   function scheduleIdleClose(extraMs = 0) {
@@ -54,8 +68,38 @@
   function context() {
     const Ctx = root.AudioContext || root.webkitAudioContext;
     if (!Ctx) return null;
-    if (!audio || audio.state === 'closed') audio = new Ctx();
+    if (!audio || audio.state === 'closed' || audio.state === 'interrupted') {
+      if (audio) discardContext(audio);
+      audio = new Ctx();
+    }
     return audio;
+  }
+
+  /** 旧 AudioContext 在 suspended/interrupted 下 resume 卡死或失败时，销毁并重建一次兜底播放，避免后续提示音永久无声。 */
+  function recoverPlay(staleCtx, next) {
+    discardContext(staleCtx);
+    if (!next) return;
+    try {
+      const fresh = context();
+      if (fresh && fresh.state === 'running') {
+        schedule(fresh, next.kind, next.tune, next.level);
+        return;
+      }
+      if (fresh && fresh.state === 'suspended') {
+        const p = fresh.resume?.();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (audio === fresh && fresh.state === 'running') {
+              try { schedule(fresh, next.kind, next.tune, next.level); } catch { /* ignore */ }
+            } else {
+              scheduleIdleClose();
+            }
+          }).catch(() => { scheduleIdleClose(); });
+          return;
+        }
+      }
+    } catch { /* ignore */ }
+    scheduleIdleClose();
   }
 
   function note(ctx, out, freq, start, length, type, level) {
@@ -137,15 +181,30 @@
         const hadPending = !!pendingPlay;
         pendingPlay = { kind, tune, level };
         if (!hadPending) {
-          ctx.resume().then(() => {
+          let settled = false;
+          const finish = ok => {
+            if (settled) return;
+            settled = true;
+            cancelResumeTimer();
             const next = pendingPlay;
             pendingPlay = null;
-            if (next && ctx.state === 'running') {
+            if (ok && next && audio === ctx && ctx.state === 'running') {
               try { schedule(ctx, next.kind, next.tune, next.level); } catch { /* ignore */ }
+            } else if (next && audio === ctx) {
+              recoverPlay(ctx, next);
             } else {
               scheduleIdleClose();
             }
-          }).catch(() => { pendingPlay = null; scheduleIdleClose(); });
+          };
+          if (typeof setTimeout === 'function') {
+            cancelResumeTimer();
+            resumeTimer = setTimeout(() => {
+              resumeTimer = null;
+              finish(false);
+            }, RESUME_TIMEOUT_MS);
+            if (resumeTimer && typeof resumeTimer.unref === 'function') resumeTimer.unref();
+          }
+          ctx.resume().then(() => finish(true)).catch(() => finish(false));
         }
         return true;
       }

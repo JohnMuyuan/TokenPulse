@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { cliDir } from "./credentials";
 import { dshRoot, piSessionsDir } from "./paths";
-import { antigravityCliDir, antigravityDir, readAntigravityActivity } from "./antigravity";
+import { antigravityCliDir, antigravityDir, isAntigravityActivityPartial, readAntigravityActivity } from "./antigravity";
 import { claudeUserText, codexUserText } from "./sessions";
 import { zstdFrames } from "./zstd-frames";
 
@@ -81,6 +81,8 @@ export const SWARM_SETTLE_MS = 8_000;
 export const SUBAGENT_HANDOFF_MS = 5_000;
 /** Antigravity 脚本/工具交接稳定期：工具刚结束或后台脚本完成通知刚送达、模型尚未开始下一轮回复时短暂等待，避免仅脚本跑完就误响任务完成音。 */
 export const AGY_SCRIPT_HANDOFF_MS = 5_000;
+/** 若脚本交接稳定期超时静默收尾后，短时间内对话库落盘了最终文本回复（pendingContinuation 转为 false），补发一次完成事件。 */
+const AGY_LATE_FLUSH_MS = 30_000;
 const FULL_SCAN_MS = 30_000;
 const KEEP_MS = 2 * 60 * 60_000;
 const CHUNK = 64 * 1024;
@@ -565,6 +567,8 @@ type AgyHolder = {
   wasSwarm?: boolean;
   /** Swarm / 子代理 / 脚本交接稳定期状态。 */
   settle?: AgySettle;
+  /** 非 Swarm 对话因 pendingContinuation 超过稳定期静默收尾的时间，用于最终回复晚落盘时补报一次完成。 */
+  suppressedPendingAt?: number;
 };
 const SUB_ORDER: Record<SubagentStatus, number> = { waiting: 0, working: 1, idle: 2 };
 function sortChildren(list: SubagentBrief[]): SubagentBrief[] {
@@ -739,7 +743,11 @@ export class ActivityScanner {
     };
     for (const sub of [...this.subs.values()]) {
       let stat;
-      try { stat = await fs.stat(sub.file); } catch { this.subs.delete(sub.file); continue; }
+      try { stat = await fs.stat(sub.file); } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") this.subs.delete(sub.file);
+        continue;
+      }
       let auxSize = sub.auxSize, auxMtimeMs = sub.auxMtimeMs, auxCtimeMs = sub.auxCtimeMs;
       if (sub.kind === "grok") {
         try {
@@ -1001,7 +1009,11 @@ export class ActivityScanner {
     // 先加载变动的主/子会话文件（Codex / DeepSeek / Grok 子会话在 load 里挂进 this.subs），再统一扫子代理状态
     for (const entry of [...this.entries.values()]) {
       let stat;
-      try { stat = await fs.stat(entry.file); } catch { this.entries.delete(entry.file); continue; }
+      try { stat = await fs.stat(entry.file); } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") this.entries.delete(entry.file);
+        continue;
+      }
       let auxSize = entry.auxSize, auxMtimeMs = entry.auxMtimeMs, auxCtimeMs = entry.auxCtimeMs;
       if (entry.kind === "grok") {
         try {
@@ -1045,6 +1057,7 @@ export class ActivityScanner {
     if (agyDirs.length) {
       const alive = new Set<string>();
       const rawItems = readAntigravityActivity(now - KEEP_MS, agyDirs, now) as AgyActivityLike[];
+      const partialAgy = isAntigravityActivityPartial(rawItems);
       // 兜底：若有带 parentId 的活跃嵌套项未归入父项的 children，也一并挂到父对话下
       const fallbackKids = new Map<string, AgyActivityLike[]>();
       for (const item of rawItems) {
@@ -1146,6 +1159,7 @@ export class ActivityScanner {
         };
         if (isRunning) {
           holder.settle = undefined;
+          holder.suppressedPendingAt = undefined;
           if (ownRunning) {
             holder.coordRan = true;
             holder.coordIdleAt = undefined;
@@ -1208,12 +1222,16 @@ export class ActivityScanner {
             }
             const shouldNotify = holder.settle.notify && !swarmWaiting && !pendingContinuation;
             const settleEnded = holder.settle.ended ?? item.ended;
+            const wasCoordRan = Boolean(holder.coordRan);
             holder.settle = undefined;
             holder.coordRan = false;
             holder.coordIdleAt = undefined;
             holder.hadActiveSubs = false;
             holder.hadToolPhase = false;
             holder.wasSwarm = isSwarm;
+            holder.suppressedPendingAt = (!shouldNotify && !treatAsSwarm && pendingContinuation && wasCoordRan && settleEnded !== "interrupted" && settleEnded !== "error")
+              ? now
+              : undefined;
             consider(
               holder,
               task,
@@ -1229,11 +1247,32 @@ export class ActivityScanner {
             holder.hadActiveSubs = false;
             holder.hadToolPhase = false;
             holder.wasSwarm = isSwarm;
-            consider(holder, task, inferred, seenAt, undefined, (treatAsSwarm && swarmWaiting) || pendingContinuation);
+            const lateFlush = Boolean(
+              holder.suppressedPendingAt &&
+              now - holder.suppressedPendingAt <= AGY_LATE_FLUSH_MS &&
+              holder.last === "done" &&
+              !treatAsSwarm &&
+              !swarmWaiting &&
+              !pendingContinuation &&
+              item.ended !== "interrupted" &&
+              item.ended !== "error",
+            );
+            if (lateFlush) {
+              holder.suppressedPendingAt = undefined;
+              consider(holder, task, inferred, seenAt, undefined, true);
+              finished.push(task.key);
+            } else {
+              if (holder.suppressedPendingAt && (!pendingContinuation || now - holder.suppressedPendingAt > AGY_LATE_FLUSH_MS || treatAsSwarm || item.ended === "interrupted" || item.ended === "error")) {
+                holder.suppressedPendingAt = undefined;
+              }
+              consider(holder, task, inferred, seenAt, undefined, (treatAsSwarm && swarmWaiting) || pendingContinuation);
+            }
           }
         }
       }
-      for (const id of [...this.agy.keys()]) if (!alive.has(id)) this.agy.delete(id);
+      if (!partialAgy) {
+        for (const id of [...this.agy.keys()]) if (!alive.has(id)) this.agy.delete(id);
+      }
     }
     // 同一个会话可能有几份文件（Claude 续接旧会话）：只留最新的那份
     const unique = (tasks: AgentTask[]) => [...new Map(tasks.sort((a, b) => a.updatedAt - b.updatedAt).map((task) => [task.key, task])).values()];

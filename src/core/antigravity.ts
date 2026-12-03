@@ -107,6 +107,22 @@ export function antigravityStamp(file: string): { size: number; mtimeMs: number 
   return found ? { size, mtimeMs } : null;
 }
 
+type AgyCacheStamp = { size: number; mtimeMs: number; ctimeMs: number };
+/** 仅用于内部缓存失效校验：额外记录 ctimeMs 以捕捉 Windows 持续写句柄下 mtime 滞后的 WAL 写入（不污染对外 mtimeMs 语义）。 */
+function antigravityCacheStamp(file: string): AgyCacheStamp | null {
+  let size = 0, mtimeMs = 0, ctimeMs = 0, found = false;
+  for (const part of [file, file + "-wal"]) {
+    let stat: fs.Stats | undefined;
+    try { stat = fs.statSync(part, { throwIfNoEntry: false }); } catch { stat = undefined; }
+    if (!stat) continue;
+    size += stat.size;
+    mtimeMs = Math.max(mtimeMs, stat.mtimeMs);
+    ctimeMs = Math.max(ctimeMs, stat.ctimeMs);
+    found ||= part === file;
+  }
+  return found ? { size, mtimeMs, ctimeMs } : null;
+}
+
 /** 对话 ID → 工作区目录（第一个）。读不到就是空的。 */
 export function antigravityWorkspaces(): Map<string, string> {
   const out = new Map<string, string>();
@@ -810,7 +826,7 @@ const STALE_DB_TTL_MS = 30_000;
  * 桌宠的 fs.watch 看到对应 .db / .db-wal 变了会立刻调用 noteAntigravityFileChanged 让这一条失效；在跑的对话永远现查。
  * key 用小写路径（Windows 路径不分大小写，摘要里的 id 和文件名大小写可能不一致）。
  */
-const coldStampCache = new Map<string, { stamp: { size: number; mtimeMs: number }; sumAt: number; checkedAt: number }>();
+const coldStampCache = new Map<string, { stamp: AgyCacheStamp; sumAt: number; checkedAt: number }>();
 const COLD_STAMP_TTL_MS = 15_000;
 const COLD_STAMP_AGE_MS = 10 * 60_000;
 
@@ -822,12 +838,18 @@ export function invalidateAntigravitySwarmCache(): void {
   coldStampCache.clear();
 }
 
-/** fs.watch 看到某个对话库（.db / .db-wal / .db-shm）变了：丢掉它的冷 stamp 与陈旧标记，下一轮扫描现查。 */
+/** fs.watch 看到某个对话库（.db / .db-wal / .db-shm）变了：丢掉冷 stamp，并将摘要/阶段缓存标脏（保留旧数据作 SQLITE_BUSY 回退）。 */
 export function noteAntigravityFileChanged(file: string): void {
   const db = file.replace(/-(wal|shm)$/i, "");
   if (!/\.db$/i.test(db)) return;
-  coldStampCache.delete(db.toLowerCase());
+  const key = db.toLowerCase();
+  coldStampCache.delete(key);
   staleDbCache.delete(db);
+  staleDbCache.delete(key);
+  const phaseHit = phaseCache.get(key);
+  if (phaseHit) phaseHit.dirty = true;
+  const sumHit = summaryRowsCache.get(key);
+  if (sumHit) sumHit.dirty = true;
 }
 
 function convFileSet(dir: string, now: number): Set<string> | null {
@@ -1434,7 +1456,7 @@ export function sqliteTime(value: unknown): number {
 }
 
 type PhaseResult = Pick<AgyActivity, "phase" | "ended" | "tool" | "ask" | "swarmWaiting" | "pendingContinuation"> & { open?: boolean };
-const phaseCache = new Map<string, { size: number; mtimeMs: number; value: PhaseResult }>();
+const phaseCache = new Map<string, { size: number; mtimeMs: number; ctimeMs?: number; dirty?: boolean; value: PhaseResult }>();
 /** 阶段缓存上限：要盖住「两小时内动过」的全部对话（实测有人同时有 400+ 个），留足余量。每条只是几个短字段。 */
 const PHASE_CACHE_MAX = 2048;
 /**
@@ -1445,15 +1467,21 @@ const PHASE_IDLE_MS = 15 * 60_000;
 /** 最近还在跑的对话（小写 id → 最后一次看到在跑的时间）：它停下的那一轮一定要读最后几步，才能分出正常完成 / 出错 / 中断。 */
 const recentRunning = new Map<string, number>();
 const RECENT_RUNNING_MAX = 4096;
-const summaryRowsCache = new Map<string, { size: number; mtimeMs: number; rows: Record<string, unknown>[]; parentRows: { conversation_id?: string; parent_id?: string }[] }>();
+const summaryRowsCache = new Map<string, { size: number; mtimeMs: number; ctimeMs?: number; dirty?: boolean; rows: Record<string, unknown>[]; parentRows: { conversation_id?: string; parent_id?: string }[] }>();
+/** 标记某次 readAntigravityActivity 返回的结果包含瞬时读库失败（如 SQLITE_BUSY），调用方不得据此清空既有跟踪状态。 */
+const partialActivityReads = new WeakSet<object>();
+export function isAntigravityActivityPartial(list: unknown): boolean {
+  return Boolean(list && typeof list === "object" && partialActivityReads.has(list as object));
+}
 const LIGHT_SUMMARY_SQL = "select conversation_id, title, last_modified_time, workspace_uris, status, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time from conversation_summaries";
 
 /** 一个对话最后几步：在跑的时候分出在想 / 工具 / 等你；空闲了看最后一次回复怎么结束的，并识别脚本/工具刚结束等待续跑的中间态。 */
-export function conversationPhase(file: string, knownStamp?: { size: number; mtimeMs: number } | null): PhaseResult {
-  const stamp = knownStamp !== undefined ? knownStamp : antigravityStamp(file);
+export function conversationPhase(file: string, knownStamp?: { size: number; mtimeMs: number; ctimeMs?: number } | null): PhaseResult {
+  const stamp = knownStamp !== undefined ? knownStamp : antigravityCacheStamp(file);
   if (!stamp) return {};
-  const hit = lruGet(phaseCache, file);
-  if (hit && hit.size === stamp.size && hit.mtimeMs === stamp.mtimeMs) return hit.value;
+  const key = file.toLowerCase();
+  const hit = lruGet(phaseCache, key);
+  if (hit && !hit.dirty && hit.size === stamp.size && hit.mtimeMs === stamp.mtimeMs && (stamp.ctimeMs === undefined || hit.ctimeMs === stamp.ctimeMs)) return hit.value;
   try {
     const value = withDb(file, (db) => {
       const stmt = prepareOptional(db, "select step_type, status, metadata, case when step_type = 15 then step_payload else null end as step_payload from steps order by idx desc limit 12")
@@ -1508,19 +1536,25 @@ export function conversationPhase(file: string, knownStamp?: { size: number; mti
         ...(pendingContinuation ? { pendingContinuation: true } : {}),
       };
     });
-    lruSet(phaseCache, file, { size: stamp.size, mtimeMs: stamp.mtimeMs, value }, PHASE_CACHE_MAX);
+    lruSet(phaseCache, key, { size: stamp.size, mtimeMs: stamp.mtimeMs, ctimeMs: stamp.ctimeMs, dirty: false, value }, PHASE_CACHE_MAX);
     return value;
-  } catch { return {}; }
+  } catch {
+    // 对话库瞬时被 Antigravity 写入锁住（SQLITE_BUSY）：保住上次阶段并标脏待下轮重试，避免把出错/中间态误洗成空对象
+    if (hit) { hit.dirty = true; return hit.value; }
+    return {};
+  }
 }
 
-function readSingleDirActivity(since: number, dir: string, allDirs: string[], now: number, sharedSwarmMeta?: AgySwarmMeta): AgyActivity[] {
+function readSingleDirActivity(since: number, dir: string, allDirs: string[], now: number, sharedSwarmMeta?: AgySwarmMeta): { items: AgyActivity[]; readFailed: boolean } {
   const file = path.join(dir, "conversation_summaries.db");
-  const sumStamp = antigravityStamp(file);
-  if (!sumStamp) return [];
+  const sumStamp = antigravityCacheStamp(file);
+  if (!sumStamp) return { items: [], readFailed: false };
   let rows: Record<string, unknown>[] = [];
   let parentRows: { conversation_id?: string; parent_id?: string }[] = [];
-  const cachedSum = summaryRowsCache.get(file);
-  if (cachedSum && cachedSum.size === sumStamp.size && cachedSum.mtimeMs === sumStamp.mtimeMs) {
+  let readFailed = false;
+  const sumKey = file.toLowerCase();
+  const cachedSum = summaryRowsCache.get(sumKey);
+  if (cachedSum && !cachedSum.dirty && cachedSum.size === sumStamp.size && cachedSum.mtimeMs === sumStamp.mtimeMs && cachedSum.ctimeMs === sumStamp.ctimeMs) {
     rows = cachedSum.rows;
     parentRows = cachedSum.parentRows;
   } else {
@@ -1532,8 +1566,18 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
         if (pStmt) parentRows = pStmt.all() as { conversation_id?: string; parent_id?: string }[];
       });
       if (summaryRowsCache.size > 8) summaryRowsCache.clear();
-      summaryRowsCache.set(file, { size: sumStamp.size, mtimeMs: sumStamp.mtimeMs, rows, parentRows });
-    } catch { return []; }
+      summaryRowsCache.set(sumKey, { size: sumStamp.size, mtimeMs: sumStamp.mtimeMs, ctimeMs: sumStamp.ctimeMs, dirty: false, rows, parentRows });
+    } catch {
+      // conversation_summaries.db 正在写入或做 WAL checkpoint（SQLITE_BUSY）：保留上次缓存并标脏待下轮重试，绝不返回空表清空桌宠会话跟踪态
+      readFailed = true;
+      if (cachedSum) {
+        cachedSum.dirty = true;
+        rows = cachedSum.rows;
+        parentRows = cachedSum.parentRows;
+      } else {
+        return { items: [], readFailed: true };
+      }
+    }
   }
 
   const swarmMeta = sharedSwarmMeta ?? antigravitySwarmMeta(allDirs);
@@ -1595,22 +1639,23 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     return "";
   };
   /** coldSumAt：传了就允许对「摘要行没变、库也很久没动」的空闲对话复用冷 stamp（见 coldStampCache）；在跑的对话不传，永远现查。 */
-  const stampFor = (db: string, skipStaleCheck: boolean, coldSumAt?: number): { size: number; mtimeMs: number } | null => {
+  const stampFor = (db: string, skipStaleCheck: boolean, coldSumAt?: number): AgyCacheStamp | null => {
     if (!db) return null;
+    const dbKey = db.toLowerCase();
     if (!skipStaleCheck) {
-      const stale = lruGet(staleDbCache, db);
+      const stale = lruGet(staleDbCache, dbKey);
       if (stale && now - stale.checkedAt < STALE_DB_TTL_MS && stale.mtimeMs < since - 30 * 60_000) return null;
     }
-    const coldKey = coldSumAt !== undefined ? db.toLowerCase() : "";
+    const coldKey = coldSumAt !== undefined ? dbKey : "";
     if (coldKey) {
       const cold = lruGet(coldStampCache, coldKey);
       if (cold && cold.sumAt === coldSumAt && cold.checkedAt <= now && now - cold.checkedAt < COLD_STAMP_TTL_MS && now - cold.stamp.mtimeMs > COLD_STAMP_AGE_MS) return cold.stamp;
     }
-    const stamp = antigravityStamp(db);
+    const stamp = antigravityCacheStamp(db);
     if (stamp && stamp.mtimeMs < since - 30 * 60_000) {
-      lruSet(staleDbCache, db, { mtimeMs: stamp.mtimeMs, checkedAt: now }, 8192);
+      lruSet(staleDbCache, dbKey, { mtimeMs: stamp.mtimeMs, checkedAt: now }, 8192);
     } else if (stamp) {
-      staleDbCache.delete(db);
+      staleDbCache.delete(dbKey);
     }
     if (coldKey) {
       if (stamp) lruSet(coldStampCache, coldKey, { stamp, sumAt: coldSumAt as number, checkedAt: now }, 8192);
@@ -1693,22 +1738,24 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     );
     const sumRunning = !killed && (statusRunning || (notFullyIdle && !swarmParked));
 
+    const lastRunAt = recentRunning.get(lower) ?? 0;
+    const justRan = lastRunAt > 0 && now - lastRunAt <= PHASE_IDLE_MS;
     const needStamp =
       forceKeep ||
       sumRunning ||
       swarmWorking ||
+      justRan ||
       sumAt >= since ||
       (!killed && sumAt === 0) ||
       Boolean(swarmWorker) ||
       Boolean(swarmCoord);
     const db = needStamp ? resolveConvDb(id) : "";
-    // 在跑 / Swarm 相关 / 强制保留的对话现查；其余空闲对话允许复用冷 stamp
-    const hot = forceKeep || statusRunning || sumRunning || swarmWorking || notFullyIdle || Boolean(swarmWorker) || Boolean(swarmCoord);
-    const stamp = needStamp ? stampFor(db, forceKeep || sumRunning || swarmWorking || sumAt >= since, hot ? undefined : sumAt) : null;
-    if (!forceKeep && !sumRunning && !swarmWorking && sumAt < since && (!stamp || stamp.mtimeMs < since)) return null;
+    // 在跑 / 刚跑完 / Swarm 相关 / 强制保留的对话现查；其余空闲对话允许复用冷 stamp
+    const hot = forceKeep || statusRunning || sumRunning || swarmWorking || justRan || notFullyIdle || Boolean(swarmWorker) || Boolean(swarmCoord);
+    const stamp = needStamp ? stampFor(db, forceKeep || sumRunning || swarmWorking || justRan || sumAt >= since, hot ? undefined : sumAt) : null;
+    if (!forceKeep && !sumRunning && !swarmWorking && !justRan && sumAt < since && (!stamp || stamp.mtimeMs < since)) return null;
 
     // 主对话：在跑、刚动过（PHASE_IDLE_MS 内）或上一轮还在跑的才读最后几步；两小时窗口里早已停下的历史对话不再每轮打开对话库
-    const lastRunAt = recentRunning.get(lower) ?? 0;
     const shouldReadPhase = Boolean(
       stamp && (
         statusRunning ||
@@ -1748,10 +1795,12 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
       ownActive = running;
     }
 
-    const at = running
+    const baseAt = running
       ? Math.max(sumAt, stamp?.mtimeMs ?? 0, swarmWorker && swarmWorking ? (swarmWorker.member.updatedAt ?? 0) : 0)
       : (sumAt || stamp?.mtimeMs || 0);
-    if (!forceKeep && !running && at < since && !swarmCoord) return null;
+    // 刚从在跑停下的旧对话（如续接两小时前的会话且摘要时间未及时刷新）：保留并补足时间，避免被 since 截断漏掉完成事件
+    const at = !running && justRan && baseAt < since ? Math.max(baseAt, stamp?.mtimeMs ?? 0, lastRunAt) : baseAt;
+    if (!forceKeep && !running && !justRan && at < since && !swarmCoord) return null;
 
     const agentName = (typeof row.agent_name === "string" && row.agent_name.trim()) || swarmWorker?.member.name || desc?.typeName || undefined;
     const swarmAliveWorkers = !nested && swarmCoord
@@ -1876,17 +1925,25 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
   for (const [lower, at] of recentRunning) if (now - at > PHASE_IDLE_MS || recentRunning.size > RECENT_RUNNING_MAX) recentRunning.delete(lower);
 
   // Drop idle swarm coordinators whose last update is older than `since` when no workers are active.
-  return [...byId.values()].filter((item) => item.running || item.at >= since);
+  const items = [...byId.values()].filter((item) => item.running || item.at >= since || (recentRunning.get(item.id.toLowerCase()) ?? 0) > now - PHASE_IDLE_MS);
+  return { items, readFailed };
 }
 
 /** 最近 since 之后动过的对话（支持同时扫描 Antigravity IDE 与 Antigravity CLI 目录并按会话合并）。读不到返回空的。 */
 export function readAntigravityActivity(since: number, dir: string | string[] = antigravityDirs(), now = Date.now()): AgyActivity[] {
   const dirs = Array.isArray(dir) ? dir : [dir];
   const sharedSwarm = antigravitySwarmMeta(dirs);
-  if (dirs.length === 1) return readSingleDirActivity(since, dirs[0], dirs, now, sharedSwarm);
+  if (dirs.length === 1) {
+    const res = readSingleDirActivity(since, dirs[0], dirs, now, sharedSwarm);
+    if (res.readFailed) partialActivityReads.add(res.items);
+    return res.items;
+  }
   const merged = new Map<string, AgyActivity>();
+  let anyReadFailed = false;
   for (const d of dirs) {
-    for (const item of readSingleDirActivity(since, d, dirs, now, sharedSwarm)) {
+    const res = readSingleDirActivity(since, d, dirs, now, sharedSwarm);
+    if (res.readFailed) anyReadFailed = true;
+    for (const item of res.items) {
       const prev = merged.get(item.id);
       if (!prev) {
         merged.set(item.id, item);
@@ -1933,7 +1990,9 @@ export function readAntigravityActivity(since: number, dir: string | string[] = 
       });
     }
   }
-  return [...merged.values()];
+  const out = [...merged.values()];
+  if (anyReadFailed) partialActivityReads.add(out);
+  return out;
 }
 
 /* ---------------- 额度（本机 language server） ---------------- */
@@ -2033,7 +2092,7 @@ function countLiveHubsInDir(root: string): number {
 
 function countDirLiveConcurrency(dir: string, allDirs: string[], now: number): { requests: number; clients: number; upstream: number } {
   const hubs = countLiveHubsInDir(dir);
-  const items = readSingleDirActivity(now - 5 * 60_000, dir, allDirs, now);
+  const items = readSingleDirActivity(now - 5 * 60_000, dir, allDirs, now).items;
   const activeRoots = items.filter((item) => !item.nested && item.running && now - item.at <= 5 * 60_000);
   let requests = 0;
   for (const root of activeRoots) {

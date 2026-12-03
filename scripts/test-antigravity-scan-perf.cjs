@@ -17,15 +17,36 @@ fs.mkdirSync(home, { recursive: true });
 const sqlite = require('node:sqlite');
 const { DatabaseSync } = sqlite;
 const agy = require('../build/core/antigravity');
+const activity = require('../build/core/agent-activity');
 const paths = require('../build/core/paths');
 
-// 数对话库被打开了几次（antigravity.ts 每次打开都现取 require('node:sqlite').DatabaseSync）
+// 数对话库被打开了几次（antigravity.ts 每次打开都现取 require('node:sqlite').DatabaseSync），也支持按路径注入瞬时 SQLITE_BUSY
 let opens = 0;
-sqlite.DatabaseSync = class extends DatabaseSync { constructor(...args) { super(...args); opens++; } };
+let failOpenPredicate = null;
+sqlite.DatabaseSync = class extends DatabaseSync {
+  constructor(file, ...rest) {
+    if (failOpenPredicate && failOpenPredicate(String(file))) {
+      const err = new Error('database is locked');
+      err.code = 'ERR_SQLITE_ERROR';
+      throw err;
+    }
+    super(file, ...rest);
+    opens++;
+  }
+};
 const countOpens = fn => { opens = 0; const value = fn(); return { value, opens }; };
 
 let checks = 0;
-const check = (name, fn) => { fn(); checks++; console.log('PASS ' + name); };
+const asyncChecks = [];
+const check = (name, fn) => {
+  const res = fn();
+  if (res && typeof res.then === 'function') {
+    asyncChecks.push(res.then(() => { checks++; console.log('PASS ' + name); }));
+  } else {
+    checks++;
+    console.log('PASS ' + name);
+  }
+};
 const KEEP_MS = 2 * 60 * 60_000;
 const sqlTime = ms => new Date(ms).toISOString().replace('T', ' ').replace('Z', '0000+00:00');
 const uuid = (group, i) => `${group}${String(i).padStart(7, '0')}-1111-4000-8000-${String(i).padStart(12, '0')}`;
@@ -138,6 +159,94 @@ try {
     assert.equal(third.find(item => item.id === Z)?.running, true, '冷 stamp 过期后现查，没有 watcher 也不会漏掉');
   });
 
+  check('antigravity scan: SQLITE_BUSY on conversation_summaries.db keeps cached rows and preserves ActivityScanner finished event', () => {
+    const now = Date.now();
+    const d = makeDir('busy-summary'); opened.push(d);
+    const id = uuid('e', 1);
+    d.put(id, 'CASCADE_RUN_STATUS_RUNNING', now - 10_000);
+    d.steps(id, [[14, 3], [15, 8]], now - 5_000);
+    const sumPath = path.join(d.dir, 'conversation_summaries.db');
+
+    // 先跑一次把会话记进缓存与 recentRunning
+    const first = agy.readAntigravityActivity(now - KEEP_MS, [d.dir], now);
+    assert.equal(first.find(item => item.id === id)?.running, true);
+    assert.equal(agy.isAntigravityActivityPartial(first), false);
+
+    // 模拟完成写回 + fs.watch 提示，但读取摘要库瞬间撞上 SQLITE_BUSY
+    d.put(id, 'CASCADE_RUN_STATUS_IDLE', now + 1000);
+    d.steps(id, DONE, now + 1000);
+    agy.noteAntigravityFileChanged(sumPath + '-shm');
+    failOpenPredicate = file => file.toLowerCase() === sumPath.toLowerCase();
+    try {
+      const busyRead = agy.readAntigravityActivity(now + 1000 - KEEP_MS, [d.dir], now + 1000);
+      assert.equal(agy.isAntigravityActivityPartial(busyRead), true, '遇 SQLITE_BUSY 应标记部分失败');
+      assert.equal(busyRead.some(item => item.id === id), true, '有旧缓存时回退旧摘要行，不返回空数组误删跟踪态');
+    } finally {
+      failOpenPredicate = null;
+    }
+
+    // 下一轮锁释放后应立刻重读（因缓存已标脏）并拿到 IDLE + ended=ok
+    const recovered = agy.readAntigravityActivity(now + 2000 - KEEP_MS, [d.dir], now + 2000);
+    assert.equal(agy.isAntigravityActivityPartial(recovered), false);
+    const item = recovered.find(it => it.id === id);
+    assert.equal(item?.running, false);
+    assert.equal(item?.ended, 'ok');
+  });
+
+  check('antigravity scan: SQLITE_BUSY on conversation_summaries.db even without cache never wipes ActivityScanner.agy', async () => {
+    const now = Date.now();
+    const d = makeDir('busy-nocache'); opened.push(d);
+    const id = uuid('f', 1);
+    d.put(id, 'CASCADE_RUN_STATUS_RUNNING', now - 5000);
+    d.steps(id, [[14, 3], [15, 8]], now - 2000);
+    const sumPath = path.join(d.dir, 'conversation_summaries.db');
+    const none = path.join(root, 'none-busy');
+    let clock = now;
+    const scanner = new activity.ActivityScanner({ claude: none, codex: none, codexIndex: path.join(root, 'none-busy.jsonl'), antigravity: d.dir }, () => clock);
+
+    const s1 = await scanner.scan();
+    assert.deepEqual(s1.running.map(t => t.key), ['antigravity:' + id], '首次扫描看到在跑');
+    assert.deepEqual(s1.finished, []);
+
+    // 完成写库时摘要库锁住且对话库也在锁
+    clock += 1500;
+    d.put(id, 'CASCADE_RUN_STATUS_IDLE', clock);
+    d.steps(id, DONE, clock);
+    agy.noteAntigravityFileChanged(sumPath + '-wal');
+    failOpenPredicate = file => file.toLowerCase() === sumPath.toLowerCase();
+    try {
+      const s2 = await scanner.scan();
+      assert.deepEqual(s2.finished, [], '锁住这一轮不误报也不清零');
+    } finally {
+      failOpenPredicate = null;
+    }
+
+    // 下一轮恢复后，必须补发 finished（若 this.agy 被清空则会漏报）
+    clock += 1500;
+    const s3 = await scanner.scan();
+    assert.deepEqual(s3.running, []);
+    assert.deepEqual(s3.finished, ['antigravity:' + id], '锁恢复后准确触发一次完成事件');
+  });
+
+  check('antigravity scan: resumed conversation older than 2h keeps its completion event even when summary last_modified_time lags', () => {
+    const now = Date.now();
+    const d = makeDir('old-resumed'); opened.push(d);
+    const id = uuid('g', 1);
+    const staleAt = now - 3 * 60 * 60_000;
+    d.put(id, 'CASCADE_RUN_STATUS_RUNNING', staleAt);
+    d.steps(id, [[14, 3], [15, 8]], now - 5000);
+    const s1 = agy.readAntigravityActivity(now - KEEP_MS, [d.dir], now);
+    assert.equal(s1.find(item => item.id === id)?.running, true);
+    // 变成 IDLE，但摘要表 last_modified_time 仍停在 3 小时前
+    d.put(id, 'CASCADE_RUN_STATUS_IDLE', staleAt);
+    d.steps(id, DONE, staleAt);
+    const s2 = agy.readAntigravityActivity(now + 1500 - KEEP_MS, [d.dir], now + 1500);
+    const item = s2.find(it => it.id === id);
+    assert.ok(item, '刚从在跑停下的旧对话不应因 sumAt < since 被过滤掉');
+    assert.equal(item.running, false);
+    assert.equal(item.ended, 'ok');
+  });
+
   check('cleanStaleTempFiles: removes only our own atomic-write leftovers older than a day', () => {
     const data = path.join(root, 'tmp-clean');
     fs.mkdirSync(path.join(data, 'requests'), { recursive: true });
@@ -155,11 +264,19 @@ try {
     assert.deepEqual(paths.cleanStaleTempFiles(path.join(root, 'missing')), { removed: 0, bytes: 0 }, '目录不存在不报错');
   });
 
-  console.log(`${checks}/${checks} antigravity scan perf checks passed`);
+  Promise.all(asyncChecks).then(() => {
+    console.log(`${checks}/${checks} antigravity scan perf checks passed`);
+  }).catch((error) => {
+    console.error('FAIL', error);
+    process.exitCode = 1;
+  }).finally(() => {
+    sqlite.DatabaseSync = DatabaseSync;
+    for (const d of opened) { try { d.sum.close(); } catch { /* 已关 */ } }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 } catch (error) {
   console.error('FAIL', error);
   process.exitCode = 1;
-} finally {
   sqlite.DatabaseSync = DatabaseSync;
   for (const d of opened) { try { d.sum.close(); } catch { /* 已关 */ } }
   fs.rmSync(root, { recursive: true, force: true });

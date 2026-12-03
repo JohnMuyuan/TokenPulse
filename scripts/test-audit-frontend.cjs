@@ -211,6 +211,44 @@ async function main() {
     closedCtx.state = 'closed';
     assert.equal(s2.PulsePetSound.play('error', 0.4), true);
     assert.equal(created, before + 2, 'closed AudioContext must be recreated');
+
+    // Hanging resume() on suspended AudioContext must time out, discard stale context, and recover on a fresh one
+    let hangCreated = 0, hangClosed = 0, hangGains = 0;
+    const timers = [];
+    class HangingAudioContext {
+      constructor() {
+        hangCreated += 1;
+        this.state = hangCreated === 1 ? 'suspended' : 'running';
+        this.currentTime = 0;
+        this.destination = {};
+      }
+      resume() { return new Promise(() => {}); }
+      close() { this.state = 'closed'; hangClosed += 1; return Promise.resolve(); }
+      createGain() {
+        hangGains += 1;
+        return { gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {} };
+      }
+      createOscillator() { return { type: '', frequency: { value: 0 }, connect() {}, start() {}, stop() {} }; }
+    }
+    const s3 = {
+      console, Math, Number, Set, Object, Promise,
+      AudioContext: HangingAudioContext,
+      setTimeout: (fn) => { timers.push(fn); return timers.length; },
+      clearTimeout: () => {},
+    };
+    s3.window = s3; s3.globalThis = s3;
+    vm.runInNewContext(readRenderer('pet-sound.js'), s3, { filename: 'pet-sound.js' });
+    assert.equal(s3.PulsePetSound.play('done', 0.8), true);
+    assert.equal(hangCreated, 1);
+    assert.equal(hangGains, 0, 'waiting on hanging resume');
+    assert.ok(timers.length >= 1, 'resume timeout timer must be scheduled');
+    timers[0]();
+    assert.equal(hangClosed, 1, 'wedged suspended AudioContext must be closed on timeout');
+    assert.equal(hangCreated, 2, 'fresh AudioContext must be created after resume timeout');
+    assert.ok(hangGains > 0, 'pending done chime must play on fresh AudioContext');
+    const gainsAfterRecover = hangGains;
+    assert.equal(s3.PulsePetSound.play('done', 0.8), true);
+    assert.ok(hangGains > gainsAfterRecover, 'subsequent plays must keep working instead of deadlocking');
   });
 
   // 5. pet-theme.js uses localName === 'img' (case-insensitive across HTML/SVG)

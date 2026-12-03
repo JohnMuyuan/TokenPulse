@@ -1603,6 +1603,30 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
         running: false, ownRunning: false, phase: 'thinking', nested: false, since: clock - 2500, at: clock, ended: 'ok',
       }];
       assert.deepEqual((await scanner.scan()).finished, ['antigravity:script-conv'], '真正产出最终回复时才报一次完成音');
+
+      // 场景 6：摘要库先变 IDLE、但对话库最终文本回复晚于 AGY_SCRIPT_HANDOFF_MS 才落盘（pendingContinuation 延迟转 false）→ 补报一次完成音且不重复
+      clock += 10_000;
+      payload = [{
+        id: 'late-flush', title: '大库延迟落盘', workspace: 'D:\\work\\TokenPulse',
+        running: true, ownRunning: true, phase: 'tool', tool: 'run_command', nested: false, since: clock - 2000, at: clock,
+      }];
+      assert.deepEqual((await scanner.scan()).finished, []);
+      clock += 1500;
+      payload = [{
+        id: 'late-flush', title: '大库延迟落盘', workspace: 'D:\\work\\TokenPulse',
+        running: false, ownRunning: false, pendingContinuation: true, phase: 'thinking', nested: false, since: clock - 3500, at: clock, ended: 'ok',
+      }];
+      assert.deepEqual((await scanner.scan()).finished, [], '摘要先变 IDLE 但尚无最终回复时先静默等待');
+      clock += activity.AGY_SCRIPT_HANDOFF_MS + 500;
+      assert.deepEqual((await scanner.scan()).finished, [], '超过 5s 仍停在 pendingContinuation 时不误报');
+      clock += 2000;
+      payload = [{
+        id: 'late-flush', title: '大库延迟落盘', workspace: 'D:\\work\\TokenPulse',
+        running: false, ownRunning: false, pendingContinuation: false, phase: 'thinking', nested: false, since: clock - 11_000, at: clock, ended: 'ok',
+      }];
+      assert.deepEqual((await scanner.scan()).finished, ['antigravity:late-flush'], '最终回复晚落盘后补报一次完成事件');
+      clock += 2000;
+      assert.deepEqual((await scanner.scan()).finished, [], '晚落盘补报只响一次，不重复');
     } finally {
       agyMod.readAntigravityActivity = origRead;
     }
