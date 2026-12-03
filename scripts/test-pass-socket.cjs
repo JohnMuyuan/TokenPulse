@@ -92,7 +92,7 @@ async function sameMessages(actual, expected, compressed) {
   const request = (text, model) => JSON.stringify({ type: "response.create", model, service_tier: model === "gpt-qa-mini" ? "default" : "priority", reasoning: { effort: "high" }, input: [{ role: "user", content: [{ type: "input_text", text }] }] });
   // 回复很长（解压后二十多万字）、用量在最后：压缩连接上也要读得到
   const filler = Array.from({ length: 6000 }, (_, index) => `reply-text line ${index} ${(index * 7919).toString(36)}`).join(" ");
-  const completed = (output) => JSON.stringify({ type: "response.completed", response: { id: "resp_1", tool_usage: { image_gen: { input_tokens: 0, input_tokens_details: { image_tokens: 0, text_tokens: 0 }, output_tokens: 0, output_tokens_details: { image_tokens: 0, text_tokens: 0 }, total_tokens: 0 } }, output: [{ type: "message", content: [{ type: "output_text", text: "hello reply-text " + filler }] }], usage: { input_tokens: 5000, input_tokens_details: { cached_tokens: 4000 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 100 }, total_tokens: 5000 + output }, metadata: { trailing: "after-usage ".repeat(4000) } } });
+  const completed = (usage) => JSON.stringify({ type: "response.completed", response: { id: "resp_1", tool_usage: { image_gen: { input_tokens: 0, input_tokens_details: { image_tokens: 0, text_tokens: 0 }, output_tokens: 0, output_tokens_details: { image_tokens: 0, text_tokens: 0 }, total_tokens: 0 } }, output: [{ type: "message", content: [{ type: "output_text", text: "hello reply-text " + filler }] }], usage, metadata: { trailing: "after-usage ".repeat(4000) } } });
   try {
     /* ---------- 不压缩 ---------- */
     const up = fakeUpstream();
@@ -120,7 +120,7 @@ async function sameMessages(actual, expected, compressed) {
     up.send(frame(JSON.stringify({ type: "response.output_item.added", item: { type: "message" } })));
     up.send(frame(JSON.stringify({ type: "response.output_text.delta", delta: "hello " })));
     await delay(250);
-    up.send(frame(completed(300)));
+    up.send(frame(completed({ output_tokens: 300, total_tokens: 5300, input_tokens: 5000, input_tokens_details: { cached_tokens: 4000 } })));
     await until(() => logs.length === 1, "第一次请求的记录");
     const firstForwardedBytes = up.received.length;
     // 第二次请求走同一条连接；这次官方报错
@@ -132,7 +132,8 @@ async function sameMessages(actual, expected, compressed) {
     await sameMessages(client.received, up.sent, false);
 
     const [one, two] = logs;
-    assert.deepEqual([one.pass, one.app, one.method, one.path, one.status, one.model, one.effort, one.input, one.output, one.cacheRead, one.host], [true, "codex", "WS", "/responses", 200, "gpt-qa-model", "high", 5000, 300, 4000, `127.0.0.1:${target}`]);
+    assert.deepEqual([one.input, one.output, one.cacheRead], [5000, 300, 4000], "用量按 response.usage 的字段名读取，与字段顺序无关");
+    assert.deepEqual([one.pass, one.app, one.method, one.path, one.status, one.model, one.effort, one.host], [true, "codex", "WS", "/responses", 200, "gpt-qa-model", "high", `127.0.0.1:${target}`]);
     assert.ok(one.firstByteMs >= 280 && one.firstByteMs < 1500, "首字节延迟约 300 毫秒：" + one.firstByteMs);
     assert.ok(one.firstTokenMs >= one.firstByteMs + 120, "第一段内容比第一个字节晚：" + one.firstTokenMs);
     // 开始出字 = 第一个 output_item.added（和第一段内容同时到），不是 response.created
@@ -165,18 +166,27 @@ async function sameMessages(actual, expected, compressed) {
     assert.equal(packed.handshakes[0].headers["sec-websocket-extensions"], "permessage-deflate; client_max_window_bits");
     assert.match(zipClient.head, /Sec-WebSocket-Extensions: permessage-deflate/);
     const squeezeUp = deflater(), squeezeDown = deflater();
-    for (const [model, output] of [["gpt-zip-a", 120], ["gpt-zip-b", 90]]) {
+    const samples = [
+      ["gpt-zip-a", { input_tokens: 5000, input_tokens_details: { cached_tokens: 4000 }, output_tokens: 120 }],
+      ["gpt-zip-b", { input_tokens: 5000, output_tokens: 90 }],
+      ["gpt-zip-c", null],
+    ];
+    for (const [model, usage] of samples) {
       const beforePackedBytes = packed.received.length;
       zipClient.send(frame(await squeezeUp(request("zip " + "y".repeat(5000), model)), { mask: true, rsv1: true }));
       await until(() => packed.received.length > beforePackedBytes, "官方收到压缩的请求");
       packed.send(frame(await squeezeDown(JSON.stringify({ type: "response.created" })), { rsv1: true }));
       await delay(260);
-      packed.send(frame(await squeezeDown(completed(output)), { rsv1: true }));
+      packed.send(frame(await squeezeDown(completed(usage)), { rsv1: true }));
       await until(() => logs.some((entry) => entry.model === model), "压缩连接的记录 " + model);
     }
     await sameMessages(packed.received, zipClient.sent, true);
     await sameMessages(zipClient.received, packed.sent, true);
-    assert.deepEqual(logs.map((entry) => [entry.status, entry.model, entry.input, entry.output, entry.cacheRead, entry.tokensPerSec > 0]), [[200, "gpt-zip-a", 5000, 120, 4000, true], [200, "gpt-zip-b", 5000, 90, 4000, true]]);
+    assert.deepEqual(logs.map((entry) => [entry.status, entry.model, entry.input, entry.output, entry.cacheRead, entry.tokensPerSec > 0]), [
+      [200, "gpt-zip-a", 5000, 120, 4000, true],
+      [200, "gpt-zip-b", 5000, 90, undefined, true],
+      [200, "gpt-zip-c", undefined, undefined, undefined, false],
+    ], "缓存明细缺失时仍测速，总用量缺失时不读取工具的用量");
     zipClient.socket.destroy(); packed.close();
     console.log("PASS pass-through socket: compressed application messages preserved with independent contexts; a reply cut short is recorded as unfinished");
 

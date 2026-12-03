@@ -636,6 +636,7 @@ export async function tunnelPass(req: http.IncomingMessage, socket: Duplex, head
   let opened = false, ended = false;
   type Turn = { lane: string; id: string; event: string; inference: boolean; model: string; effort: string; tier: string; started: number; firstAt: number; firstTokenAt: number; genAt: number; bytes: number; requestBytes: number; grab: Grab };
   const lanes = new Map<string, Turn[]>(), byId = new Map<string, Turn>(), byEvent = new Map<string, Turn>();
+  const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   const closeTurn = (turn: Turn, status: number, extra: Partial<ProxyLog> = {}) => {
     const queue = lanes.get(turn.lane);
     if (!queue?.includes(turn)) return;
@@ -643,11 +644,11 @@ export async function tunnelPass(req: http.IncomingMessage, socket: Duplex, head
     if (turn.id) byId.delete(turn.id);
     if (turn.event) byEvent.delete(turn.event);
     if (!turn.inference) return;
-    const endAt = Date.now(), usage = turn.grab.usage;
+    const endAt = Date.now();
     log(entry({ at: endAt, model: turn.model, status, ms: endAt - turn.started, requestBytes: turn.requestBytes, responseBytes: turn.bytes,
       ...(turn.model ? { requestModel: turn.model } : {}), ...(turn.effort ? { effort: turn.effort } : {}), ...(turn.tier ? { tier: turn.tier } : {}),
       ...(turn.firstAt ? { firstByteMs: turn.firstAt - turn.started } : {}), ...(turn.firstTokenAt ? { firstTokenMs: turn.firstTokenAt - turn.started } : {}),
-      ...(usage ? { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, ...(status < 400 ? speedOf(usage.output, endAt - (turn.genAt || turn.firstAt || turn.started)) : {}) } : {}),
+      ...(status < 400 ? speedOf(extra.output, endAt - (turn.genAt || turn.firstAt || turn.started)) : {}),
       ...returnedOf(turn.grab), ...extra }));
   };
   let closeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -750,7 +751,16 @@ export async function tunnelPass(req: http.IncomingMessage, socket: Duplex, head
       if (!turn.firstTokenAt && /\.delta$/.test(type)) turn.firstTokenAt = at;
       if (/^response\.(completed|failed|incomplete|cancelled|canceled)$/.test(type) || type === 'error') {
         const status = type === 'response.completed' ? 200 : Number(json.status) || (type.includes('cancel') ? 499 : 500);
-        closeTurn(turn, status, status >= 400 ? { error: 'HTTP ' + status + ' · ' + type } : {});
+        // Use the response total directly. Field order and tool usage are independent of it.
+        const usage = json.response?.usage;
+        closeTurn(turn, status, {
+          ...(usage ? {
+            input: tokenCount(usage.input_tokens),
+            output: tokenCount(usage.output_tokens),
+            cacheRead: tokenCount(usage.input_tokens_details?.cached_tokens),
+          } : {}),
+          ...(status >= 400 ? { error: 'HTTP ' + status + ' · ' + type } : {}),
+        });
       }
     }
     local.send(data, { binary }, error => { if (error) close(); });

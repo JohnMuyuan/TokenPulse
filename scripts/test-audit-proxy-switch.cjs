@@ -10,7 +10,7 @@ const path = require("node:path");
 const WebSocket = require("ws");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "tokenpulse-audit-w1-"));
-process.env.HOME = process.env.USERPROFILE = path.join(root, "home");
+process.env.AGENT_SWITCH_HOME = process.env.HOME = process.env.USERPROFILE = path.join(root, "home");
 process.env.TOKENPULSE_DATA_DIR = path.join(root, "data");
 for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "TOKENPULSE_DSH_HOME"]) {
   delete process.env[k];
@@ -277,6 +277,14 @@ async function check(name, fn) {
       assert.ok(cred1.includes("TOKENPULSE_ROUTE: ds-key-12345678"), "wrote ref into refs: {}");
 
       // Enable local route, make an external edit to cordis.patch.yml and .credentials.yaml, then disable local route
+      const portProbe = http.createServer();
+      await new Promise((resolve, reject) => {
+        portProbe.once("error", reject);
+        portProbe.listen(0, "127.0.0.1", resolve);
+      });
+      const { port } = portProbe.address();
+      await new Promise((resolve, reject) => portProbe.close((error) => error ? reject(error) : resolve()));
+      await agentSwitch.setProxyPort(port);
       await agentSwitch.setAppProxy("deepseek", true);
       const patchFile = path.join(dshDir, "cordis.patch.yml");
       fs.writeFileSync(patchFile, fs.readFileSync(patchFile, "utf8") + "\n- id: user-plugin\n", "utf8");
@@ -355,7 +363,7 @@ async function check(name, fn) {
     });
 
     console.log(`\nWave 1: ${passed}/${passed + failed} passed`);
-    if (failed > 0) process.exit(1);
+    if (failed > 0) process.exitCode = 1;
   } finally {
     try { agentSwitch.releaseAgentSwitch(); await agentSwitch.waitAgentProxyClosed(); } catch {}
     fs.rmSync(root, { recursive: true, force: true });
