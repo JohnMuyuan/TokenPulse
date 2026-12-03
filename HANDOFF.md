@@ -1,4 +1,62 @@
-# 当前接手入口 · `v0.4.14`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.16`（已发布至 GitHub Releases）
+
+## 最新已发布版本 · `v0.4.16` · 2026-12-03 · 修复桌宠任务完成无庆祝动作/无提示音及提示音挂起自愈
+
+- **Git 与发布**：[GitHub Release v0.4.16](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.16) 已正式公开并标记 `Latest`（Release ID `467686383`，`draft: false`，`prerelease: false`，发布时间 `2026-12-03T12:07:41Z`）。发布提交 `b66936e5519daf29ebe5250e7df23f4c18f369eb`（11 个文件）与签注标签 `v0.4.16`（`e9ea626168f27a9521b592e2c6a5b4d75477aab4`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容秘密模式扫描 `CACHED_SECRET_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
+- **起因与根因**：用户反馈桌宠“设置页试听会响，但任务完成时没动作也没声音”。核验本机 `prefs.json`（`deskPetSound=true`、`deskPetVolume=100`、`deskPetMute=[]`、`sounds.json={}`）、Windows 音量合成器（默认设备未静音、`TokenPulse` 音频会话音量 `100%`、未静音）与自定义主题包端到端播放均正常；定位到活动跟踪与音频恢复层缺陷：
+  1. **防 `SQLITE_BUSY` 清空 Antigravity 跟踪态与 Windows WAL 缓存失效**（[antigravity.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/antigravity.ts)、[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)）：`readSingleDirActivity()` 读 `conversation_summaries.db` 遇写锁/WAL checkpoint（`SQLITE_BUSY`）时不再返回空数组，改为回退已有 `summaryRowsCache` 并标脏待下轮重试，并通过 `WeakSet` 标记 `isAntigravityActivityPartial()`；`conversationPhase()` 遇 `SQLITE_BUSY` 保留上次缓存阶段并标脏待重试；`noteAntigravityFileChanged()` 同步将 `summaryRowsCache` 与 `phaseCache` 标脏（保留旧值兜底，兼容 Windows 大小写路径）；内部缓存戳纳入 `ctimeMs` 防开放写句柄 `mtime` 滞后；`desk-pet.ts` 的 `fs.watch` 同步监听 `.db-shm`；`buildItem()` 对刚从运行态转空闲的会话（`recentRunning` 内）不再因 `last_modified_time < since`（续接 2 小时前旧会话）被过滤丢弃。
+  2. **任务完成状态韧性与晚落盘补报**（[agent-activity.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/agent-activity.ts)）：`ActivityScanner.scan()` 在 `isAntigravityActivityPartial(rawItems)` 为 `true` 时跳过清空 `this.agy`；非 Swarm 对话在 `AGY_SCRIPT_HANDOFF_MS`（5 秒）内因大库刷盘滞后停在 `pendingContinuation=true` 静默收尾后，若 30 秒内（`AGY_LATE_FLUSH_MS`）落盘最终文本回复则补发一次 `finished` 且不重复；其余 CLI 会话与子代理 `fs.stat` 仅在 `ENOENT`/`ENOTDIR` 时删除跟踪项，避免 Windows 瞬时 `EBUSY`/`EPERM` 误清 `entry.last`。
+  3. **提示音 `AudioContext` 挂起超时自愈**（[pet-sound.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-sound.js)）：为 `ctx.state === 'suspended'` 的 `ctx.resume()` 增加 `1500 ms` 超时熔断与 `interrupted` 识别，超时或失败时清理 `pendingPlay`、销毁卡死上下文并重建 `AudioContext` 播放。
+  4. **回归测试与双语更新说明**（[test-antigravity-scan-perf.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-antigravity-scan-perf.cjs)、[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：新增 `SQLITE_BUSY` 保护、旧会话续接完成、`pendingContinuation` 晚落盘补报与 `AudioContext.resume()` 超时自愈回归，同步 `0.4.16` 中英文更新日志。
+- **验证结果（升版 `0.4.16` 后全量通过）**：
+  - `npm test`（`tsc -p tsconfig.json` + **83/83** 套 Node 套件，含 `test-antigravity-scan-perf.cjs` `9/9`、`test-antigravity-sessions.cjs` `9/9`、`test-desk-pet.cjs`、`test-audit-frontend.cjs` `9/9`、`test-memory-optimizations.cjs` `5/5`、`test-agent-activity-freshness.cjs` `22/22`、`test-features.cjs` 英文零漏翻）：退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`：**23/23** 通过，退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与 `TOKENPULSE_TEST_APP` 指向打包 `app.asar` 各 **3/3** 通过，退出 `0`。
+  - `git diff --check`：退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关页面脚本、`npm run test:update`、覆盖安装用户正式版软件真机验证。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`；`dist/win-unpacked/TokenPulse.exe` 文件版本 `0.4.16`、产品版本 `0.4.16.0`；`dist/win-unpacked/resources/app.asar` 核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.16`、`ASAR_CHECK_AGY_PARTIAL=true`、`ASAR_CHECK_ACT_LATEFLUSH=true`、`ASAR_CHECK_PET_SHM=true`、`ASAR_CHECK_SOUND_RECOVER=true`、`ASAR_CHECK_INTRO_0416=true`、`ASAR_CHECK_I18N_0416=true`；`dist/latest.yml` 的版本、SHA-512 与字节数均与 `TokenPulse-0.4.16-Setup.exe` 一致；发布说明位于 [release-0.4.16.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.16.md)。以下 4 项附件均已上传至 Release `467686383` 且远端 `state: uploaded`、字节数与 SHA-256 逐项匹配（`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/TokenPulse-0.4.16-Setup.exe`：`113,061,545` B，SHA-256 `ad0f335a6767e8a66348f9d927b296067dfa308d1e7785bf384c62209b0f1bfb`
+  - `dist/TokenPulse-0.4.16-Portable.exe`：`112,804,378` B，SHA-256 `000eb5d6fd0d7fde1fcacacb2dfc402549e47118d1a09eab8358dee842132031`
+  - `dist/TokenPulse-0.4.16-Setup.exe.blockmap`：`120,095` B，SHA-256 `93069478c50d6b4d732bacaf572f20852bb19d2a223d1c2be240dc82cdaa5e18`
+  - `dist/latest.yml`：`352` B，SHA-256 `23e229022dff8977841530ccd32e4c039df9dfe1bf553b2291871f6dff1a0293`
+- **占用与收尾**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`（用户正在运行的正式软件未动）；3 项 `build` 关键文件、2 项 `win-unpacked` 文件与 4 项 `v0.4.16` 发行资产共 9 项 `FileShare.None` 只读独占打开检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。
+
+---
+
+## 历史已发布版本 · `v0.4.15` · 2026-12-02 · 恢复 Codex 透明转发速度与桌宠回归
+
+- [GitHub Release v0.4.15](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.15) 已公开并标记 Latest（Release ID `467213830`，`draft: false`，`prerelease: false`，`2026-12-03T03:29:42Z`）。提交 `ad0524a4c7f2978f4bd64738c3d7fba98595a6cb` 和签注标签 `v0.4.15`（`723b5f89b7bb4f61e34a55cad5cd02d1e26a8e5c`）已原子推送并用 `git ls-remote` 核对。提交前暂存区新增内容秘密模式检查 `0` 命中。当前交接和已有未跟踪目录 `clawd-pet-extracted/` 留在本机。
+- `src/core/agent-proxy.ts` 从 Codex WebSocket 结束消息的 `response.usage` 读取总用量，以支持字段乱序或缓存明细缺失。`scripts/test-pass-socket.cjs` 覆盖回归，`renderer/intro.js` 与 `renderer/i18n.js` 同步中英文更新说明。桌宠审查覆盖主进程拖拽、命中、置顶和清理、原生辅助进程及渲染层交互，未发现阻塞发布的问题，未修改桌宠源码。
+- 首次 `npm test` 在 `scripts/test-audit-proxy-switch.cjs` 触发固定端口 `127.0.0.1:17621` 的 `EADDRINUSE`，退出 `1`。事后 `netstat` 未查到该端口的监听进程，未结束任何进程。测试改用临时端口和明确的临时主目录，失败分支保留退出清理。重跑 `npm test` 退出 `0`，83 套全过，代理审计 `13/13`。`electron --lang=zh-CN scripts/test-desk-pet-ui.cjs` `23/23`、`electron --lang=zh-CN scripts/test-intro-ui.cjs` `3/3`（源码及 `TOKENPULSE_TEST_APP` 指向打包 ASAR 各一次）、`electron scripts/test-updater.cjs` `17/17`、`git diff --check` 全部通过。
+- `npm run dist` 退出 `0`。`dist/win-unpacked/TokenPulse.exe` 产品版本 `0.4.15.0`，`dist/win-unpacked/resources/app.asar` 的包版本、测速修复、桌宠拖拽防护和中英文更新说明均核验通过。`dist/latest.yml` 的 SHA-512 和文件大小与安装包匹配。发布说明位于 `dist/release-0.4.15.md`。以下四个附件的 GitHub 上传状态、字节数和 SHA-256 均与本地核对成功。
+  - `dist/TokenPulse-0.4.15-Setup.exe`，`113059405` B，SHA-256 `21420a915d1229ee309c598f1bc46cf2a77ae2c668117deda90c30bd6ae2cb55`。
+  - `dist/TokenPulse-0.4.15-Portable.exe`，`112802242` B，SHA-256 `b949cc7508d91db55c30e06d678e732ff1223bb5d8f336be55067cdb649d2391`。
+  - `dist/TokenPulse-0.4.15-Setup.exe.blockmap`，`120151` B，SHA-256 `0e8964c5c4f145a7680f30f97bf83fe152b4bfd3fc20bcd673b50cfd5f468417`。
+  - `dist/latest.yml`，`352` B，SHA-256 `48701e941582736d3c9be2c987fb42b8df28dcb959d2037af6daa18a5ac069a6`。
+- 收尾时本轮进程均已退出，仓库与测试路径可执行进程 `0`，近期构建工具进程 `0`。3 项 `build` 关键文件、2 项 `win-unpacked` 文件和 4 项发行资产通过 `FileShare.None` 独占只读检查，句柄均即时关闭。未覆盖安装用户的正式软件，未执行真实 Codex 上游、独占全屏游戏实玩、其余独立 UI 页面的验证。
+
+## 本机技能安装 · 2026-12-02 · 完成
+
+- 审查 `op7418/Humanizer-zh` 固定提交 `f4518a8eab97b8bfebc66a89d34320a89bef6930`（技能修订 `2026-09-23`）。`git ls-tree -r HEAD` 和 `git fsck --no-reflogs` 成功。逐行检查技能及唯一 Python 结构测试脚本，未发现下载执行、凭证收集、数据外传或持久化行为。提示注入样例在测试夹具中。技能声明 `Read`、`Write`、`Edit` 和 `AskUserQuestion`，正文限定仅在用户要求修改文件时写回。
+- 只提取原版 `SKILL.md` 与 `LICENSE`，未执行仓库脚本。当前 Windows 用户下的安装目录分别为 `~/.agents/skills`、`~/.codex/skills`、`~/.claude/skills`、`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.grok/skills`、`~/.dsh/skills`、`~/.config/opencode/skills`、`~/.pi/agent/skills`、`~/.copilot/skills`、`~/.workbuddy-ai/skills`、`~/.cursor/skills`、`~/.kiro/skills`、`~/.codebuddy/skills`、`~/.openclaw/skills`、`~/.hermes/skills`、`~/.factory/skills`、`~/.commandcode/skills`，每处均为 `humanizer-zh/` 子目录。按用户要求跳过豆包和 Grok Bot。
+- `Get-FileHash -Algorithm SHA256` 独立复核 18 个目录共 36 个文件，全部一致。`SKILL.md` SHA-256 为 `95627fd4437d886f98032ccc62d79136e6310f1fc04e354bb86431795ff206df`。本机 Pi 的 `loadSkills` 在传入 `skillPaths: []` 和 `includeDefaults: true` 后识别到 1 个同名技能、0 条对应诊断，前两次调用因验证参数不完整失败。其余客户端只核对落盘、哈希和目录，未逐个启动或发送润色请求。若当前会话未刷新列表，下次新开会话时确认技能可见。
+- 审查临时目录已清理。本轮命令已结束；项目目录内运行进程及两项跳过的客户端均未检出。用 `FileShare.None` 检查 7 项关键文件，包括 `build/core/agent-proxy.js` 和 `dist` 原有发行文件、`win-unpacked` 可执行文件及 `app.asar`，全部成功且立即关闭句柄。TokenPulse 仍为 `0.4.14`，未编译、测试、打包、安装、提交或发布项目。原有源码和未跟踪目录保留。
+
+## 当前核查 · 2026-12-02 · Antigravity Ultra 30TB 周整窗折算（诊断完成）
+
+- 对 `v0.4.14` 的本机 Gemini 家庭组额度账本只读复算。12-02 19:10（太平洋时间）采样显示周池已用 `58.8%`，TokenPulse 归因为本机 `6.6%`、家庭组/他端 `52.2%`，本机参考费用 `$126.5686`。知识库 `2026.12.01` 逐请求重算该费用一致。首次快照折算 `$1,913.64`，19:10 快照为 `$1,906.54`。
+- `src/main/antigravity-quota.ts` 从最近三个合格周段按净百分比和 `0.55` 近期衰减加权。三段各折 `$2,094.00`、`$2,018.12`、`$1,140.29`，实际权重 `29.35% / 55.40% / 15.25%`。当前段 56 个有本机请求的区间中 48 个被判并发污染而整体排除，最终只采用 `$38.127 / 3.3436%`。独立复算 `$1,906.54`，同口径仅用入选的两个历史段为 `$2,044.40`，当前段将结果压低 `$137.86`。临时内存对照仅将当前周从并发参考基准的样本中移除，基准 `$1,356.28 → $1,615.71`、显示等效值 `$1,906.54 → $2,006.59`，证实本周还会反过来压低自己的并发校准基准。对照值用于归因，不作为真实容量或拟定补丁结果。
+- [Google Antigravity 套餐说明](https://antigravity.google/docs/plans?hl=en) 与 [Google One Ultra 帮助](https://support.google.com/googleone/answer/16286513?hl=en) 公开相对额度和刷新规则，未给 Ultra 30TB 周额度指定固定 API 美元等值。`$2,400` 暂作待核实的参照值。若继续修估算，先补高外部占比且本机净样本很少的回归，再校验当前段的权重和并发参考基准。历史对照仍未达到 `$2,400`。
+- `node -` 通过已有 `build/main/antigravity-quota.js` 只读复算，内存插桩只输出汇总，未写用户账本。`node scripts/test-antigravity-capacity.cjs` 通过 `13/13`，`git diff --check` 通过。本轮仅更新交接，未改 Antigravity 产品代码，未重新编译、打包、安装、提交或发布。原 `v0.4.14` 产物仍在 `dist/`。测试与复算进程均已退出，`build/main/antigravity-quota.js`、`win-unpacked` 两项关键文件及 `dist` 四项发行文件均通过独占只读打开检查，句柄立即关闭。
+
+## 发布前记录 · 2026-12-02 · `v0.4.14` 工作区的 Codex 透明转发测速修复（已纳入 `v0.4.15`）
+
+- 本轮完成 Codex 透明转发缺少 Token/秒的源码修复。基线 `package.json` 为 `0.4.14`，`main` 位于 `d1a936c`，已有未跟踪目录 `clawd-pet-extracted/`。
+- 只读汇总本机账本发现 92 条成功的 Codex WebSocket 透明转发记录均缺少输出 Token 数和速度。按响应 ID 匹配到的 73 条请求均有会话侧输出 Token，其中 72 条的输出量和首字后时长已达到测速所需量级。原采集逻辑用 `Grab` 的正则读取用量，要求 `input_tokens`、`input_tokens_details`、`output_tokens` 紧邻且固定排序。调整模拟响应的字段顺序即可复现漏读实际用量、误取工具用量，以及速度缺失。
+- `src/core/agent-proxy.ts` 在 WebSocket 结束消息上直接按字段名读取 `response.usage`，独立读取可选的缓存明细。`scripts/test-pass-socket.cjs` 覆盖乱序字段、压缩连接、缺少缓存明细以及缺少响应总用量时的表现。历史缺失的速度没有补录。
+- 验证使用 Node `--experimental-transform-types` 在内存中加载当前 TS 源码。命令为 `node --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-transform-types - <测试脚本>`，标准输入中的 `registerHooks` 将测试里的 `build` 模块引用映射到 `src` 对应文件，并为源码相对导入补 `.ts`。`test-pass-socket.cjs` 修复前断言退出 `1`（实际 `0 / 0 / undefined`，期望 `5000 / 300 / 4000`），修复后退出 `0`。`test-pass-through.cjs`、`test-pass-grok.cjs`、`test-request-timing.cjs`（7/7）、`test-pass-speed.cjs`、`test-speed-regressions.cjs`、`node --check scripts/test-pass-socket.cjs` 与 `git diff --check` 均退出 `0`。
+- 按用户要求，本轮未执行项目编译、打包、全量 `npm test`、真实 Codex 上游复测、安装、提交或发布。最新产物仍是原 `v0.4.14` 的 `dist/TokenPulse-0.4.14-Setup.exe`、`dist/TokenPulse-0.4.14-Portable.exe` 和 `dist/win-unpacked/TokenPulse.exe`。后续获准编译安装时，可在 Codex 透明转发下用一条有输出的新请求核对请求明细和模型速度走势。
+- 本轮测试子进程均已退出。`Get-Process` 检查发现仓库内可执行进程数为 `0`，最近五分钟启动的 Node 进程数为 `0`，CIM 命令行枚举在当前环境不可用。从项目根目录以 `FileShare.None` 只读打开检查 `build/core/agent-proxy.js`、两项 `win-unpacked` 关键文件和四项 `dist` 发行文件，共 7 项通过，所有句柄均在 `finally` 关闭。
 
 ## 最新已发布版本 · `v0.4.14` · 2026-12-02 · 修复 `v0.4.13` 桌宠悬停误穿透无法拖动及跨进程异步置顶
 
