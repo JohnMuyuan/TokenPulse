@@ -1,6 +1,31 @@
-# 当前接手入口 · `v0.4.16`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.17`（已发布至 GitHub Releases）
 
-## 最新已发布版本 · `v0.4.16` · 2026-12-03 · 修复桌宠任务完成无庆祝动作/无提示音及提示音挂起自愈
+## 最新已发布版本 · `v0.4.17` · 2026-12-03 · 新增周期结束额度预计消耗的半透明延伸显示
+
+- **Git 与发布**：[GitHub Release v0.4.17](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.17) 已正式公开并标记 `Latest`（Release ID `468032107`，`draft: false`，`prerelease: false`，发布时间 `2026-12-03T16:33:21Z`）。发布提交 `15b88d78c26d7bed7795b8d77e286665adf3a99b`（17 个文件）与签注标签 `v0.4.17`（`902b872b403b4ef326acf7dbfa47839e0e495e9d`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容秘密模式扫描 `CACHED_SECRET_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
+- **发布内容**：
+  1. **总览 4px 细轨与详情页 11px 宽轨预计延伸**（[app.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/app.js)、[app.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/app.css)）：`track()` 向后兼容新增可选 `extra` 预计参数（不影响号池与 DeepSeek 调用方），在实色 `.track-fill` 下层渲染 `color-mix(in oklab, ...)` 半透明浅色 `.track-proj` 延伸段及右端 `2px` / `2.5px` 同色柔和端帽，支持入场动画、`forced-colors` 高对比度虚线边框降级与深浅双主题；`projectedSpec()` 在采样过期、等待重置、已满 `100%`、斜率为 `0` 或增幅 `<= 0.5%` 时自动隐藏；压力判断严格复用 `pressured(win)`（遵循用户 `pressureFive` / `pressureWeek` 设置），`watch` 保持原窗口色系、`high` 自动转半透明琥珀预警色；接入总览卡片、额度详情窗口、Claude 按型号周额度及详情页 `.window-meta` 图例提示与进度条悬停 `title`。
+  2. **Antigravity 双窗口分组卡片与深底周额度框适配**（[antigravity-quota.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/antigravity-quota.js)、[antigravity.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/antigravity.css)）：新增 `agyProjSpec()` 衔接 `forecast(group, 'five' | 'week')`，覆盖总览分组卡片与详情页 5 小时窗口及 `.agy-week-box` 周额度窗口，保持 `.agy-shared-track` 本机/家庭组归因条独立不变。
+  3. **托盘小面板 SVG 预计段与端帽**（[desk-pet-model.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/desk-pet-model.ts)、[antigravity-quota.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/antigravity-quota.ts)、[tray-panel.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/tray-panel.ts)、[tray-panel.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/tray-panel.js)、[tray-panel.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/tray-panel.css)）：`PetQuotaWindow` 透传 `projectedAtReset` 与 `ratePerH`，`TrayPanelWindow` 仅在窗口未满且有上升趋势时附加 `projected`（上限 `200`）；托盘 SVG 进度条在保留 `.pace` 时间竖线的基础上绘制 `.proj` 半透明段与 `.proj-cap` 端帽（全程无行内样式，兼容严格 CSP），过期卡片（`stale`）自动抑制预计段。
+  4. **「本周额度采样」折线图半透明预测延伸与双语更新说明**（[app.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/app.js)、[app.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/app.css)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)）：`trendChart()` 在周窗口存在有效正斜率预测时将横轴平滑扩至 `resetAt`，在最新采样圆点处加「现在」参考虚线，向右绘制半透明虚线 `.trend-proj`、淡底面积 `.trend-proj-area` 与终点/提前触顶标注；补齐全部新增中英文词典、正则模板与 `0.4.17` 更新说明（含修复布局芯片 `"最近 24 小时"` 英文翻译）。
+  5. **回归测试补充**（[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[test-tray-panel.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-tray-panel.cjs)、[test-tray-panel-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-tray-panel-ui.cjs)、[test-quota-pressure-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-quota-pressure-ui.cjs)）：覆盖 `watch`/`high` 预计条与采样折线图变色规则、托盘面板 `projected` 提取/封顶/过期抑制、新增词条英文零漏翻。
+- **验证结果（升版 `0.4.17` 后全量通过）**：
+  - `npm test`（`tsc -p tsconfig.json` + **83/83** 套 Node 测试，含 `test-tray-panel.cjs`、`test-audit-frontend.cjs` `9/9`、`test-features.cjs` `46/46` 英文零漏翻）：退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-quota-pressure-ui.cjs`（含英文模式零中文字符校验与纯演示数据实机截图自查）：退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-tray-panel-ui.cjs`（单独顺序执行以避免与其他 Electron 测试窗口抢焦点）：退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与 `TOKENPULSE_TEST_APP` 指向打包 `app.asar` 各 **3/3** 通过，退出 `0`。
+  - `git diff --check`：退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页测试、`npm run test:update`、覆盖安装用户正式版软件真机验证。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`；`dist/win-unpacked/TokenPulse.exe` 文件版本 `0.4.17`、产品版本 `0.4.17.0`；`dist/win-unpacked/resources/app.asar` 核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.17`、`ASAR_CHECKS_ALL_TRUE=true`；`dist/latest.yml` 的版本、SHA-512 与字节数均与 `TokenPulse-0.4.17-Setup.exe` 一致；发布说明位于 [release-0.4.17.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.17.md)。以下 4 项附件均已上传至 Release `468032107` 且远端 `state: uploaded`、字节数与 SHA-256 逐项匹配（`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/TokenPulse-0.4.17-Setup.exe`：`113,064,328` B，SHA-256 `ddf29f01f8df226bf470819e44cf306e92a543aa85966798667f517ac9895f51`
+  - `dist/TokenPulse-0.4.17-Portable.exe`：`112,807,100` B，SHA-256 `dfa64bb302bdad3da555900890eff6d57fc9bb0177a2fe9e1df55adcd0db6000`
+  - `dist/TokenPulse-0.4.17-Setup.exe.blockmap`：`119,961` B，SHA-256 `65bf24b78e807c634211acf17b90d74c80e2c884c77811712f360d4e3ebe8e33`
+  - `dist/latest.yml`：`352` B，SHA-256 `a7421415953ce373818ab5196f7425b880dd2e1cf4683fabb97f3c2e6a777a13`
+- **占用与收尾**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`（用户正在运行的正式软件未动）；3 项 `build` 关键文件、2 项 `win-unpacked` 文件与 4 项 `v0.4.17` 发行资产共 9 项 `FileShare.None` 只读独占打开检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。
+
+---
+
+## 历史已发布版本 · `v0.4.16` · 2026-12-03 · 修复桌宠任务完成无庆祝动作/无提示音及提示音挂起自愈
 
 - **Git 与发布**：[GitHub Release v0.4.16](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.16) 已正式公开并标记 `Latest`（Release ID `467686383`，`draft: false`，`prerelease: false`，发布时间 `2026-12-03T12:07:41Z`）。发布提交 `b66936e5519daf29ebe5250e7df23f4c18f369eb`（11 个文件）与签注标签 `v0.4.16`（`e9ea626168f27a9521b592e2c6a5b4d75477aab4`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容秘密模式扫描 `CACHED_SECRET_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
 - **起因与根因**：用户反馈桌宠“设置页试听会响，但任务完成时没动作也没声音”。核验本机 `prefs.json`（`deskPetSound=true`、`deskPetVolume=100`、`deskPetMute=[]`、`sounds.json={}`）、Windows 音量合成器（默认设备未静音、`TokenPulse` 音频会话音量 `100%`、未静音）与自定义主题包端到端播放均正常；定位到活动跟踪与音频恢复层缺陷：
