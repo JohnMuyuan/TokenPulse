@@ -497,6 +497,39 @@ function addSteps(file, steps) {
     );
     pass('antigravity usage: explicit rawModel claude-opus-4-6 overrides stale/inherited Opus 5.5 label and per-step gen_metadata is not clobbered by modelId cache');
 
+    // Antigravity 单字母路由后缀（如 gemini-4-neon-a）归并回 gemini-4-neon 并保留思考等级；原始返回型号仍保留在 returned；
+    // 未归并的同族非数字后缀（如 gemini-4-hydrogen-sonar）保留型号并继承标签思考等级；跨型号子代理不误继承父思考等级。
+    const neonLabels = { MODEL_PLACEHOLDER_M535: 'Gemini 4 Neon (XHigh)', MODEL_PLACEHOLDER_M525: 'Gemini 4 Hydrogen (High)' };
+    assert.deepEqual(
+      a.resolveModel({ model: 'gemini-4-neon-a', enum: 'MODEL_PLACEHOLDER_M535', label: 'Gemini 4 Neon (XHigh)' }, neonLabels),
+      { model: 'gemini-4-neon', effort: 'xhigh', labeled: true },
+      'gemini-4-neon-a 归并回 gemini-4-neon 并保留标签思考等级 xhigh',
+    );
+    assert.deepEqual(
+      a.resolveModel({ model: 'gemini-4-hydrogen-sonar', enum: 'MODEL_PLACEHOLDER_M525', label: 'Gemini 4 Hydrogen (High)' }, neonLabels),
+      { model: 'gemini-4-hydrogen-sonar', effort: 'high', labeled: true },
+      '同族非数字后缀变体无自带档位时继承标签思考等级',
+    );
+    assert.deepEqual(
+      a.resolveModel({ model: 'claude-opus-4-6', enum: 'MODEL_PLACEHOLDER_M401', label: 'Claude Opus 5.5 (Medium)' }, opusLabels),
+      { model: 'claude-opus-4-6', labeled: true },
+      '跨版本子代理 rawModel 未带档位时不误继承父会话思考等级',
+    );
+    const convNeonA = 'ffffffff-3333-4000-8000-000000000010';
+    makeConversation(convNeonA, [
+      { idx: 0, type: 15, status: 3, meta: stepMeta({ start: T0 + 30_000, end: T0 + 32_000, modelId: 1535, gen: 0, input: 1200, output: 300, reasoning: 120 }) },
+    ], [
+      [0, Buffer.concat([msg(1, str(19, 'gemini-4-neon-a'), msg(20, str(1, 'model_enum'), str(2, 'MODEL_PLACEHOLDER_M535')), str(21, 'Gemini 4 Neon (XHigh)'))])],
+    ]);
+    a.rememberModelLabels(neonLabels);
+    const neonARows = scan.scanLocalUsage().records.filter((row) => row.id === convNeonA + ':0');
+    assert.deepEqual(
+      neonARows.map((row) => [row.model, row.requested, row.returned, row.effort]),
+      [['gemini-4-neon', 'gemini-4-neon', 'gemini-4-neon-a', 'xhigh']],
+      '扫描落盘时归并 model=gemini-4-neon、保留 returned=gemini-4-neon-a 并提取 effort=xhigh',
+    );
+    pass('antigravity usage: single-letter Gemini routing suffixes preserve effort and returned raw model, and same-family variants inherit label effort');
+
     console.log(`${checks}/${checks} antigravity checks passed`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

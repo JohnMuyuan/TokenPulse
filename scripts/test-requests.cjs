@@ -73,13 +73,19 @@ try {
   const agTieredHigh = verifyRequest({ kind: "antigravity", requested: "gemini-4-hydrogen", returned: "gemini-4-hydrogen-tiered-high" });
   const agTieredFlash = verifyRequest({ kind: "antigravity", requested: "gemini-3.8-flash-tiered", returned: "gemini-3.8-flash-tiered-medium" });
   const agSuffixEffort = verifyRequest({ kind: "antigravity", requested: "gemini-4-argon", returned: "gemini-4-argon-b-xhigh" });
+  const agNeonA = verifyRequest({ kind: "antigravity", requested: "gemini-4-neon", returned: "gemini-4-neon-a" });
+  const agNeonC = verifyRequest({ kind: "antigravity", requested: "gemini-4-neon", returned: "gemini-4-neon-c-xhigh" });
+  const agNeonWrong = verifyRequest({ kind: "antigravity", requested: "gemini-4-carbon", returned: "gemini-4-neon-a" });
   const agWorkerEffort = verifyRequest({ kind: "antigravity", requested: "gemini-flash", returned: "gemini-flash-worker-agy-low" });
   const agTieredWrong = verifyRequest({ kind: "antigravity", requested: "gemini-4-hydrogen", returned: "gemini-4-carbon-tiered-high" });
-  check("Antigravity：动态分档叠加思考等级（如 gemini-4-hydrogen-tiered-high / -b-xhigh / -worker-agy-low）算一致，跨型号仍判不一致",
+  check("Antigravity：动态分档叠加思考等级（如 gemini-4-hydrogen-tiered-high / -a / -b-xhigh / -worker-agy-low）算一致，跨型号仍判不一致",
     agTieredHigh.status === "match" && agTieredHigh.reasons.some((r) => /思考等级/.test(r) && /tiered-high/.test(r)) &&
-    agTieredFlash.status === "match" && agSuffixEffort.status === "match" && agWorkerEffort.status === "match" &&
+    agTieredFlash.status === "match" && agSuffixEffort.status === "match" &&
+    agNeonA.status === "match" && agNeonA.reasons.some((r) => /内部型号名/.test(r) && /gemini-4-neon-a/.test(r)) &&
+    agNeonC.status === "match" && agNeonWrong.status === "mismatch" &&
+    agWorkerEffort.status === "match" &&
     agTieredWrong.status === "mismatch",
-    JSON.stringify([agTieredHigh, agTieredFlash, agSuffixEffort, agWorkerEffort, agTieredWrong]));
+    JSON.stringify([agTieredHigh, agTieredFlash, agSuffixEffort, agNeonA, agNeonC, agNeonWrong, agWorkerEffort, agTieredWrong]));
   check("Claude 思考等级后缀（含 thinking、叠加）都去掉，但不会把 opus 和 sonnet 混为一谈",
     normalizeModel("claude-sonnet-5-thinking") === "claude-sonnet-5" &&
     normalizeModel("claude-opus-5-5-thinking-high") === "claude-opus-5-5" &&
