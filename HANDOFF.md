@@ -1,6 +1,29 @@
-# 当前接手入口 · `v0.4.17`（已发布至 GitHub Releases）
+# 当前接手入口 · `v0.4.18` 已正式发布（Antigravity Gemini 单字母后缀归一与思考等级提取修复）
 
-## 最新已发布版本 · `v0.4.17` · 2026-12-03 · 新增周期结束额度预计消耗的半透明延伸显示
+## 最新已发布版本 · `v0.4.18` · 2026-12-03 · 修复 Antigravity Gemini 单字母后缀模型拆分与思考等级丢失
+
+- **Git 与发布**：[GitHub Release v0.4.18](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.18) 已正式公开并标记 `Latest`（Release ID `468797199`，`draft: false`，`prerelease: false`，发布时间 `2026-12-04T07:03:05Z`）。发布提交 `be45d3b9aeb5e4c5f97bd63363779767f41b8377`（12 个文件，`+67/-16`）与签注标签 `v0.4.18`（`0f24d64e532ece2b293156e8bdd1186bcc4e21ba`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
+- **起因与根因**：2026-12-04T00:00:15Z 起 Antigravity 服务端将 `Gemini 4 Neon (XHigh)`（`MODEL_PLACEHOLDER_M535`）的 `gen_metadata` field `1.19` 实际执行模型写为 `gemini-4-neon-a`（未附带 `-xhigh` 后缀）。此前 `normalizeModel()` 与知识库别名仅剥离 `-b` / `-n` 单字母后缀，未覆盖 `-a` 等单字母路由后缀；`resolveModel()` 见 `normalizeModel(rawModel) !== normalizeModel(labelModel)` 直接返回 `rawParsed` 并丢弃 `labelEffort`，导致请求被拆成 `gemini-4-neon-a` 且 `effort` 为空。
+- **发布内容**：
+  1. **Gemini 单字母内部路由后缀归一**（[request-verify.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/request-verify.ts)、[manual.json](file:///d:/CodePorject/Tools/TokenPulse/knowledge/manual.json)、[models.json](file:///d:/CodePorject/Tools/TokenPulse/knowledge/models.json)）：将 `gemini-` 内部后缀正则从 `-(?:b|n|tiered|worker(?:-agy)?)` 扩展为要求前缀以至少两位字母结尾的 `^(gemini-[\w.-]*[a-z]{2,})-(?:[a-z]|tiered|worker(?:-agy)?)$`（覆盖 `-a` / `-b` / `-c` / `-n` 等单字母路由后缀，同时避免误剥 `gemini-4-x` 或 `-002` 等数字后缀）；核验结果自动判为 `match` 并保留 `returned = gemini-4-neon-a` 及内部型号名说明。
+  2. **同族非数字后缀变体继承思考等级**（[antigravity.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/antigravity.ts)）：`resolveModel()` 在 `normRaw !== normLabel` 且 `rawParsed.effort` 缺失时，若 `normRaw` 以 `${normLabel}-` 开头且非数字版本后缀（如 `gemini-4-hydrogen-sonar` 对应 `gemini-4-hydrogen`），继承标签里的 `labelEffort`；跨版本/跨型号子代理（如 `claude-opus-4-6` 挂 `Claude Opus 5.5 (Medium)` 标签）继续保持独立，不误继承父会话思考等级。
+  3. **自动重扫回填、双语更新说明与回归测试**（[usage-scan.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/usage-scan.ts)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)、[test-antigravity-usage.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-antigravity-usage.cjs)、[test-requests.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-requests.cjs)、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[package.json](file:///d:/CodePorject/Tools/TokenPulse/package.json)、[package-lock.json](file:///d:/CodePorject/Tools/TokenPulse/package-lock.json)）：`ANTIGRAVITY_STATE_VERSION` 由 `10` 升至 `11`，升级后自动仅重扫 Antigravity 本地 SQLite 对话库以回填历史缺失的 `effort` 与归一型号；同步 `0.4.18` 中英文更新日志与前端翻译审计条目；新增 `gemini-4-neon-a`、`gemini-4-neon-c-xhigh`、`gemini-4-hydrogen-sonar`、跨型号子代理隔离及 `scanLocalUsage()` 落盘断言。
+- **验证结果（升版 `0.4.18` 后全量通过）**：
+  - `npm test`（`tsc -p tsconfig.json` + **83/83** 套 Node 测试，含 `test-antigravity-usage.cjs`、`test-requests.cjs`、`test-effort-usage.cjs`、`test-knowledge-update.cjs`、`test-features.cjs` `46/46` 英文零漏翻、`test-audit-frontend.cjs` `9/9`、`test-memory-optimizations.cjs` `5/5`）：退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与 `TOKENPULSE_TEST_APP` 指向打包 `app.asar` 各 **3/3** 通过，退出 `0`。
+  - 升版前对本机最近 5 个 Antigravity 会话库只读回放（`2026-12-03T23:55:00Z` 起，未写入账本）：`288 / 288` 条全部解析为 `model=gemini-4-neon`、`returned=gemini-4-neon-a`、`effort=xhigh`（`0` 条漏档位）。
+  - `git diff --check`：退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页测试、`npm run test:update`、覆盖安装用户正式版软件真机验证。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`（含 `signtool.exe` 签名）；`dist/win-unpacked/TokenPulse.exe` 文件版本 `0.4.18`、产品版本 `0.4.18.0`；`dist/win-unpacked/resources/app.asar` 核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.18`、`ASAR_CHECKS_ALL_TRUE=true`（`reqVerifyRegex`、`agySameFamily`、`agyStateV11`、`manualNeonA`、`modelsNeonA`、`intro0418`、`i18n0418` 全部为 `true`，`fd` 在 `finally` 关闭）；`dist/latest.yml` 的版本、SHA-512 与字节数（`113064871`）均与 `TokenPulse-0.4.18-Setup.exe` 一致；发布说明位于 [release-0.4.18.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.18.md)。以下 4 项附件均已上传至 Release `468797199` 且远端 `state: uploaded`、字节数与 SHA-256 逐项匹配（`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/TokenPulse-0.4.18-Setup.exe`：`113,064,871` B，SHA-256 `d2f97b6eb430845972a59f673f9e98a6d7a71421880808df9d9862e2feb1654c`
+  - `dist/TokenPulse-0.4.18-Portable.exe`：`112,807,638` B，SHA-256 `ed7fa8b7d8120ad6a0d00614ce2a739d1363ce1b0c965f435027abda8fd12f43`
+  - `dist/TokenPulse-0.4.18-Setup.exe.blockmap`：`120,146` B，SHA-256 `338d8a48e44cff934f172b80deb7f27dc9c2389ec11b8a6639ef9eb06fa9cdfb`
+  - `dist/latest.yml`：`352` B，SHA-256 `429a3765b452fbb0dd9ddb0166471cd52be631fcc49f12070c4d68c0b19e77b5`
+- **占用与已知边界**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`（用户正式软件未动）；`build/core/{request-verify,antigravity,usage-scan}.js`、`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}` 与 4 项 `v0.4.18` 发行资产共 9 项 `FileShare.None` 只读独占检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。`sessions-index.json` 索引版本本次保持未升，若后续会话管理列表仍有旧 `gemini-4-neon-a` 缓存标签，再按需在 `src/core/sessions.ts` 递增索引版本。
+
+---
+
+## 历史已发布版本 · `v0.4.17` · 2026-12-03 · 新增周期结束额度预计消耗的半透明延伸显示
 
 - **Git 与发布**：[GitHub Release v0.4.17](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.17) 已正式公开并标记 `Latest`（Release ID `468032107`，`draft: false`，`prerelease: false`，发布时间 `2026-12-03T16:33:21Z`）。发布提交 `15b88d78c26d7bed7795b8d77e286665adf3a99b`（17 个文件）与签注标签 `v0.4.17`（`902b872b403b4ef326acf7dbfa47839e0e495e9d`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容秘密模式扫描 `CACHED_SECRET_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
 - **发布内容**：
