@@ -55,7 +55,7 @@ export type VerifyResult = {
  * - 日期后缀：`claude-opus-4-8-20260315`、`gpt-5.4-2026-03-05`；
  * - 云厂商前缀 / 后缀：`us.anthropic.claude-…-v1:0`（Bedrock）、`claude-…@20260315`（Vertex）；
  * - Grok Build 的 `-build`：请求 `grok-4.6`、响应 `grok-4.6-build`，是 xAI 给 Grok Build 用的同一型号（本机 45 轮全是这样）；
- * - Antigravity 的内部型号名 / 后缀：`gemini-*-b/-n/-tiered`、`gemini-flash-worker-agy`（对应 `gemini-flash`）、`gemini-pro-orchestrator`（对应 `orchestrator-carbon` 等）。
+ * - Antigravity 的内部型号名 / 后缀：`gemini-*-a/-b/-n` 等单字母路由后缀、`-tiered`、`gemini-flash-worker-agy`（对应 `gemini-flash`）、`gemini-pro-orchestrator`（对应 `orchestrator-carbon` 等）。
  */
 export function normalizeModel(model: string) {
   let out = model.trim().toLowerCase();
@@ -67,7 +67,7 @@ export function normalizeModel(model: string) {
     const next = out
       .replace(/^(grok-[\d.]+)-build$/, "$1")
       .replace(MODEL_EFFORT_SUFFIX, "$1")
-      .replace(/^(gemini-[\w.-]+?)-(?:b|n|tiered|worker(?:-agy)?)$/, "$1")
+      .replace(/^(gemini-[\w.-]*[a-z]{2,})-(?:[a-z]|tiered|worker(?:-agy)?)$/, "$1")
       .replace(/^(?:gemini-(?:[\w.-]+-)?)?orchestrator(?:-\(?(?:neon|carbon|argon|hydrogen|pro)\)?)?$/, "orchestrator");
     if (next === out) break;
     out = next;

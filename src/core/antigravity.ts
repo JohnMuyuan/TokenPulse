@@ -336,10 +336,15 @@ export function resolveModel(found: AgyModel | undefined, labels: Record<string,
   if (!label) return { model: found?.model || "未知模型", labeled: false };
   const { model: labelModel, effort: labelEffort } = splitModelLabel(label);
   const rawParsed = found?.model ? parseExplicitRawModel(found.model) : null;
-  if (rawParsed && normalizeModel(rawParsed.model) !== normalizeModel(labelModel)) {
+  const normRaw = rawParsed ? normalizeModel(rawParsed.model) : "";
+  const normLabel = normalizeModel(labelModel);
+  if (rawParsed && normRaw !== normLabel) {
     // gen_metadata 1.19 明确记录了真实执行的带版本号模型（如子代理实际走 claude-opus-4-6），
     // 而 label / model_enum 沿用了父会话或被重映射的占位标签（如 Claude Opus 5.5）：以实际模型为准。
-    return { model: rawParsed.model, ...(rawParsed.effort ? { effort: rawParsed.effort } : {}), labeled: true };
+    // 若仅是同族非数字后缀变体（如 gemini-4-hydrogen-sonar 对应 gemini-4-hydrogen）且自身未带思考档位后缀，仍继承标签里的思考等级。
+    const sameFamilyVariant = normRaw.startsWith(normLabel + "-") && !/^-\d/.test(normRaw.slice(normLabel.length));
+    const effort = rawParsed.effort ?? (sameFamilyVariant ? labelEffort : undefined);
+    return { model: rawParsed.model, ...(effort ? { effort } : {}), labeled: true };
   }
   return { model: labelModel, ...(labelEffort ? { effort: labelEffort } : {}), labeled: true };
 }
