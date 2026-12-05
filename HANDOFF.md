@@ -1,6 +1,69 @@
-# 当前接手入口 · `v0.4.19` 已正式发布（自定义图片桌宠 `pet.json` `desk` 分层键鼠手部接口与默认假爪修复）
+# 当前接手入口 · `v0.4.20` 已正式发布（真 Live2D `.model3.json` 双模式支持 + 轻量 2D 骨骼/物理人偶引擎）
 
-## 最新已发布版本 · `v0.4.19` · 2026-12-04 · 自定义图片桌宠键鼠互动分层手部接口与默认假爪修复
+## 最新已发布版本 · `v0.4.20` · 2026-12-05 · 真 Live2D（Cubism 4/5 `.model3.json`）双模式支持 + 本地核心导入 + 轻量 2D 骨骼/物理人偶
+
+- **Git 与发布**：[GitHub Release v0.4.20](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.20) 已正式公开并标记 `Latest`（Release ID `470136739`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:04:53Z`，`releases/latest` 核验为 `v0.4.20`）。发布提交 `91fddcbb28055bf05c06756c1a665b85cc0a015b`（20 个文件，`+4011/-96`）与签注标签 `v0.4.20`（`350b13b2e2d82f70ae556494553e726359d399d8`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`、`BUNDLED_CORE_FILES=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 完整保留；仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/` 与 `jiang-muyuan-puppet-preview/` 未改动。
+- **已确认方案**：按用户 3 项选择落地——① 闭源 `live2dcubismcore.min.js` **零入库、零联网**，由用户在设置页本地导入一次缓存至 `~/.tokenpulse/live2d-core/`（或随模型放入目录，全局优先）；② **双模式兼容**（裸 `.model3.json` 全态导入 + `pet.json` `live2d` 字段 `mode: "desk" | "full"`，支持仅键鼠态切 Live2D 并保留 15 套全身图片动画）；③ **保留 `pet-puppet.js`** 作为普通图片包的轻量人偶增强。
+- **发布内容（通用能力，含本轮新增的 Live2D 引擎与同提交收录的轻量 2D 人偶引擎）**：
+  1. **Live2D 包校验与本地核心存储**（[pet-live2d.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-live2d.ts)、[pet-pack.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-pack.ts)）：
+     - `live2dCoreStatus()` / `importLive2dCore()` / `removeLive2dCore()` / `readLive2dCoreScript()`：校验 `.js` 扩展名、普通文件、`<= 4 MB`、无 NUL 字节及 `Live2DCubismCore` 命名空间标记，原子落盘并记录 SHA-256。
+     - 独立 `.model3.json`（支持根层及 1 层嵌套子目录）与 `pet.json` `live2d` 字段（单文件 `<= 20 MB`、整包 `<= 60 MB`、最多 `120` 文件），逐段 `lstatSync` 禁符号链接与 `..` 路径穿越，校验 `MOC3` 魔数与贴图魔数；缺可选动作/表情或未装核心时给友好告警不阻断导入。
+     - `petPackImages()` 仅回传轻量配置与可选 `preview` 缩略图；`petLive2dData()` 按需以 `Uint8Array` 传输 `.moc3` 与贴图，避免设置页列表加载大包。
+  2. **主进程 IPC 与热重载通知**（[index.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/index.ts)、[desk-pet.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/desk-pet.ts)、[preload.ts](file:///d:/CodePorject/Tools/TokenPulse/src/main/preload.ts)）：新增 `desk-pet:live2d-data`、`desk-pet:live2d-core-status`、`desk-pet:live2d-core-script`、`desk-pet:import-live2d-core`、`desk-pet:remove-live2d-core` 与 `notifyDeskPetLive2dCore()`（设置页导入/移除核心后桌宠窗口即时热加载/回落 `missing-core`）。
+  3. **零依赖原生 WebGL Live2D 渲染与驱动引擎**（[pet-live2d.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-live2d.js)）：
+     - 直接驱动本地 `Live2DCubismCore`（预乘 Alpha 贴图、按 `renderOrders` 排序、单离屏 FBO 裁切遮罩缓存含反相遮罩、Normal/Additive/Multiplicative 混合、双面剔除、Cubism 4.2/5 `multiplyColors`/`screenColors`）；`dispose()` 完整释放 GPU 资源与模型句柄。
+     - 兼容标准头眼呼吸（`ParamAngleX/Y/Z`、`ParamEyeBallX/Y`、`ParamEyeLOpen/ROpen`、`ParamBodyAngleX/Y/Z`、`ParamBreath`）、BongoCat 键鼠参数（`CatParamLeftHandDown/RightHandDown`、`ParamMouseX/Y`、`ParamMouseLeftDown/RightDown`）、扩展参数（`ParamLeftHandX/Y`、`ParamRightHandX/Y`、`ParamMouseActive`、`ParamPrivacy`）与自定义 `paramMap`（按参数自身 `[min, max]` 自动缩放）。
+     - 内置 `.physics3.json` 钟摆物理（低帧率子步防发散）、`.exp3.json` 表情淡入淡出（`Add`/`Multiply`/`Overwrite`）、`.motion3.json` 曲线求值（Linear/Bezier/Stepped/InverseStepped）与 `.pose3.json` 部件互斥。
+     - 支持 `hideDesk: "auto" | true | false`（BongoCat 模型默认隐藏内置键鼠但保留飘字与 AI 忙碌微标）及 `frontParts` 双通道拆分（单 WebGL 上下文：`back → 内置键鼠 → front → 飘字与 AI 微标`）。
+  4. **桌宠窗口、设置页与双语更新日志**（[desk-pet.html](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.html)、[desk-pet.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.css)、[desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)、[pet-desk.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-desk.js)、[desk-pet-settings.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-settings.js)、[desk-pet-settings.css](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-settings.css)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)、[package.json](file:///d:/CodePorject/Tools/TokenPulse/package.json)、[package-lock.json](file:///d:/CodePorject/Tools/TokenPulse/package-lock.json)）：
+     - `desk-pet.html` CSP 保持 `default-src 'none'`（零联网），仅放开 `script-src 'self' blob: 'wasm-unsafe-eval'` 与 `img-src 'self' data: blob:` 供本地核心脚本与二进制贴图加载（用完即时 `URL.revokeObjectURL`）；为 `.dp-stage` 补 `minWidth`/`minHeight`；遵循 `wantFps(now)` 空闲降帧（`15 FPS` / 睡眠 `10 FPS` / 隐藏停帧）。
+     - 设置页新增「Live2D 核心运行时」导入/更换/移除行（展示大小与 SHA-256 摘要）、无预览图纯 Live2D 卡片 `Live2D` 占位徽标、可折叠 `.model3.json` 参数指南与一键复制模板、完整英文词典与 `0.4.20` 更新弹窗日志。
+  5. **轻量 2D 骨骼 IK 与弹簧物理人偶引擎**（[pet-puppet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-puppet.js)、[pet-pack.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-pack.ts)）：见下方同版收录细项。
+  6. **测试中发现并修复的真实缺陷**：`pet-live2d.js` 初版误读 `desk.leftTap.until` 与 `heldKeys[].side`，已修正为与 `DeskState` 一致的 `now - desk.leftTap.at < TAP_MS` 与 `heldKeys[].hand`。
+- **验证结果**：
+  - 升版 `0.4.20` 后 `npm test`（`tsc -p tsconfig.json` + **83/83** 套 Node 回归，含 [test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、`test-features.cjs` **46/46** 英文零漏翻、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs) **9/9**、`test-memory-optimizations.cjs` **5/5**）：退出 `0`。
+  - 升版 `0.4.20` 后 `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与 `TOKENPULSE_TEST_APP` 指向打包 `app.asar` 各 **3/3** 通过，退出 `0`。
+  - 升版前（桌宠逻辑与最终包完全一致）`.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`：**25/25** 全部通过（含合成 WebGL mock 核心热加载/移除、离屏裁切遮罩、BongoCat 自动 `hideDesk`、混合 `mode: "desk"` + `frontParts` 双通道、AI 工作态切换与 `desk:puppet`），退出 `0`。
+  - `git diff --cached --check` 退出 `0`；`readPetFolder('D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan-puppet-preview')` 通过（`states=15 deskImgs=13 hasRig=true`）。
+  - 未执行项：真实官方 `live2dcubismcore.min.js` + 真实 `.model3.json` 模型真机目测（待用户更新至 `v0.4.20` 后按指南实测反馈）、其余无关 UI 套件、`npm run test:update` 及覆盖安装用户本机正式软件。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`（含 `signtool.exe` 签名）；`dist/win-unpacked/TokenPulse.exe` 文件版本 `0.4.20`、产品版本 `0.4.20.0`；`dist/win-unpacked/resources/app.asar` 核验 `ASAR_MISSING=[]`、`ASAR_FORBIDDEN_FILES=[]`、`ASAR_PKG_VERSION=0.4.20`、`ASAR_CHECKS_ALL_TRUE=true`（9 项检查全 `true`，`fd` 在 `finally` 关闭）；`dist/latest.yml` 的版本、SHA-512 与字节数（`113101639`）均与 `TokenPulse-0.4.20-Setup.exe` 一致；发布说明位于 [release-0.4.20.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.20.md)。以下 4 项附件均已上传至 Release `470136739` 且远端 `state: uploaded`、字节数与 SHA-256 逐项匹配（`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/TokenPulse-0.4.20-Setup.exe`：`113,101,639` B，SHA-256 `8a3db40d8207ef310ff015304d7874eef9b2cd501bbdd8035951526e2ed7720b`
+  - `dist/TokenPulse-0.4.20-Portable.exe`：`112,844,413` B，SHA-256 `355a36cbe9e2249dfc11b95604d68af64d913879887ae2694e7cab30a9c28bc7`
+  - `dist/TokenPulse-0.4.20-Setup.exe.blockmap`：`119,990` B，SHA-256 `60802f3e786c3368c78185c99f88759c1b1f9f94cd31ec62f5de63f55ee33818`
+  - `dist/latest.yml`：`352` B，SHA-256 `878e145efc7ac74c7a2190e22e4908e9f9d3d91ff3fa7ebc1848626bd31d3f58`
+- **占用与下一步**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`（用户正式软件未动）；`build/` 与 `dist/` 共 8 项 `FileShare.None` 只读独占检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。下一步：用户升级/运行 `v0.4.20` 后，用官方 `live2dcubismcore.min.js` 与社区 BongoCat / 自制江木源 `.model3.json` 模型实测，如遇真实模型纹理/遮罩/坐标/物理兼容问题再针对性修复。
+
+### 同版（`v0.4.20`）收录细项 · 2026-12-04 · 轻量类 Live2D 骨骼/物理人偶引擎与零断臂 IK（已随 `91fddcb` 发布）
+
+- **状态与版本**：基线 `package.json` 仍为 `0.4.19`（HEAD `9bf678c`，线上最新已发布版本见下方 `v0.4.19` 条目）。本轮 1 个新增文件（[pet-puppet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-puppet.js)）与 6 个修改文件留在本地工作区（`build/` 已编译通过，`dist/` 仍为 `v0.4.19` 原产物）；已有未跟踪目录 `clawd-pet-extracted/` 及下方既有 `HANDOFF.md` 记录完整保留；**未改动**仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/` 原目录。
+- **起因与根因**：`v0.4.19` 对自定义手部图层采用整张刚体平移 `(dx, dy)`，且未完整同步 `#dp-img` 的 `translate + rotate + scale`（`rightMouse` 甚至未加 `bodyDx`），移动鼠标或敲键时前臂肘根被拉离上臂袖口造成“断臂”，且前臂顶边 `~20px` 半透明羽化在大角度下出现浅色接缝。经确认采用 TokenPulse 原生轻量 2D 骨骼与物理人偶方案（零闭源 SDK、零 WebGL 内存暴涨、兼容 CPU 光栅化与 `petFps`/空闲降帧）。
+- **已完成改动**：
+  1. **`pet.json` `desk.rig` 与 11 个人偶部件槽位**（[pet-pack.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-pack.ts)）：扩展 `PET_DESK_IMAGES`（新增 `torso`、`leftUpper`、`rightUpper`、`backHair`、`earLeft`、`earRight`、`head`、`eyes`、`eyelids`、`frontHair`、`acc`）与 `PetDeskRig`（`neck`、`earLeft`、`earRight`、`frontHair`、`acc`、`eyeRange`、`headDeg`、`headShift`、`breath`、`physics`、`blink`、`leftArm`/`rightArm` 的 `shoulder`/`elbow`/`tip`/`mouseElbow`/`mouseTip`/`maxDeg`/`minScale`/`maxScale`/`bend`），严格校验数值范围并向后兼容旧包。
+  2. **原生轻量 2D 骨骼与物理引擎**（[pet-puppet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-puppet.js)）：
+     - 解析 **2-Bone IK**（`solveTwoBoneIK`，Y 轴向下坐标系修正为 `baseA - sgn * angA`，`bend=-1` 向左外展、`bend=1` 向右外展，超距软拉伸）；
+     - **单段肘轴 IK**（`drawSegmentPinned`，本地 `p0` 严格映射到世界 `p1`，沿臂轴旋转 + 轻微透视伸缩，横截面粗细恒定不挤扁球形关节）；
+     - `bodyMatrix` / `mapBodyPoint` 与 CSS `#dp-img`（`transform-origin: 50% 86%`）数学完全同步；
+     - `PuppetState` 提供 2 阶阻尼弹簧物理（双耳/前发/挂件/头部）、光标眼球追踪、敲键脉冲、自动随机眨眼（含 22% 双连眨）、柔和呼吸及 `rightIdle ↔ rightMouse` 平滑交叉过渡（`mouseBlend`）。
+  3. **渲染接入与限帧节能**（[desk-pet.html](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.html)、[pet-desk.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-desk.js)、[desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)）：提供人偶部件图时由 `#dp-desk` 同帧合成后层人偶 + 键鼠 + 前景双臂并隐藏 `#dp-img`（零 DOM/Canvas 帧撕裂，`desk:privacy` 密码态切回专属整图）；`wakeDeskAnim()` 在人偶空闲时自动遵循 `wantFps(now)` 降至 `15 FPS`，窗口隐藏或减弱动态时停帧。
+  4. **回归测试**（[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)）：覆盖 `desk.rig` 导入与非法拦截、2-Bone IK 长度守恒/外展方向/软拉伸、眼球追踪、头部偏转、敲键耳朵弹簧脉冲、`mouseBlend` 平滑过渡、减弱动态归零，以及 Electron `desk:puppet` 同帧合成与 `desk:privacy` 切换。
+  5. **仓库外完整江木源人偶预览包**：基于现有 `576×448` `desk-body.webp`（含第 3 帧闭眼眨眼帧）与 6 张手图，以 OpenCV/Pillow 无损拆件并补圆双肘实色球关节，生成 **`D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan-puppet-preview/`**（29 个文件，合计 `2,354,186` B ≈ `2.25 MB`，含全部 15 个全身动画 + 13 张人偶/手/捂眼图层 + `pet.json`，已通过 `readPetFolder()` 校验；视觉对比图保存在会话产物 `ik-preview.png` 与 `puppet-qa.png`）。
+- **验证结果**：
+  - `npm test` 首跑在 `test-desk-pet.cjs` 前 71 套及 `pet-puppet` 前序断言全过，仅 `mouseBlend` 测试因 180° 翻转键盘 `col: 0` 落右触发 `rightTap` 且间隔 `130ms < 325ms` 保持期失败；将测试时间戳推进至 `tp0 + 1500` 后，重跑 `node scripts/test-desk-pet.cjs` 退出 `0`、`node scripts/test-audit-frontend.cjs` **9/9** 退出 `0`。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`：**24/24** 全部通过（含 `desk:puppet` + `2-Bone IK` + `#dp-img.hidden` + `desk:privacy` 往返），退出 `0`。
+  - `readPetFolder('D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan-puppet-preview')`：通过（`states=15 deskImgs=13 hasRig=true`）。
+  - `git diff --check`：退出 `0`。
+  - 未执行项：重跑全量 83 套 `npm test`（仅改了 5 行 `test-desk-pet.cjs` 测试时间戳；发版前需补跑）、其余无关 UI 套件、`npm run dist` 打包与发布 `v0.4.20`。
+- **占用与下一步**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`；`build/core/pet-pack.js`、`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}` 与 4 项 `v0.4.19` 发行资产共 7 项 `FileShare.None` 只读独占检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。下一步：待用户确认 `puppet-qa.png` 效果后，可选择（a）继续升级 `frontHair` 白毛物理 / `leftUpper`+`rightUpper` 真双骨拆件，（b）合并替换 `jiang-muyuan/`，及（c）打包发布 `v0.4.20`。
+
+---
+
+## 当前工作 · 2026-12-04 · 江木源分层键鼠适配（完成，基线 `0.4.19`）
+
+- 更新仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/`，共 24 个文件，23 张图合计 2,704,906 字节。重切用户修正后的 `spritesheet-extended.png`，全身状态中只有 `think.webp` 字节变化。根据仓库外指南在 `pet.json` 中接齐 8 个 `desk.images` 槽位，使用 `hands: custom`、`offsetY: -4`、`scale: 1`、`track: 0.35`。桌后本体为原站姿重切的 6 帧半身动画，六张手部位图和整张静态双手捂眼图以原角色为参考补绘，全部以 `576 × 448` 透明画布对齐。沿用钴蓝 `jiang-muyuan-desk/` 样式。发布到原目录前备份旧 `pet.json` 和 `think.webp` 至本次会话产物目录 `jiang-muyuan-v0419/previous-pet-and-think/`，最后写入清单。使用时在 `v0.4.19` 的桌宠设置页重新导入角色目录。
+- `node scripts/test-desk-pet.cjs`、逐帧透明与边界检查、输出 24 项 SHA-256、最终目录 `readPetFolder()` 校验及 `git diff --check` 通过。最终目录校验首轮误读 `desk.images`，已改用 `deskFiles` 后通过。受限环境 Electron 首次启动退出 `-2147483645`，桌面权限下隔离复测退出 `0`，Chromium 解码 23/23，检查了待机、AI 工作、左右手按键、移动鼠标、点击、捂眼和全身挥手时撤去前景手。实际渲染截图均使用演示数据，已检查。未运行全量 Electron UI 或安装版端到端测试。
+- 本次相关 Electron 与 Node 命令已退出，近期项目 Electron 进程数 `0`，隔离数据已清理。交付文件、键鼠样式清单、`build` 和 `dist` 关键文件共 33 项 `FileShare.None` 只读检查通过，句柄即时关闭。基线 `0.4.19`、HEAD `9bf678c`，未改产品源码、编译、打包、写用户桌宠偏好、安装、提交或发布。
+
+## 历史已发布版本 · `v0.4.19` · 2026-12-04 · 自定义图片桌宠键鼠互动分层手部接口与默认假爪修复
 
 - **Git 与发布**：[GitHub Release v0.4.19](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.19) 已正式公开并标记 `Latest`（Release ID `470079544`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T06:25:54Z`，`releases/latest` 核验为 `v0.4.19`）。发布提交 `dd886075fb6189d6c7edfce611c144d7af24c78e`（11 个文件，`+508/-42`）与签注标签 `v0.4.19`（`b98e4f1604b8ddd6f9d44abe6eec741cc80cbe46`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动；仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/` 原有 16 个文件未动。
 - **发布内容（通用接口，适用于所有自定义图片宠物）**：
