@@ -14,6 +14,9 @@
 
   /* 每个版本的新内容：只写用户看得见、用得上的变化，一条一句话。以后发版在这里加一项。 */
   const NOTES = {
+    '0.4.21': [
+      ['pet', '修复 Live2D 官方 Cubism Core 6 加载失败并优化物理与高清贴图抗锯齿（v0.4.21）', '修复新版 Live2D Cubism SDK for Web（Core 6.x）异步 WASM 初始化未就绪前即调用 Moc.fromArrayBuffer 报错、以及 renderOrders 从 drawables 迁移至 model 导致渲染抛出异常并提示「Live2D 加载失败」的问题；同步兼容 Core 6 blendModes（Add / Multiply / Screen），为 2 的幂次 2K/4K 贴图启用 WebGL Mipmap 抗锯齿，修正 .physics3.json 角度输出为弧度制缩放消除发丝甩动过猛，放宽 offsetX/offsetY 至 ±400 便于全身模型裁取半身构图，并在加载/渲染出错时于悬停提示展示具体原因。'],
+    ],
     '0.4.20': [
       ['pet', '桌宠新增真 Live2D（Cubism 4/5 .model3.json）双模式支持（v0.4.20）', '支持直接导入含 .model3.json 的文件夹（全状态 Live2D），或在 pet.json 中通过 live2d 字段混合挂载（mode: "desk" 仅在键鼠互动时启用 Live2D、其余状态保留全身图片动画）。内置零外部依赖的轻量原生 WebGL 渲染器，支持 ArtMesh 连续变形、离屏裁切遮罩（含反相遮罩）、多混合模式、.physics3.json 钟摆物理、.exp3.json 表情、.motion3.json 动作与 .pose3.json 部件互斥，兼容标准头眼呼吸与 BongoCat 键鼠参数、自定义 paramMap、hideDesk 自动隐藏内置键鼠以及 frontParts 前景双通道合成，并复用空闲降帧节能。遵循官方许可，仓库不内置闭源核心，需在「桌宠」设置页本地导入一次官方 live2dcubismcore.min.js（或放入模型目录）。'],
       ['pet', '自定义图片桌宠新增轻量 2D 骨骼 IK 与弹簧物理人偶模式', '扩展 pet.json 的 desk.images（新增 torso、head、eyes、eyelids、earLeft/Right、frontHair、backHair、acc、leftUpper/RightUpper）与 desk.rig 配置，支持单段肘轴与解析 2-Bone IK 手臂联动、眼球光标追踪、自动眨眼、呼吸微动及双耳/前发/挂件阻尼弹簧物理，在 Canvas 上与键鼠同帧合成零撕裂并支持空闲自动降帧。'],

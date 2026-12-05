@@ -575,16 +575,22 @@
     if (live2dOn) {
       if (live2dCanvas && (live2dCanvas.width === 0 || live2dCanvas.height === 0)) syncCanvasBuffers();
       const curState = ctl ? ctl.stateOf(ctx(now)) : view.mode;
-      live2dView.step(now, {
-        desk: dm.show ? desk : null,
-        look: ctl?.look || null,
-        state: curState,
-        action: ctl?.action || '',
-        mood: view.mood,
-        phase: view.phase || '',
-        reducedMotion: reduced.matches,
-      });
-      if (!live2dSplit) live2dView.render('all');
+      try {
+        live2dView.step(now, {
+          desk: dm.show ? desk : null,
+          look: ctl?.look || null,
+          state: curState,
+          action: ctl?.action || '',
+          mood: view.mood,
+          phase: view.phase || '',
+          reducedMotion: reduced.matches,
+        });
+        if (!live2dSplit) live2dView.render('all');
+      } catch (err) {
+        live2dView.status = 'error';
+        live2dView.error = err?.message || 'Live2D 渲染失败';
+        console.warn('[TokenPulse Live2D render]', err);
+      }
     }
 
     if (!dm.show && !notice) {
@@ -825,6 +831,9 @@
   }
 
   function hintText() {
+    if (pack?.live2d && live2dView?.status === 'error' && live2dView.error) {
+      return `Live2D: ${live2dView.error.slice(0, 80)}`;
+    }
     const pools = Array.isArray(view.pools) && view.pools.length > 1 ? view.pools : null;
     const left = pools
       ? pools.map(p => `${p.label} ${p.quota}%`).join(' · ')

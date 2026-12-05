@@ -333,7 +333,7 @@
             let diff = Math.atan2(v.y - p.y, v.x - p.x) - Math.atan2(bdy, bdx);
             while (diff > Math.PI) diff -= Math.PI * 2;
             while (diff < -Math.PI) diff += Math.PI * 2;
-            outVal = radToDeg(diff) * (out.scale / 10);
+            outVal = diff * out.scale;
           } else if (out.type === 'X') {
             outVal = (v.x - p.x - (v.baseX - p.baseX)) * out.scale;
           } else if (out.type === 'Y') {
@@ -355,7 +355,29 @@
 
   function coreReadyObj() {
     const c = root.Live2DCubismCore;
-    return c && c.Moc && c.Model ? c : null;
+    if (!c || !c.Moc || !c.Model) return null;
+    // Cubism Core 4/5/6 的 Emscripten WASM 会在 <script onload> 之后异步完成实例化；
+    // 未就绪时调用 csmGetVersion() 会抛 TypeError，就绪后立即返回正整数版本号。
+    if (typeof c.Version?.csmGetVersion === 'function') {
+      try {
+        if (!c.Version.csmGetVersion()) return null;
+      } catch {
+        return null;
+      }
+    }
+    return c;
+  }
+
+  async function waitForCoreWasm(timeoutMs = 6000) {
+    const c = root.Live2DCubismCore;
+    if (c && typeof c.ready?.then === 'function') await c.ready;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ready = coreReadyObj();
+      if (ready) return ready;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return coreReadyObj();
   }
 
   async function ensureCore(fetchCore) {
@@ -363,32 +385,34 @@
     if (existing) return { core: existing, source: coreLoadedFrom || 'existing' };
     if (corePromise) return corePromise;
     corePromise = (async () => {
-      const payload = typeof fetchCore === 'function' ? await fetchCore() : null;
-      if (!payload || typeof payload.code !== 'string' || !payload.code.trim()) {
-        return { core: null, reason: 'missing-core' };
+      let source = coreLoadedFrom || 'local';
+      if (!root.Live2DCubismCore) {
+        const payload = typeof fetchCore === 'function' ? await fetchCore() : null;
+        if (!payload || typeof payload.code !== 'string' || !payload.code.trim()) {
+          return { core: null, reason: 'missing-core' };
+        }
+        if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+          return { core: null, reason: 'no-dom' };
+        }
+        source = payload.source || 'local';
+        const blob = new Blob([payload.code], { type: 'text/javascript' });
+        const url = URL.createObjectURL(blob);
+        try {
+          await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = url;
+            script.async = false;
+            script.onload = () => { script.remove(); resolve(); };
+            script.onerror = () => { script.remove(); reject(new Error('live2dcubismcore.min.js 执行失败')); };
+            (document.head || document.documentElement).appendChild(script);
+          });
+        } finally {
+          URL.revokeObjectURL(url);
+        }
       }
-      if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
-        return { core: null, reason: 'no-dom' };
-      }
-      const blob = new Blob([payload.code], { type: 'text/javascript' });
-      const url = URL.createObjectURL(blob);
-      try {
-        await new Promise((resolve, reject) => {
-          const script = document.createElement('script');
-          script.src = url;
-          script.async = false;
-          script.onload = () => { script.remove(); resolve(); };
-          script.onerror = () => { script.remove(); reject(new Error('live2dcubismcore.min.js 执行失败')); };
-          (document.head || document.documentElement).appendChild(script);
-        });
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-      const c = root.Live2DCubismCore;
-      if (c && typeof c.ready?.then === 'function') await c.ready;
-      const ready = coreReadyObj();
-      if (!ready) return { core: null, reason: 'bad-core' };
-      coreLoadedFrom = payload.source || 'local';
+      const ready = await waitForCoreWasm(6000);
+      if (!ready) return { core: null, reason: 'bad-core', error: 'Live2D WASM 核心初始化超时' };
+      coreLoadedFrom = source;
       return { core: ready, source: coreLoadedFrom };
     })();
     try {
@@ -1154,15 +1178,16 @@
         }
         await this._mount(bundle, coreRes.core, seq);
         if (seq !== this.loadSeq) return false;
-        loaders.onStatus?.(this.status, this.error);
-        return this.ready;
       } catch (err) {
         if (seq !== this.loadSeq) return false;
         this.status = 'error';
         this.error = err?.message || 'Live2D 模型加载失败';
+        if (typeof console !== 'undefined' && console.warn) console.warn('[TokenPulse Live2D]', this.error, err);
         loaders.onStatus?.(this.status, this.error);
         return false;
       }
+      loaders.onStatus?.(this.status, this.error);
+      return this.ready;
     }
 
     async _mount(bundle, core, seq = this.loadSeq) {
@@ -1190,11 +1215,19 @@
       // 上传预乘 Alpha 贴图
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+      const isPow2 = (n) => n > 0 && (n & (n - 1)) === 0;
       this.textures = imgs.map((img) => {
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        const w = img.naturalWidth || img.width || 0;
+        const h = img.naturalHeight || img.height || 0;
+        if (isPow2(w) && isPow2(h)) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        } else {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        }
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -1273,9 +1306,12 @@
       const mat = this._projection();
       const mask = this.ctrl.frontMask;
 
-      // 按 renderOrders 升序排列（原位排序零分配）
-      const ro = d.renderOrders;
-      this.order.sort((a, b) => ro[a] - ro[b]);
+      // 按 renderOrders 升序排列（兼容 Cubism Core 3/4/5 的 drawables.renderOrders 与 Core 6 的 model.renderOrders）
+      const ro = d.renderOrders
+        || this.model.renderOrders
+        || (typeof this.model.getRenderOrders === 'function' ? this.model.getRenderOrders() : null)
+        || d.drawOrders;
+      if (ro) this.order.sort((a, b) => (ro[a] ?? 0) - (ro[b] ?? 0));
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -1318,8 +1354,21 @@
         if (f.doubleSided(cFlags)) gl.disable(gl.CULL_FACE);
         else { gl.enable(gl.CULL_FACE); gl.frontFace(gl.CCW); gl.cullFace(gl.BACK); }
 
-        if (f.additive(cFlags)) gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
-        else if (f.multiply(cFlags)) gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        const cb = d.blendModes && d.blendModes.length >= (i + 1) * 2 ? d.blendModes[i * 2] : -1;
+        const cCore = this.core;
+        const isAdd = f.additive(cFlags) || (cb >= 0 && (
+          cb === cCore?.ColorBlendType_Add ||
+          cb === cCore?.ColorBlendType_AddGlow ||
+          cb === cCore?.ColorBlendType_AddCompatible
+        ));
+        const isMul = f.multiply(cFlags) || (cb >= 0 && (
+          cb === cCore?.ColorBlendType_Multiply ||
+          cb === cCore?.ColorBlendType_MultiplyCompatible
+        ));
+        const isScr = cb >= 0 && cb === cCore?.ColorBlendType_Screen;
+        if (isAdd) gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
+        else if (isMul) gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        else if (isScr) gl.blendFuncSeparate(gl.ONE_MINUS_DST_COLOR, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         else gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
         gl.useProgram(this.mainProg);
