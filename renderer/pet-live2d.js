@@ -179,15 +179,32 @@
     return reflect ? (nMax + nMin) - out : out;
   }
 
+  function dirToRad(fromX, fromY, toX, toY) {
+    let r = Math.atan2(toY, toX) - Math.atan2(fromY, fromX);
+    while (r > Math.PI) r -= Math.PI * 2;
+    while (r < -Math.PI) r += Math.PI * 2;
+    return r;
+  }
+
   class PhysicsRig {
     constructor(json, paramIndex) {
       this.rigs = [];
       const grav = json?.Meta?.EffectiveForces?.Gravity;
       const wind = json?.Meta?.EffectiveForces?.Wind;
-      this.gx = Number.isFinite(grav?.X) ? grav.X : 0;
-      this.gy = Number.isFinite(grav?.Y) ? grav.Y : -1;
+      // Cubism .physics3.json 的 Gravity/Wind 使用 Y 朝上坐标系（默认 {0, -1}），
+      // 而 Vertices[].Position 向下延伸为 +Y（如 (0,0) -> (0,10) -> (0,100)），必须对 Y 取反。
+      const rawGx = Number.isFinite(grav?.X) ? grav.X : 0;
+      const rawGy = Number.isFinite(grav?.Y) ? grav.Y : -1;
+      const gLen = Math.hypot(rawGx, rawGy) || 1;
+      this.gx = rawGx / gLen;
+      this.gy = -rawGy / gLen;
       this.wx = Number.isFinite(wind?.X) ? wind.X : 0;
-      this.wy = Number.isFinite(wind?.Y) ? wind.Y : 0;
+      this.wy = Number.isFinite(wind?.Y) ? -wind.Y : 0;
+      const fps = Number(json?.Meta?.Fps);
+      this.fixedDt = Number.isFinite(fps) && fps >= 15 && fps <= 120 ? (1 / fps) : (1 / 30);
+      this.airResistance = 5.0;
+      this.acc = 0;
+
       const list = Array.isArray(json?.PhysicsSettings) ? json.PhysicsSettings : [];
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
@@ -200,7 +217,8 @@
           const rRaw = Number(v?.Radius);
           const dist = prev ? Math.hypot(px - (Number(prev?.Position?.X) || 0), py - (Number(prev?.Position?.Y) || 0)) : 0;
           return {
-            x: px, y: py, lastX: px, lastY: py, vx: 0, vy: 0,
+            x: px, y: py, vx: 0, vy: 0,
+            lgx: this.gx, lgy: this.gy,
             baseX: px, baseY: py,
             mobility: Number.isFinite(Number(v?.Mobility)) ? clamp(Number(v.Mobility), 0, 1) : 1,
             delay: Math.max(0.01, Number(v?.Delay) || 1),
@@ -234,6 +252,8 @@
               scale: Number.isFinite(Number(out.Scale)) ? Number(out.Scale) : 1,
               type: out.Type || 'Angle',
               reflect: Boolean(out.Reflect),
+              prevVal: 0,
+              curVal: 0,
             };
           })
           .filter(Boolean);
@@ -245,27 +265,25 @@
     }
 
     reset() {
+      this.acc = 0;
       for (const rig of this.rigs) {
         for (const v of rig.vertices) {
-          v.x = v.lastX = v.baseX;
-          v.y = v.lastY = v.baseY;
+          v.x = v.baseX;
+          v.y = v.baseY;
           v.vx = 0; v.vy = 0;
+          v.lgx = this.gx; v.lgy = this.gy;
+        }
+        for (const out of rig.outputs) {
+          out.prevVal = 0;
+          out.curVal = 0;
         }
       }
     }
 
-    step(params, dt) {
-      if (!this.rigs.length || dt <= 0) return;
-      const totalDt = Math.min(0.05, dt);
-      const subSteps = totalDt > 0.022 ? 2 : 1;
-      const h = totalDt / subSteps;
-      const gLen = Math.hypot(this.gx, this.gy) || 1;
-      const baseGx = this.gx / gLen;
-      const baseGy = this.gy / gLen;
-      const values = params.values;
-      const mins = params.minimumValues;
-      const maxs = params.maximumValues;
-      const defs = params.defaultValues;
+    _stepFixed(values, mins, maxs, defs, h) {
+      const baseGx = this.gx;
+      const baseGy = this.gy;
+      const stepScale = h * 30.0;
 
       for (const rig of this.rigs) {
         let tx = 0, ty = 0, angDeg = 0;
@@ -281,68 +299,94 @@
           else if (inp.type === 'Y') ty += v * inp.weight;
           else if (inp.type === 'Angle') angDeg += v * inp.weight;
         }
-        const rad = degToRad(-angDeg);
+        const rad = degToRad(angDeg);
         const ca = Math.cos(rad), sa = Math.sin(rad);
-        const rx = tx * ca - ty * sa;
-        const ry = tx * sa + ty * ca;
         const rootV = rig.vertices[0];
-        rootV.x = rootV.baseX + rx;
-        rootV.y = rootV.baseY + ry;
+        rootV.x = rootV.baseX + tx * ca - ty * sa;
+        rootV.y = rootV.baseY + tx * sa + ty * ca;
 
-        for (let s = 0; s < subSteps; s++) {
-          for (let k = 1; k < rig.vertices.length; k++) {
-            const p = rig.vertices[k - 1];
-            const v = rig.vertices[k];
-            const delay = v.delay * 0.06;
-            const prevDx = v.x - p.x;
-            const prevDy = v.y - p.y;
-            const fx = (baseGx * ca - baseGy * sa) * v.accel + this.wx;
-            const fy = (baseGx * sa + baseGy * ca) * v.accel + this.wy;
-            v.lastX = v.x;
-            v.lastY = v.y;
-            v.x += v.vx * h + fx * h * h * 60;
-            v.y += v.vy * h + fy * h * h * 60;
-            // 约束到父节点精确半径
-            let dx = v.x - p.x;
-            let dy = v.y - p.y;
-            const d = Math.hypot(dx, dy);
-            if (d > 1e-5) { dx /= d; dy /= d; }
-            else { dx = baseGx; dy = baseGy; }
-            v.x = p.x + dx * v.radius;
-            v.y = p.y + dy * v.radius;
-            // 阻尼速度更新（受 mobility 与 delay 控制）
-            const dampK = Math.exp(-h / Math.max(0.015, delay * 2.5));
-            const rawVx = (v.x - v.lastX) / Math.max(1e-4, h);
-            const rawVy = (v.y - v.lastY) / Math.max(1e-4, h);
-            v.vx = clamp(rawVx * v.mobility * dampK, -1200, 1200);
-            v.vy = clamp(rawVy * v.mobility * dampK, -1200, 1200);
-            if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) {
-              v.x = p.x + prevDx; v.y = p.y + prevDy; v.vx = 0; v.vy = 0;
-            }
+        const cgx = baseGx * ca - baseGy * sa;
+        const cgy = baseGx * sa + baseGy * ca;
+
+        for (let k = 1; k < rig.vertices.length; k++) {
+          const p = rig.vertices[k - 1];
+          const v = rig.vertices[k];
+          const lastX = v.x;
+          const lastY = v.y;
+          const delay = Math.max(1e-4, v.delay * stepScale);
+          const fx = cgx * v.accel + this.wx;
+          const fy = cgy * v.accel + this.wy;
+
+          // 官方 CubismPhysics::updateParticles：按空气阻力旋转父子方向向量 + Verlet 速度/重力积分 + 半径约束
+          const dx = v.x - p.x;
+          const dy = v.y - p.y;
+          const dAng = dirToRad(v.lgx, v.lgy, cgx, cgy) / this.airResistance;
+          const dc = Math.cos(dAng), ds = Math.sin(dAng);
+          v.x = p.x + (dx * dc - dy * ds) + v.vx * delay + fx * delay * delay;
+          v.y = p.y + (dx * ds + dy * dc) + v.vy * delay + fy * delay * delay;
+
+          let ndx = v.x - p.x;
+          let ndy = v.y - p.y;
+          const nd = Math.hypot(ndx, ndy);
+          if (nd > 1e-5) { ndx /= nd; ndy /= nd; }
+          else { ndx = cgx; ndy = cgy; }
+          v.x = p.x + ndx * v.radius;
+          v.y = p.y + ndy * v.radius;
+
+          v.vx = clamp(((v.x - lastX) / delay) * v.mobility, -600, 600);
+          v.vy = clamp(((v.y - lastY) / delay) * v.mobility, -600, 600);
+          v.lgx = cgx;
+          v.lgy = cgy;
+          if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) {
+            v.x = p.x + baseGx * v.radius;
+            v.y = p.y + baseGy * v.radius;
+            v.vx = 0; v.vy = 0;
           }
         }
 
         for (const out of rig.outputs) {
-          const p = rig.vertices[out.vIdx - 1];
-          const v = rig.vertices[out.vIdx];
+          out.prevVal = out.curVal;
+          const k = out.vIdx;
+          const p = rig.vertices[k - 1];
+          const v = rig.vertices[k];
           let outVal = 0;
           if (out.type === 'Angle') {
-            let bdx = v.baseX - p.baseX;
-            let bdy = v.baseY - p.baseY;
-            if (Math.hypot(bdx, bdy) < 1e-5) { bdx = baseGx; bdy = baseGy; }
-            let diff = Math.atan2(v.y - p.y, v.x - p.x) - Math.atan2(bdy, bdx);
-            while (diff > Math.PI) diff -= Math.PI * 2;
-            while (diff < -Math.PI) diff += Math.PI * 2;
-            outVal = diff * out.scale;
+            // 多节发束（k >= 2）相对上一节父线段算转角，避免发尾叠加卷曲
+            const pvx = k >= 2 ? (rig.vertices[k - 1].x - rig.vertices[k - 2].x) : baseGx;
+            const pvy = k >= 2 ? (rig.vertices[k - 1].y - rig.vertices[k - 2].y) : baseGy;
+            outVal = dirToRad(pvx, pvy, v.x - p.x, v.y - p.y) * out.scale;
           } else if (out.type === 'X') {
             outVal = (v.x - p.x - (v.baseX - p.baseX)) * out.scale;
           } else if (out.type === 'Y') {
             outVal = (v.y - p.y - (v.baseY - p.baseY)) * out.scale;
           }
           if (out.reflect) outVal = -outVal;
+          out.curVal = Number.isFinite(outVal) ? outVal : 0;
+        }
+      }
+    }
+
+    step(params, dt) {
+      if (!this.rigs.length || dt <= 0) return;
+      const values = params.values;
+      const mins = params.minimumValues;
+      const maxs = params.maximumValues;
+      const defs = params.defaultValues;
+
+      // 固定时间步长累加（在 15/30/60/120 FPS 下保持完全一致的物理阻尼，不飘不炸），帧间线性插值
+      this.acc = Math.min(this.acc + Math.min(0.1, dt), this.fixedDt * 4);
+      let steps = 0;
+      while (this.acc >= this.fixedDt && steps < 4) {
+        this._stepFixed(values, mins, maxs, defs, this.fixedDt);
+        this.acc -= this.fixedDt;
+        steps++;
+      }
+      const alpha = clamp(this.acc / this.fixedDt, 0, 1);
+      for (const rig of this.rigs) {
+        for (const out of rig.outputs) {
+          const val = lerp(out.prevVal, out.curVal, alpha);
           const idx = out.idx;
-          const next = lerp(values[idx], defs[idx] + outVal, out.weight);
-          values[idx] = clamp(next, mins[idx], maxs[idx]);
+          values[idx] = clamp(lerp(values[idx], defs[idx] + val, out.weight), mins[idx], maxs[idx]);
         }
       }
     }

@@ -14,6 +14,9 @@
 
   /* 每个版本的新内容：只写用户看得见、用得上的变化，一条一句话。以后发版在这里加一项。 */
   const NOTES = {
+    '0.4.22': [
+      ['pet', '修复 Live2D 物理重力方向反向导致头发倒立飘起的问题（v0.4.22）', '修正 .physics3.json 物理引擎坐标系：按官方 CubismPhysics 规范对 Y 朝上的 Gravity / Wind 向量取反以匹配向下为 +Y 的顶点链，改用空气阻力阻尼与固定 30 Hz 时间步长累加（帧间线性插值，15 / 30 / 60 / 120 FPS 下阻尼完全一致），并将多节发束（VertexIndex ≥ 2）的输出转角改为相对上一节父线段计算，彻底解决双马尾、侧发与裙摆受扰后倒立飘起或发尾卷曲的问题。'],
+    ],
     '0.4.21': [
       ['pet', '修复 Live2D 官方 Cubism Core 6 加载失败并优化物理与高清贴图抗锯齿（v0.4.21）', '修复新版 Live2D Cubism SDK for Web（Core 6.x）异步 WASM 初始化未就绪前即调用 Moc.fromArrayBuffer 报错、以及 renderOrders 从 drawables 迁移至 model 导致渲染抛出异常并提示「Live2D 加载失败」的问题；同步兼容 Core 6 blendModes（Add / Multiply / Screen），为 2 的幂次 2K/4K 贴图启用 WebGL Mipmap 抗锯齿，修正 .physics3.json 角度输出为弧度制缩放消除发丝甩动过猛，放宽 offsetX/offsetY 至 ±400 便于全身模型裁取半身构图，并在加载/渲染出错时于悬停提示展示具体原因。'],
     ],
