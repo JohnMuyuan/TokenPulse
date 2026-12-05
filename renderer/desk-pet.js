@@ -13,9 +13,9 @@
  */
 (() => {
   const api = window.tokenpulse.deskPet;
-  const Pet = window.PulsePet, Theme = window.PulsePetTheme, Desk = window.PulsePetDesk;
+  const Pet = window.PulsePet, Theme = window.PulsePetTheme, Puppet = window.PulsePetPuppet, Live2d = window.PulsePetLive2d, Desk = window.PulsePetDesk;
   const $ = id => document.getElementById(id);
-  const canvas = $('dp-canvas'), deskCanvas = $('dp-desk'), img = $('dp-img'), hint = $('dp-hint'), badge = $('dp-badge'), stage = $('dp-stage'), svgHost = $('dp-svg');
+  const canvas = $('dp-canvas'), deskCanvas = $('dp-desk'), live2dCanvas = $('dp-live2d'), img = $('dp-img'), hint = $('dp-hint'), badge = $('dp-badge'), stage = $('dp-stage'), svgHost = $('dp-svg');
   const isEn = () => window.PulseI18n?.lang?.() === 'en';
   const L = (zh, en) => isEn() ? en : zh;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
@@ -26,6 +26,8 @@
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null;
   let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', themeMetrics = null, lastCursorIn = null;
   const desk = Desk ? new Desk.DeskState() : null;
+  const puppet = Puppet ? new Puppet.PuppetState() : null;
+  const live2dView = Live2d && live2dCanvas ? new Live2d.Live2dView(live2dCanvas) : null;
   const clicks = new Pet.Clicks(300);
   const themeView = new Theme.ThemeView(svgHost);
   let spin = new Pet.Spin(), pressX = 0;
@@ -47,8 +49,21 @@
       const w = Pet.W * pixel, h = Pet.H * pixel;
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     }
+    if (live2dCanvas) {
+      const needL2d = Boolean(live2dView && pack?.live2d);
+      if (!needL2d) {
+        if (live2dCanvas.width !== 0 || live2dCanvas.height !== 0) { live2dCanvas.width = 0; live2dCanvas.height = 0; }
+      } else {
+        const l2dPx = Math.max(2, Math.round(scale * Math.max(2, window.devicePixelRatio || 1)));
+        const lw = Pet.W * l2dPx, lh = Pet.H * l2dPx;
+        if (live2dCanvas.width !== lw || live2dCanvas.height !== lh) { live2dCanvas.width = lw; live2dCanvas.height = lh; }
+        live2dCanvas.style.width = Pet.W * scale + 'px';
+        live2dCanvas.style.height = Pet.H * scale + 'px';
+      }
+    }
     if (deskCanvas) {
-      const needDesk = view.desk === true && !view.mini;
+      const needNotice = Boolean(live2dNoticeText());
+      const needDesk = (view.desk === true && !view.mini) || needNotice;
       if (!needDesk) {
         if (deskCanvas.width !== 0 || deskCanvas.height !== 0) { deskCanvas.width = 0; deskCanvas.height = 0; }
       } else {
@@ -65,8 +80,11 @@
     scale = view.scale;
     lastDpr = window.devicePixelRatio || 1;
     pixel = Math.max(1, Math.round(scale * lastDpr));
+    stage.style.minWidth = Pet.W * scale + 'px';
+    stage.style.minHeight = Pet.H * scale + 'px';
     syncCanvasBuffers();
     for (const node of [canvas, img]) { node.style.width = Pet.W * scale + 'px'; node.style.height = Pet.H * scale + 'px'; }
+    if (live2dCanvas) { live2dCanvas.style.width = Pet.W * scale + 'px'; live2dCanvas.style.height = Pet.H * scale + 'px'; }
     themeView.layout(Pet.W * scale, Pet.H * scale, scale);
     themeMetrics = null;
     lastDeskSig = '';
@@ -111,14 +129,45 @@
     }
   }
 
-  /** 换了自定义宠物：主题包交给 pet-theme.js，动作时长按主题写的。 */
+  function live2dPackId(p = pack) {
+    return p?.id || (view && !BUILT_IN.includes(view.pet) ? view.pet : '');
+  }
+
+  function loadLive2dForPack(targetPack) {
+    if (!live2dView) return;
+    if (!targetPack?.live2d) {
+      live2dView.unload();
+      return;
+    }
+    const id = live2dPackId(targetPack);
+    if (!id || !api.live2dData) return;
+    if (view) syncCanvasBuffers();
+    live2dView.load(id, targetPack.live2d, {
+      fetchCore: (pid) => api.live2dCoreScript?.(pid),
+      fetchBundle: (pid) => api.live2dData(pid),
+      onStatus: () => {
+        if (pack !== targetPack) return;
+        lastDeskSig = '';
+        if (view) syncCanvasBuffers();
+        if (view && ctl) {
+          draw(true);
+          if (live2dView.ready && !reduced.matches) wakeDeskAnim();
+        }
+      },
+    }).catch(() => undefined);
+  }
+
+  /** 换了自定义宠物：主题包交给 pet-theme.js，Live2D 交给 pet-live2d.js（按需异步加载 .moc3 与贴图）。 */
   function setPack(next) {
     pack = next; shownKey = ''; themeMetrics = null; lastDeskSig = '';
+    puppet?.reset();
     restoreThemeHands();
     themeView.load(pack);
+    loadLive2dForPack(pack);
     samplePackColor();
     tune();
     measurePack();
+    if (view) syncCanvasBuffers();
     layout();
   }
   /** 主题包宠物：动作时长按主题写的，随机小动作换成主题的随机待机（轮着放，两次之间隔 10～30 秒）。 */
@@ -453,6 +502,10 @@
     if (!dm.show || dm.hands === false) return { showHands: false, customHands: false };
     if (themed()) return { showHands: Boolean(nativeHands) || Boolean(desk?.covering), customHands: false };
     if (custom()) {
+      if (isLive2dActive(dm)) {
+        const mode = pack?.desk?.hands || 'auto';
+        return { showHands: mode === 'paw', customHands: false };
+      }
       const cfg = pack?.desk || null;
       const mode = cfg?.hands || 'auto';
       if (desk?.covering) {
@@ -467,32 +520,87 @@
     return { showHands: true, customHands: false };
   }
 
+  /** 当前帧是否由 Live2D WebGL 引擎渲染（支持 full 全态与 desk 混合态）。 */
+  function isLive2dActive(dm) {
+    if (!live2dView || !live2dView.ready || !view || !custom() || themed() || !pack?.live2d) return false;
+    if (pack.kind === 'live2d' || pack.live2d.mode === 'full') return true;
+    // mode === 'desk'：仅键鼠互动桌面展示且未播放全身反应时启用 Live2D，其余状态切回原 15 套图片动画
+    if (!dm?.show || dm.hands === false) return false;
+    if (desk?.covering && pack?.desk?.images?.privacy) return false;
+    return true;
+  }
+
+  function isLive2dSplit(dm) {
+    return Boolean(isLive2dActive(dm) && dm?.show && live2dView.hasFrontSplit() && !live2dView.hidesDesk(pack?.desk));
+  }
+
+  function live2dNoticeText() {
+    if (!live2dView || !pack?.live2d || pack.kind !== 'live2d') return '';
+    if (live2dView.status === 'missing-core') return L('请在设置页导入 Live2D 核心', 'Import Live2D core in Settings');
+    if (live2dView.status === 'error') return L('Live2D 加载失败', 'Live2D failed to load');
+    return '';
+  }
+
+  /** 是否由 pet-puppet.js 在 #dp-desk 同帧绘制完整分层人偶（躯干/头/耳/眼/发/上臂）。 */
+  function isPuppetBodyActive(dm) {
+    if (isLive2dActive(dm)) return false;
+    if (!Puppet || !puppet || !view || !custom() || themed() || !dm.show || dm.hands === false) return false;
+    if (desk?.covering && pack?.desk?.images?.privacy) return false;
+    return Puppet.hasPuppetBody(pack?.desk);
+  }
+
   function paintDeskLayer(dm, now = Date.now(), force = true) {
     if (!deskCanvas || !Desk || !desk) return;
     if (stage.dataset.desk !== dm.state) stage.dataset.desk = dm.state;
     const nextPriv = desk.covering ? '1' : '0';
     if (stage.dataset.privacy !== nextPriv) stage.dataset.privacy = nextPriv;
+    const live2dOn = isLive2dActive(dm);
+    const live2dSplit = isLive2dSplit(dm);
+    const hideDesk = live2dOn && live2dView.hidesDesk(pack?.desk);
+    const notice = live2dNoticeText();
+    const l2dStatus = pack?.live2d && live2dView ? live2dView.status : '';
+    if (stage.dataset.live2d !== l2dStatus) stage.dataset.live2d = l2dStatus;
     const wantHands = dm.show && dm.hands !== false;
-    const bt = applyBodyMotion(wantHands, now);
+    const puppetBody = isPuppetBodyActive(dm);
+    const bt = applyBodyMotion(wantHands && !puppetBody && !live2dOn, now);
     const nativeHands = syncThemeHands(wantHands, bt);
     const { showHands, customHands } = wantsDeskHands(dm, nativeHands);
     const handsVal = showHands ? '1' : '0';
     if (stage.dataset.deskHands !== handsVal) stage.dataset.deskHands = handsVal;
     const customHandsVal = customHands ? '1' : '0';
     if (stage.dataset.deskCustomHands !== customHandsVal) stage.dataset.deskCustomHands = customHandsVal;
-    if (!dm.show) {
+    const puppetVal = puppetBody ? '1' : '0';
+    if (stage.dataset.deskPuppet !== puppetVal) stage.dataset.deskPuppet = puppetVal;
+
+    if (live2dOn) {
+      if (live2dCanvas && (live2dCanvas.width === 0 || live2dCanvas.height === 0)) syncCanvasBuffers();
+      const curState = ctl ? ctl.stateOf(ctx(now)) : view.mode;
+      live2dView.step(now, {
+        desk: dm.show ? desk : null,
+        look: ctl?.look || null,
+        state: curState,
+        action: ctl?.action || '',
+        mood: view.mood,
+        phase: view.phase || '',
+        reducedMotion: reduced.matches,
+      });
+      if (!live2dSplit) live2dView.render('all');
+    }
+
+    if (!dm.show && !notice) {
       if (!deskCanvas.hidden) deskCanvas.hidden = true;
       if ((!view || view.desk !== true || view.mini) && (deskCanvas.width !== 0 || deskCanvas.height !== 0)) {
         deskCanvas.width = 0; deskCanvas.height = 0;
       }
       lastDeskSig = '';
+      if (live2dOn && !reduced.matches) wakeDeskAnim();
       return;
     }
     if (deskCanvas.width === 0 || deskCanvas.height === 0) syncCanvasBuffers();
     const deskStyle = view.deskStyle || 'white';
     const petDesk = custom() && !themed() ? (pack?.desk || null) : null;
-    const animatedStyle = !reduced.matches && Desk.isAnimatedStyle?.(deskStyle, deskPack);
-    const sig = `${dm.state}|${handsVal}|${customHandsVal}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.mood}|${customColor}|${petDesk?.hands || ''}|${petDesk?.offsetY || 0}|${petDesk?.scale || 1}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
+    const animatedStyle = !reduced.matches && (Desk.isAnimatedStyle?.(deskStyle, deskPack) || puppetBody || live2dSplit);
+    const sig = `${dm.state}|${handsVal}|${customHandsVal}|${puppetVal}|${live2dOn ? 1 : 0}|${live2dSplit ? 1 : 0}|${hideDesk ? 1 : 0}|${notice}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.mood}|${customColor}|${petDesk?.hands || ''}|${petDesk?.offsetY || 0}|${petDesk?.scale || 1}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
     if (!force && sig === lastDeskSig && !dm.aiBadge && !desk.covering && !animatedStyle) return;
     lastDeskSig = sig;
     lastDeskPaintAt = now;
@@ -502,6 +610,13 @@
       style: deskStyle,
       deskPack,
       petDesk,
+      puppet,
+      puppetBody,
+      live2dView: live2dSplit ? live2dView : null,
+      live2dSplit,
+      live2dNotice: notice,
+      hideDesk: !dm.show || hideDesk,
+      look: ctl?.look || null,
       pet: view.pet,
       mood: view.mood,
       customColor,
@@ -517,29 +632,40 @@
       en: isEn(),
       onImageLoad: () => { lastDeskSig = ''; draw(true); },
     });
+    if ((puppetBody || live2dOn) && !reduced.matches) wakeDeskAnim();
   }
 
-  /** 按 petFps 上限（默认 30 FPS，绝不在 300Hz 屏上飙到 300 FPS 拖卡 GPU/DWM）按需驱动键鼠/飘字/捂眼帧；静止时自动停止。 */
+  /** 按 petFps / 空闲降帧上限（默认 30 FPS，空闲人偶/Live2D 呼吸降为 15 FPS）按需驱动键鼠/飘字/人偶与 Live2D；静止或隐藏时自动停止。 */
   function wakeDeskAnim() {
     if (deskTimer || !Desk || !desk) return;
-    const minGap = reduced.matches ? 100 : Math.max(8, Math.round(1000 / Math.max(15, petFps)));
-    const wait = Math.max(0, minGap - (Date.now() - lastDeskPaintAt));
+    const now0 = Date.now();
+    const dm0 = view && ctl ? deskMode(now0) : { show: false, hands: false };
+    const continuous = isPuppetBodyActive(dm0) || isLive2dActive(dm0);
+    const targetFps = continuous ? Math.max(10, wantFps(now0)) : Math.max(15, petFps);
+    const minGap = reduced.matches ? 100 : Math.max(8, Math.round(1000 / targetFps));
+    const wait = Math.max(0, minGap - (now0 - lastDeskPaintAt));
     const step = () => {
       deskTimer = 0;
       if (!view || !ctl || document.visibilityState === 'hidden') return;
       const now = Date.now();
       const busy = desk.step(now, reduced.matches);
       const dm = deskMode(now);
-      if (dm.show || !deskCanvas?.hidden) {
-        // 状态切换（例如刚进入/退出方案 A、捂眼或切换接管双手）时完整重绘一次宠物本体
+      const petDesk = custom() && !themed() ? (pack?.desk || null) : null;
+      const l2dOn = isLive2dActive(dm);
+      if (dm.show || !deskCanvas?.hidden || l2dOn) {
         const prevDeskState = stage.dataset.desk || '';
         const prevHands = stage.dataset.deskHands === '1';
         const prevCustomHands = stage.dataset.deskCustomHands === '1';
+        const prevPuppet = stage.dataset.deskPuppet === '1';
+        const prevImg = stage.dataset.image || '';
         const nextHands = wantsDeskHands(dm, themed() ? getThemeMetrics()?.hands : null);
-        if ((prevDeskState === 'hidden') !== (!dm.show) || (prevDeskState === 'privacy') !== (dm.state === 'privacy') || prevHands !== nextHands.showHands || prevCustomHands !== nextHands.customHands) draw(true);
+        const nextPuppet = isPuppetBodyActive(dm);
+        if ((prevDeskState === 'hidden') !== (!dm.show) || (prevDeskState === 'privacy') !== (dm.state === 'privacy') || prevHands !== nextHands.showHands || prevCustomHands !== nextHands.customHands || prevPuppet !== nextPuppet || (prevImg === 'live2d') !== l2dOn) draw(true);
         else paintDeskLayer(dm, now, true);
       }
-      if (busy) wakeDeskAnim();
+      const puppetBusy = Boolean(dm.show && dm.hands !== false && puppet && petDesk && puppet.isBusy(petDesk, reduced.matches) && !(desk.covering && petDesk.images?.privacy));
+      const l2dBusy = Boolean(l2dOn && !reduced.matches);
+      if (busy || puppetBusy || l2dBusy) wakeDeskAnim();
     };
     deskTimer = setTimeout(step, wait);
   }
@@ -566,6 +692,7 @@
       if (!canvas.hidden) canvas.hidden = true;
       if (themed()) {
         if (!img.hidden) img.hidden = true;
+        if (live2dCanvas && !live2dCanvas.hidden) live2dCanvas.hidden = true;
         if (svgHost.hidden) svgHost.hidden = false;
         const theme = themeView.theme, right = window.screenX + window.innerWidth / 2 > (screen.availLeft || 0) + screen.availWidth / 2;
         const pick = Theme.visualOf(theme, {
@@ -585,19 +712,37 @@
         else themeView.look(ctl.look.x / 2, ctl.look.y / 1.5);
       } else {
         if (!svgHost.hidden) svgHost.hidden = true;
-        if (img.hidden !== !pack) img.hidden = !pack;
+        const live2dOn = isLive2dActive(dm);
+        const live2dSplit = isLive2dSplit(dm);
+        const puppetBody = isPuppetBodyActive(dm);
         const deskImgs = pack?.desk?.images;
-        let key = dm.poseIdle ? 'idle' : imageKey();
-        let src = pack?.images?.[key] || pack?.images?.idle || '';
-        if (desk?.covering && dm.show && deskImgs?.privacy) {
-          key = 'desk:privacy';
-          src = deskImgs.privacy;
-        } else if (dm.show && dm.hands && deskImgs?.body) {
-          key = 'desk:body';
-          src = deskImgs.body;
+        if (live2dOn) {
+          if (!img.hidden) img.hidden = true;
+          if (live2dCanvas) {
+            if (live2dCanvas.hidden) live2dCanvas.hidden = false;
+            live2dCanvas.classList.toggle('is-offscreen', live2dSplit);
+          }
+          if (stage.dataset.image !== 'live2d') stage.dataset.image = 'live2d';
+        } else if (puppetBody) {
+          if (!img.hidden) img.hidden = true;
+          if (live2dCanvas && !live2dCanvas.hidden) live2dCanvas.hidden = true;
+          if (stage.dataset.image !== 'desk:puppet') stage.dataset.image = 'desk:puppet';
+        } else {
+          if (live2dCanvas && !live2dCanvas.hidden) live2dCanvas.hidden = true;
+          let key = dm.poseIdle ? 'idle' : imageKey();
+          let src = pack?.images?.[key] || pack?.images?.idle || '';
+          if (desk?.covering && dm.show && deskImgs?.privacy) {
+            key = 'desk:privacy';
+            src = deskImgs.privacy;
+          } else if (dm.show && dm.hands && deskImgs?.body) {
+            key = 'desk:body';
+            src = deskImgs.body;
+          }
+          const wantImg = Boolean(pack && src);
+          if (img.hidden !== !wantImg) img.hidden = !wantImg;
+          if (stage.dataset.image !== key) stage.dataset.image = key;
+          if (wantImg && key !== shownKey) { shownKey = key; img.src = src; }
         }
-        if (stage.dataset.image !== key) stage.dataset.image = key;
-        if (pack && key !== shownKey) { shownKey = key; img.src = src; }
       }
       if (badge.hidden !== !view.badge) badge.hidden = !view.badge;
       if (view.badge) {
@@ -609,6 +754,7 @@
     if (canvas.hidden) canvas.hidden = false;
     if (!img.hidden) img.hidden = true;
     if (!svgHost.hidden) svgHost.hidden = true;
+    if (live2dCanvas && !live2dCanvas.hidden) live2dCanvas.hidden = true;
     if (!badge.hidden) badge.hidden = true;
     const baseCtx = { ...ctx(now), deskPaws: dm.show && dm.hands ? 'hide' : null };
     grid = dm.poseIdle
@@ -856,6 +1002,20 @@
   api.onState(apply);
   api.onPack(next => { setPack(next); draw(); });
   api.onDeskPack?.(next => { deskPack = next || null; lastDeskSig = ''; draw(true); });
+  api.onLive2dCore?.(status => {
+    if (!pack?.live2d || !live2dView) return;
+    if (status?.installed === false && !pack.live2d.hasLocalCore) {
+      live2dView.unload();
+      live2dView.status = 'missing-core';
+      live2dView.error = '未导入 live2dcubismcore.min.js';
+      lastDeskSig = '';
+      if (view) syncCanvasBuffers();
+      draw(true);
+      return;
+    }
+    loadLive2dForPack(pack);
+  });
+  window.addEventListener('beforeunload', () => { live2dView?.dispose(); });
   api.onCursor(rel => {
     // 鼠标在动：眼睛要跟着转，空闲降下来的帧率马上回到设置值
     cursorAt = Date.now();
@@ -899,6 +1059,8 @@
     if (themed()) {
       if (desk?.covering) themeView.look(0, 0);
       else themeView.look(ctl.look.x / 2, ctl.look.y / 1.5);
+    } else if (custom() && (ctl.look.x !== prevLookX || ctl.look.y !== prevLookY) && (isPuppetBodyActive(deskMode()) || isLive2dActive(deskMode()))) {
+      wakeDeskAnim();
     } else if (!custom() && (ctl.look.x !== prevLookX || ctl.look.y !== prevLookY)) {
       const now = Date.now();
       const dm = deskMode(now);
@@ -1076,6 +1238,17 @@
       deskPackId: deskPack?.id || '',
       hands: stage.dataset.deskHands === '1',
       customHands: stage.dataset.deskCustomHands === '1',
+      puppet: stage.dataset.deskPuppet === '1',
+      riggedArms: Boolean(Puppet && custom() && !themed() && Puppet.hasRiggedArms(pack?.desk)),
+      live2d: pack?.live2d && live2dView ? {
+        status: live2dView.status,
+        active: isLive2dActive(deskMode()),
+        mode: pack.live2d.mode || 'full',
+        split: isLive2dSplit(deskMode()),
+        hideDesk: live2dView.ready ? live2dView.hidesDesk(pack?.desk) : false,
+        coreSource: live2dView.coreSource || '',
+        error: live2dView.error || '',
+      } : null,
       image: stage.dataset.image || '',
       hiddenThemeHands: hiddenThemeHands.length,
       covering: !!desk?.covering,

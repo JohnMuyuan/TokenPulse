@@ -31,7 +31,9 @@ body.dp-body { position: relative; }
 .dp-stage img { object-fit: contain; object-position: 50% 100%; image-rendering: auto; -webkit-user-drag: none; pointer-events: none; }
 /* 主题包宠物：SVG 在它的 Shadow DOM 里，按主题坐标摆，可能比舞台大（头顶的特效）；鼠标事件同样交给外面的 stage */
 .dp-stage .dp-svg { position: relative; overflow: visible; pointer-events: none; transform-origin: 50% 86%; }
-.dp-stage #dp-canvas, .dp-stage #dp-img { transform-origin: 50% 86%; }
+.dp-stage #dp-canvas, .dp-stage #dp-img, .dp-stage .dp-live2d { transform-origin: 50% 86%; }
+.dp-stage .dp-live2d { image-rendering: auto; pointer-events: none; }
+.dp-stage .dp-live2d.is-offscreen { position: absolute; left: 0; top: 0; opacity: 0; pointer-events: none; }
 /* 高清平滑极简键鼠互动桌面叠加层：平滑抗锯齿渲染，不拦截点击（点击仍落到 stage 上） */
 .dp-stage .dp-desk { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 2; image-rendering: auto; }
 body.hover .dp-stage { cursor: grab; }

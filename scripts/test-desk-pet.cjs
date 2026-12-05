@@ -1041,7 +1041,7 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
   check('desk pet themes: bad theme folders are refused with a reason', () => {
     const bad = path.join(root, 'bad-theme');
     const reset = () => fs.rmSync(bad, { recursive: true, force: true });
-    reset(); fs.mkdirSync(bad); assert.throws(() => packs.importPetPack(bad), /没有 pet\.json 或 theme\.json/);
+    reset(); fs.mkdirSync(bad); assert.throws(() => packs.importPetPack(bad), /没有 pet\.json、theme\.json 或 \.model3\.json/);
     reset(); makeTheme(bad, { states: { idle: ['gone.svg'] } }, {}); assert.throws(() => packs.importPetPack(bad), /找不到 idle/);
     reset(); makeTheme(bad, { states: { idle: ['idle.svg'] } }, { 'idle.svg': '<!DOCTYPE svg><svg/>' }); assert.throws(() => packs.importPetPack(bad), /idle\.svg」SVG 里不能有 DOCTYPE/);
     reset(); makeTheme(bad, { states: { idle: ['idle.png'] } }, { 'idle.png': 'not a png' }); assert.throws(() => packs.importPetPack(bad), /不是 SVG、PNG/);
@@ -2112,6 +2112,314 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.equal(reducedSel.right.dx, 0); assert.equal(reducedSel.right.dy, 0);
     hs.setPassword(true, tBase + 1250);
     assert.deepEqual(Desk.selectCustomHands(hs, mockDesk, tBase + 1250, false, 1), { left: null, right: null }, '密码捂眼态不画键盘前景手');
+
+    // 6. 轻量 2D 骨骼/物理人偶引擎（pet.json desk.rig 校验、2-Bone IK 解析精度、肘轴同步、弹簧物理、眨眼与 mouseBlend 过渡）
+    require('../renderer/pet-puppet.js');
+    const Puppet = globalThis.PulsePetPuppet;
+    const puppetDir = path.join(root, 'pet-puppet-rig');
+    fs.mkdirSync(puppetDir, { recursive: true });
+    for (const f of ['idle.png', 'torso.png', 'lu.png', 'ru.png', 'head.png', 'eyes.png', 'lids.png', 'el.png', 'er.png', 'fh.png', 'li.png', 'lt.png', 'ri.png', 'rm.png', 'priv.png']) {
+      fs.writeFileSync(path.join(puppetDir, f), tinyPng);
+    }
+    fs.writeFileSync(path.join(puppetDir, 'pet.json'), JSON.stringify({
+      name: '骨骼人偶QA',
+      states: { idle: 'idle.png' },
+      desk: {
+        offsetY: -4,
+        scale: 1,
+        track: 0.6,
+        rig: {
+          neck: { x: 143, y: 82 },
+          earLeft: { x: 118, y: 38 },
+          earRight: { x: 168, y: 38 },
+          frontHair: { x: 143, y: 36 },
+          eyeRange: { x: 2.6, y: 1.4 },
+          headDeg: 6,
+          headShift: 2.5,
+          breath: 1,
+          physics: 1,
+          blink: true,
+          leftArm: { shoulder: { x: 102, y: 102 }, elbow: { x: 84, y: 143 }, tip: { x: 97, y: 184 }, maxDeg: 28, bend: -1 },
+          rightArm: { shoulder: { x: 184, y: 102 }, elbow: { x: 190, y: 145 }, tip: { x: 158, y: 184 }, mouseElbow: { x: 190, y: 145 }, mouseTip: { x: 234, y: 189 }, maxDeg: 30, bend: 1 },
+        },
+        images: {
+          torso: 'torso.png', leftUpper: 'lu.png', rightUpper: 'ru.png',
+          head: 'head.png', eyes: 'eyes.png', eyelids: 'lids.png',
+          earLeft: 'el.png', earRight: 'er.png', frontHair: 'fh.png',
+          leftIdle: 'li.png', leftTap: 'lt.png', rightIdle: 'ri.png', rightMouse: 'rm.png', privacy: 'priv.png',
+        },
+      },
+    }));
+    const pPack = packs.importPetPack(puppetDir);
+    assert.deepEqual(pPack.desk.rig.leftArm.shoulder, { x: 102, y: 102 });
+    assert.equal(pPack.desk.rig.rightArm.bend, 1);
+    assert.equal(pPack.desk.images.torso, 'desk-torso.png');
+    assert.equal(pPack.desk.images.leftUpper, 'desk-leftUpper.png');
+    const pData = packs.petPackImages(pPack.id);
+    assert.equal(Puppet.hasPuppetBody(pData.desk), true);
+    assert.equal(Puppet.hasRiggedArms(pData.desk), true);
+    assert.equal(packs.removePetPack(pPack.id), true);
+
+    // 非法 desk.rig 拦截
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '坏骨', states: { idle: 'idle.png' }, desk: { rig: { leftArm: { elbow: { x: 1, y: 2 } } } } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /elbow 与 tip/);
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '坏点', states: { idle: 'idle.png' }, desk: { rig: { neck: { x: 'bad', y: 1 } } } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /有效数字/);
+
+    // 2-Bone IK 解析长度守恒（零脱节）与软拉伸保护
+    const ikOk = Puppet.solveTwoBoneIK({ x: 100, y: 100 }, { x: 100, y: 180 }, 50, 50, -1, 1.15);
+    assert.ok(Math.abs(Math.hypot(ikOk.elbow.x - 100, ikOk.elbow.y - 100) - 50) < 1e-6, '上臂长度精确守恒');
+    assert.ok(Math.abs(Math.hypot(ikOk.end.x - ikOk.elbow.x, ikOk.end.y - ikOk.elbow.y) - 50) < 1e-6, '前臂长度精确守恒');
+    assert.ok(ikOk.elbow.x < 100, 'bend=-1 时左臂肘部向外左侧(-x)弯出');
+    const ikRight = Puppet.solveTwoBoneIK({ x: 100, y: 100 }, { x: 100, y: 180 }, 50, 50, 1, 1.15);
+    assert.ok(ikRight.elbow.x > 100, 'bend=1 时右臂肘部向外右侧(+x)弯出');
+    const ikFar = Puppet.solveTwoBoneIK({ x: 100, y: 100 }, { x: 100, y: 400 }, 50, 50, 1, 1.12);
+    assert.ok(Math.abs(Math.hypot(ikFar.end.x - 100, ikFar.end.y - 100) - 112) < 1e-4, '超距目标平滑软拉伸至 maxStretch');
+
+    // PuppetState：眼球跟踪、弹簧回弹、mouseBlend 平滑过渡、双骨肩肘首尾相连、减弱动态归零
+    const ps = new Puppet.PuppetState();
+    const ds = new Desk.DeskState();
+    const tp0 = 8_000_000;
+    for (let i = 0; i < 30; i++) ds.step(tp0 + i * 20);
+    const pose0 = ps.step(tp0 + 600, ds, pData.desk, { look: { x: 2, y: -1.5 }, kbOffsetY: -4, kbScale: 1 });
+    assert.equal(pose0.left.useTwoBone, true);
+    assert.equal(pose0.right.useTwoBone, true);
+    assert.deepEqual(pose0.left.upper.t1, pose0.left.kb.p1, '2-Bone IK 上臂末端与前臂肘支点严格同点零缝隙');
+    for (let i = 1; i <= 25; i++) ps.step(tp0 + 600 + i * 20, ds, pData.desk, { look: { x: 2, y: -1.5 }, kbOffsetY: -4, kbScale: 1 });
+    assert.ok(ps.lookX > 0.8 && ps.lookY < -0.7, '眼球平滑追向右上光标');
+    assert.ok(ps.headRot.x > 2, '头部随光标平滑右偏');
+    ds.onKey({ key: 'A', row: 1, col: 0, hand: 'left' }, tp0 + 1120);
+    ps.step(tp0 + 1140, ds, pData.desk, { look: { x: 0, y: 0 }, kbOffsetY: -4, kbScale: 1 });
+    assert.ok(Math.abs(ps.earL.v) > 5, '敲键触发熊耳弹簧脉冲');
+    ds.onMouseMove(0.5, 0.5, tp0 + 1500);
+    ds.onMouseMove(0.95, 0.7, tp0 + 1520);
+    ds.step(tp0 + 1540);
+    ps.step(tp0 + 1540, ds, pData.desk, { look: { x: 1, y: 0 }, kbOffsetY: -4, kbScale: 1 });
+    assert.ok(ps.mouseBlend > 0 && ps.mouseBlend < 1, '键盘→鼠标平滑交叉过渡而非瞬移');
+    ps.step(tp0 + 1600, ds, pData.desk, { reducedMotion: true, look: { x: 2, y: 1 }, kbOffsetY: -4, kbScale: 1 });
+    assert.equal(ps.lookX, 0); assert.equal(ps.headRot.x, 0); assert.equal(ps.blinkT, 0);
+  });
+
+  check('live2d core store + standalone & hybrid .model3.json packs + controller/physics/motion/expression', () => {
+    const Live2d = require('../renderer/pet-live2d.js');
+    require('../renderer/pet-desk.js');
+    const Desk = globalThis.PulsePetDesk;
+    const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64');
+    const fakeMoc3 = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.from([4, 0, 0, 0, 1, 2, 3, 4])]);
+    const mockCoreJs = 'window.Live2DCubismCore = { Version: { csmGetVersion: () => 0x050000 }, Moc: { fromArrayBuffer: () => ({}) }, Model: { fromMoc: () => ({}) } };\n';
+
+    // 1. 本地 Live2D Cubism Core 校验、导入、优先读取与移除
+    assert.equal(packs.live2dCoreStatus().installed, false);
+    const badTxt = path.join(root, 'not-js.txt');
+    fs.writeFileSync(badTxt, mockCoreJs);
+    assert.throws(() => packs.importLive2dCore(badTxt), /live2dcubismcore\.min\.js/);
+    const badJs = path.join(root, 'random.js');
+    fs.writeFileSync(badJs, 'console.log("hello");');
+    assert.throws(() => packs.importLive2dCore(badJs), /Live2DCubismCore/);
+    const nulJs = path.join(root, 'bin.js');
+    fs.writeFileSync(nulJs, Buffer.from([0x4c, 0x00, 0x41]));
+    assert.throws(() => packs.importLive2dCore(nulJs), /文本脚本/);
+
+    const coreFile = path.join(root, 'live2dcubismcore.min.js');
+    fs.writeFileSync(coreFile, mockCoreJs);
+    const st = packs.importLive2dCore(coreFile);
+    assert.equal(st.installed, true);
+    assert.equal(st.sha256.length, 64);
+    assert.equal(packs.live2dCoreStatus().sha256, st.sha256);
+    assert.equal(packs.petLive2dCoreScript().source, 'global');
+    assert.equal(packs.removeLive2dCore(), true);
+    assert.equal(packs.live2dCoreStatus().installed, false);
+
+    // 2. 独立 .model3.json 文件夹导入（嵌套 1 层子目录 + 缺可选动作仅告警 + 未装核心告警）
+    const soloDir = path.join(root, 'l2d-solo');
+    const sub = path.join(soloDir, 'nested');
+    fs.mkdirSync(path.join(sub, 'textures'), { recursive: true });
+    fs.mkdirSync(path.join(sub, 'expressions'), { recursive: true });
+    fs.mkdirSync(path.join(sub, 'motions'), { recursive: true });
+    fs.writeFileSync(path.join(sub, 'demo.moc3'), fakeMoc3);
+    fs.writeFileSync(path.join(sub, 'textures', 'atlas_00.png'), tinyPng);
+    fs.writeFileSync(path.join(sub, 'preview.png'), tinyPng);
+    fs.writeFileSync(path.join(sub, 'demo.physics3.json'), JSON.stringify({
+      Version: 3,
+      Meta: { EffectiveForces: { Gravity: { X: 0, Y: -1 }, Wind: { X: 0, Y: 0 } } },
+      PhysicsSettings: [{
+        Id: 'PhysicsHair',
+        Input: [{ Source: { Target: 'Parameter', Id: 'ParamAngleX' }, Weight: 100, Type: 'X', Reflect: false }],
+        Output: [{ Destination: { Target: 'Parameter', Id: 'ParamHairFront' }, VertexIndex: 1, Scale: 15, Weight: 100, Type: 'Angle', Reflect: false }],
+        Vertices: [
+          { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
+          { Position: { X: 0, Y: -5 }, Mobility: 0.9, Delay: 0.8, Acceleration: 1.5, Radius: 5 },
+        ],
+        Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -10, Default: 0, Maximum: 10 } },
+      }],
+    }));
+    fs.writeFileSync(path.join(sub, 'demo.pose3.json'), JSON.stringify({
+      Type: 'Live2D Pose',
+      FadeInTime: 0.2,
+      Groups: [[{ Id: 'PartArmA', Link: [] }, { Id: 'PartArmB', Link: [] }]],
+    }));
+    fs.writeFileSync(path.join(sub, 'expressions', 'privacy.exp3.json'), JSON.stringify({
+      Type: 'Live2D Expression',
+      FadeInTime: 0.1,
+      FadeOutTime: 0.1,
+      Parameters: [{ Id: 'ParamPrivacy', Value: 1, Blend: 'Overwrite' }, { Id: 'ParamAngleY', Value: -5, Blend: 'Add' }],
+    }));
+    fs.writeFileSync(path.join(sub, 'motions', 'idle.motion3.json'), JSON.stringify({
+      Version: 3,
+      Meta: { Duration: 1, Loop: true, FadeInTime: 0.1, FadeOutTime: 0.1 },
+      Curves: [{ Target: 'Parameter', Id: 'ParamBodyAngleY', Segments: [0, 0, 0, 1, 5] }],
+    }));
+    fs.writeFileSync(path.join(sub, 'demo.model3.json'), JSON.stringify({
+      Version: 3,
+      FileReferences: {
+        Moc: 'demo.moc3',
+        Textures: ['textures/atlas_00.png'],
+        Physics: 'demo.physics3.json',
+        Pose: 'demo.pose3.json',
+        Expressions: [{ Name: 'privacy', File: 'expressions/privacy.exp3.json' }],
+        Motions: { Idle: [{ File: 'motions/idle.motion3.json' }, { File: 'motions/missing.motion3.json' }] },
+      },
+      Groups: [{ Target: 'Parameter', Name: 'EyeBlink', Ids: ['ParamEyeLOpen', 'ParamEyeROpen'] }],
+    }));
+
+    const soloPack = packs.importPetPack(soloDir);
+    assert.equal(soloPack.kind, 'live2d');
+    assert.equal(soloPack.name, 'demo');
+    assert.equal(soloPack.live2d.mode, 'full');
+    assert.match(soloPack.warning || '', /可选动作\/表情/);
+    assert.match(soloPack.warning || '', /live2dcubismcore\.min\.js/);
+    const soloMeta = packs.petPackImages(soloPack.id);
+    assert.equal(soloMeta.kind, 'live2d');
+    assert.ok(soloMeta.images.idle.startsWith('data:image/png;base64,'));
+    assert.equal(soloMeta.moc3, undefined, 'petPackImages 不回传二进制 moc3');
+    const soloBundle = packs.petLive2dData(soloPack.id);
+    assert.ok(soloBundle && soloBundle.moc3 instanceof Uint8Array && soloBundle.moc3.length === fakeMoc3.length);
+    assert.equal(soloBundle.textures.length, 1);
+    assert.ok(soloBundle.physics && soloBundle.pose && soloBundle.expressions.privacy);
+
+    // 3. 安全拦截：非法 moc3 魔数、路径穿越
+    const badMocDir = path.join(root, 'l2d-bad-moc');
+    fs.mkdirSync(badMocDir, { recursive: true });
+    fs.writeFileSync(path.join(badMocDir, 'x.moc3'), Buffer.from('NOT_MOC3'));
+    fs.writeFileSync(path.join(badMocDir, 't.png'), tinyPng);
+    fs.writeFileSync(path.join(badMocDir, 'x.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'x.moc3', Textures: ['t.png'] } }));
+    assert.throws(() => packs.importPetPack(badMocDir), /\.moc3/);
+
+    const travDir = path.join(root, 'l2d-trav');
+    fs.mkdirSync(travDir, { recursive: true });
+    fs.writeFileSync(path.join(travDir, 'x.moc3'), fakeMoc3);
+    fs.writeFileSync(path.join(travDir, 'x.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'x.moc3', Textures: ['../escape.png'] } }));
+    assert.throws(() => packs.importPetPack(travDir), /上级目录/);
+
+    // 4. 混合模式 pet.json（15 状态图片 + desk 模式 Live2D + 附带本地 core 兜底 + 无 idle 禁 desk）
+    const noIdleDesk = path.join(root, 'l2d-no-idle-desk');
+    fs.mkdirSync(noIdleDesk, { recursive: true });
+    fs.writeFileSync(path.join(noIdleDesk, 'm.moc3'), fakeMoc3);
+    fs.writeFileSync(path.join(noIdleDesk, 't.png'), tinyPng);
+    fs.writeFileSync(path.join(noIdleDesk, 'm.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['t.png'] } }));
+    fs.writeFileSync(path.join(noIdleDesk, 'pet.json'), JSON.stringify({ name: 'BadDesk', live2d: { model: 'm.model3.json', mode: 'desk' } }));
+    assert.throws(() => packs.importPetPack(noIdleDesk), /idle/);
+
+    const hybDir = path.join(root, 'l2d-hybrid');
+    fs.mkdirSync(hybDir, { recursive: true });
+    fs.writeFileSync(path.join(hybDir, 'idle.png'), tinyPng);
+    fs.writeFileSync(path.join(hybDir, 'work.png'), tinyPng);
+    fs.writeFileSync(path.join(hybDir, 'm.moc3'), fakeMoc3);
+    fs.writeFileSync(path.join(hybDir, 't.png'), tinyPng);
+    fs.writeFileSync(path.join(hybDir, 'live2dcubismcore.min.js'), mockCoreJs);
+    fs.writeFileSync(path.join(hybDir, 'm.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['t.png'] } }));
+    fs.writeFileSync(path.join(hybDir, 'pet.json'), JSON.stringify({
+      name: 'HybridPet',
+      states: { idle: 'idle.png', work: 'work.png' },
+      live2d: {
+        model: 'm.model3.json',
+        frontParts: ['PartArm*'],
+        paramMap: { leftHandDown: 'CustomLeftTap' },
+      },
+    }));
+    const hybPack = packs.importPetPack(hybDir);
+    assert.equal(hybPack.kind, undefined);
+    assert.equal(hybPack.live2d.mode, 'desk');
+    assert.equal(hybPack.live2d.hasLocalCore, true);
+    assert.match(hybPack.warning || '', /官方 SDK/);
+    assert.equal(packs.petLive2dCoreScript(hybPack.id).source, 'pack');
+    packs.importLive2dCore(coreFile);
+    assert.equal(packs.petLive2dCoreScript(hybPack.id).source, 'global', '全局核心优先于模型包内副本');
+    assert.ok(packs.listPetPacks().some(p => p.id === soloPack.id && p.kind === 'live2d'));
+    assert.ok(packs.listPetPacks().some(p => p.id === hybPack.id && p.live2d?.mode === 'desk'));
+
+    // 5. 纯引擎数学：参数映射、BongoCat 自动隐藏内置桌面、frontParts 继承链、运动曲线、物理与控制器
+    assert.equal(Live2d.mapSignedParam(-1, -30, 30, 0), -30);
+    assert.equal(Live2d.mapSignedParam(0.5, -30, 30, 0), 15);
+    assert.equal(Live2d.mapSignedParam(0, 0, 1, 0.5), 0.5);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: 'auto' }, ['CatParamLeftHandDown']), true);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: 'auto', frontParts: ['PartArm*'] }, ['CatParamLeftHandDown']), false);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: 'auto' }, ['CatParamLeftHandDown'], { offsetY: -4 }), false);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: false }, ['CatParamLeftHandDown']), false);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: true }, ['ParamAngleX']), true);
+
+    assert.equal(Live2d.evalMotionCurve([0, 0, 0, 2, 10], 1), 5);
+    assert.equal(Live2d.evalMotionCurve([0, 1, 2, 2, 9], 1.5), 1);
+    assert.equal(Live2d.evalMotionCurve([0, 1, 3, 2, 9], 0.5), 9);
+    const bez = Live2d.evalMotionCurve([0, 0, 1, 0.5, 0, 0.5, 1, 1, 1], 0.5);
+    assert.ok(Math.abs(bez - 0.5) < 0.02, `Bezier midpoint expected ~0.5, got ${bez}`);
+
+    const pIds = [
+      'ParamAngleX', 'ParamAngleY', 'ParamAngleZ', 'ParamBodyAngleX', 'ParamBodyAngleY',
+      'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath',
+      'CustomLeftTap', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown',
+      'ParamMouseActive', 'ParamPrivacy', 'ParamHairFront',
+    ];
+    const pMins = Float32Array.from([-30, -30, -30, -10, -10, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0, 0, 0, -30]);
+    const pMaxs = Float32Array.from([30, 30, 30, 10, 10, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1, 1, 1, 30]);
+    const pDefs = Float32Array.from([0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const pVals = new Float32Array(pDefs);
+    let updated = 0;
+    const fakeModel = {
+      parameters: { count: pIds.length, ids: pIds, minimumValues: pMins, maximumValues: pMaxs, defaultValues: pDefs, values: pVals },
+      parts: { count: 4, ids: ['PartRoot', 'PartArms', 'PartArmA', 'PartArmB'], parentIndices: Int32Array.from([-1, 0, 1, 0]), opacities: Float32Array.from([1, 1, 1, 1]) },
+      drawables: { count: 3, ids: ['DrawBody', 'DrawHandChild', 'DrawDirect'], parentPartIndices: Int32Array.from([0, 2, 0]) },
+      update() { updated++; },
+    };
+    const fMask = Live2d.buildFrontMask(fakeModel, ['PartArms', 'DrawDir*']);
+    assert.deepEqual(Array.from(fMask), [0, 1, 1], 'frontParts 支持父级 Part 继承链与 * 前缀通配');
+
+    const ctrl = new Live2d.Live2dController(fakeModel, {
+      ...soloBundle,
+      config: { ...soloBundle.config, paramMap: { leftHandDown: 'CustomLeftTap' }, frontParts: ['PartArms'] },
+    });
+    const ds = new Desk.DeskState();
+    const valOf = (id) => pVals[pIds.indexOf(id)];
+    const t0 = 5000;
+    ds.onMouseMove(0.95, 0.1, t0);
+    ds.onMouseButton(true, false, t0);
+    ds.onKey({ key: 'A', row: 1, col: 0, hand: 'left', hold: true }, t0);
+    for (let i = 1; i <= 12; i++) {
+      ds.step(t0 + i * 16);
+      ctrl.step(t0 + i * 16, { desk: ds, look: { x: 2, y: -1.5 }, state: 'idle' });
+    }
+    assert.ok(updated >= 12);
+    assert.ok(valOf('ParamEyeBallX') > 0.6 && valOf('ParamEyeBallY') > 0.4, 'Live2D +Y 朝上眼球追踪');
+    assert.ok(valOf('ParamAngleX') > 12, '头部随光标右偏');
+    assert.ok(valOf('CustomLeftTap') > 0.5, '自定义 paramMap 驱动左手拍键');
+    assert.ok(valOf('ParamMouseX') > 12 && valOf('ParamMouseLeftDown') > 0.7, '鼠标位置与左键映射到参数自身量程');
+    assert.ok(Number.isFinite(valOf('ParamHairFront')) && Math.abs(valOf('ParamHairFront')) > 0.01, '.physics3.json 钟摆物理产生有效摆动');
+    assert.ok(fakeModel.parts.opacities[2] === 1 && fakeModel.parts.opacities[3] < 0.2, '.pose3.json 互斥组淡出同组部件');
+
+    ds.setPassword(true, t0 + 300);
+    for (let i = 1; i <= 25; i++) {
+      ds.step(t0 + 300 + i * 20);
+      ctrl.step(t0 + 300 + i * 20, { desk: ds, look: { x: 2, y: 0 }, state: 'idle' });
+    }
+    assert.ok(valOf('ParamPrivacy') > 0.9, '隐私态激活 privacy 表情与 ParamPrivacy');
+    assert.ok(valOf('ParamEyeLOpen') < 0.05 && valOf('ParamEyeROpen') < 0.05, '隐私态平滑闭眼');
+
+    ctrl.step(t0 + 900, { desk: ds, look: { x: 2, y: 0 }, state: 'idle', reducedMotion: true });
+    assert.equal(valOf('ParamEyeLOpen'), 0);
+
+    packs.removePetPack(soloPack.id);
+    packs.removePetPack(hybPack.id);
+    packs.removeLive2dCore();
   });
 
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 临时目录删不掉不影响结果 */ }

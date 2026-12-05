@@ -1694,6 +1694,13 @@
       style = 'white',
       deskPack = null,
       petDesk = null,
+      puppet = null,
+      puppetBody = false,
+      live2dView = null,
+      live2dSplit = false,
+      live2dNotice = '',
+      hideDesk = false,
+      look = null,
       pet = 'squirrel',
       mood = 'ok',
       customColor = '',
@@ -1747,16 +1754,53 @@
       ctx.translate(-LW / 2, -KB.cy);
     };
 
-    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（支持 pet.json desk.offsetY / scale 对齐角色比例）
-    ctx.save();
-    if (hasKbTransform) applyKbTransform();
-    drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad);
-    drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad);
-    ctx.restore();
+    const Puppet = root.PulsePetPuppet;
+    const riggedArms = Boolean(Puppet && puppet && Puppet.hasRiggedArms(petDesk));
+    const drawPuppetBack = Boolean(Puppet && puppet && puppetBody && Puppet.hasPuppetBody(petDesk));
+    if (Puppet && puppet && (drawPuppetBack || riggedArms)) {
+      puppet.step(now, state, petDesk, { reducedMotion, look, mood, kbOffsetY, kbScale });
+    }
 
-    // 2. 仅当桌宠处于可接管站姿（showHands=true）时绘制前景双手；支持自定义图片宠物独立透明手层
-    const customHandsActive = Boolean(petDesk && (petDesk.hands === 'custom' || (petDesk.hands !== 'paw' && petDesk.hands !== 'none' && hasCustomHandImages(petDesk))));
-    if (showHands && customHandsActive) {
+    // 0. 轻量 2D 人偶后层，或 Live2D 双通道后层（与键鼠同帧合成零撕裂）
+    if (live2dSplit && live2dView?.ready) {
+      live2dView.render('back');
+      ctx.drawImage(live2dView.canvas, 0, 0, LW, LH);
+    } else if (drawPuppetBack) {
+      puppet.paintBack(ctx, petDesk, getCustomImage, onImageLoad);
+    }
+
+    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（自带桌面的 Live2D 模型可设 hideDesk 仅保留飘字与 AI 微标）
+    if (!hideDesk) {
+      ctx.save();
+      if (hasKbTransform) applyKbTransform();
+      drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad);
+      drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad);
+      ctx.restore();
+    }
+
+    // 1b. Live2D 前景通道（frontParts 指定的连续弯曲双臂，自然叠在内置键鼠上方）
+    if (live2dSplit && live2dView?.ready) {
+      live2dView.render('front');
+      ctx.drawImage(live2dView.canvas, 0, 0, LW, LH);
+    }
+
+    // 2. 仅当桌宠处于可接管站姿（showHands=true 且未隐藏内置桌面）时绘制前景双手；优先使用关节锚定 IK（零断臂），否则回退整图手层
+    const customHandsActive = Boolean(!hideDesk && !live2dSplit && petDesk && (petDesk.hands === 'custom' || (petDesk.hands !== 'paw' && petDesk.hands !== 'none' && hasCustomHandImages(petDesk))));
+    const allowPaws = showHands && !hideDesk && !live2dSplit;
+    if (allowPaws && customHandsActive && riggedArms) {
+      puppet.paintArmsFront(ctx, petDesk, getCustomImage, onImageLoad);
+      if (!petDesk.rig?.leftArm || !petDesk.rig?.rightArm) {
+        const sel = selectCustomHands(state, petDesk, now, reducedMotion, kbScale);
+        if (!petDesk.rig?.leftArm && sel.left) {
+          const li = getCustomImage(sel.left.src, onImageLoad);
+          if (li) drawCustomHandImage(ctx, li, sel.left.dx, sel.left.dy);
+        }
+        if (!petDesk.rig?.rightArm && sel.right) {
+          const ri = getCustomImage(sel.right.src, onImageLoad);
+          if (ri) drawCustomHandImage(ctx, ri, sel.right.dx, sel.right.dy);
+        }
+      }
+    } else if (allowPaws && customHandsActive) {
       const sel = selectCustomHands(state, petDesk, now, reducedMotion, kbScale);
       if (sel.left) {
         const li = getCustomImage(sel.left.src, onImageLoad);
@@ -1766,7 +1810,7 @@
         const ri = getCustomImage(sel.right.src, onImageLoad);
         if (ri) drawCustomHandImage(ctx, ri, sel.right.dx, sel.right.dy);
       }
-    } else if (showHands) {
+    } else if (allowPaws) {
       const eyes = eyeBox || DEFAULT_EYES[pet] || DEFAULT_EYES.custom;
       const leftEyeX = (eyes.cx - eyes.halfSpan) * U;
       const rightEyeX = (eyes.cx + eyes.halfSpan) * U;
@@ -1825,6 +1869,10 @@
     }
 
     drawBubbles(ctx, state, dp, now, reducedMotion, kbOffsetY);
+
+    if (live2dNotice && root.PulsePetLive2d?.paintNotice) {
+      root.PulsePetLive2d.paintNotice(ctx, live2dNotice, theme);
+    }
 
     ctx.restore();
   }
