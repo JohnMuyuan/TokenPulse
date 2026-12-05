@@ -404,6 +404,7 @@
         el('summary', { text: '自定义宠物的格式' }),
         el('p', { class: 'setting-hint', text: '准备一个文件夹，放一个 pet.json 和各个状态的图片。只有 idle（空闲）是必须的，缺的状态用 idle 代替。可用的状态：idle 空闲、work 干活、think 在想（缺了用 work）、sleep 睡觉、celebrate 庆祝、tight 额度紧张、empty 额度用完、drag 被拖着、startle 受惊、poke 被戳（缺了用 startle）、doze 打盹（缺了用 sleep）、look 东张西望、wave 打招呼、peek 极简模式贴边时、dizzy 转晕了（有这张才会晕）。图片支持 PNG、GIF、WebP、JPEG，单张不超过 5 MB、整套不超过 20 MB。导入时复制一份到数据目录，原文件夹之后删改都不影响。' }),
         el('pre', { class: 'dps-code', translate: 'no', text: example }),
+        el('p', { class: 'setting-hint', text: '适配键鼠互动桌面时，可在 pet.json 中可选添加 desk 字段：在 images 里提供同画布比例（基准 288×224，也支持 2× 高清）的透明分层图 body（桌后本体）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（捂眼整图），并可用 offsetY、scale、track、hands（auto / custom / paw / none）、pawColor、eyeBox 微调对齐；未提供手图时默认不再叠加假爪。' }),
       ]),
       el('details', { class: 'dps-format' }, [
         el('summary', { text: 'Clawd on Desk 格式的主题包' }),

@@ -916,6 +916,83 @@ app.whenReady().then(async () => {
     deskPetMain.pushDeskPet(true);
     await mjs("document.querySelector('.dps-remove').click()"); await mjs("document.querySelector('.dps-remove').click()");
     await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && document.getElementById('dp-svg').hidden && !document.getElementById('dp-canvas').hidden"), '删掉后回到松鼠');
+
+    // 自定义图片宠物键鼠适配回归：旧包默认不强画假爪（消除四只手）；带 desk 分层图时坐桌后本体、专属左右手、AI 干活打字优先切换、poke 隐手与专属 privacy 捂眼全链路生效
+    {
+      const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082', 'hex');
+      const tapStage = () => js("(() => { const s = document.getElementById('dp-stage'), r = s.getBoundingClientRect(), o = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, screenX: 0, screenY: 0, button: 0, buttons: 1, pointerId: 12, bubbles: true }; s.dispatchEvent(new PointerEvent('pointerdown', o)); s.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 })); })()");
+      const legacyDir = path.join(root, 'legacy-img-pet');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyDir, 'idle.png'), tinyPng);
+      fs.writeFileSync(path.join(legacyDir, 'pet.json'), JSON.stringify({ name: '无手图宠物', states: { idle: 'idle.png' } }));
+      const origOpen = dialog.showOpenDialog;
+      let legacyId = '', ocId = '';
+      try {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [legacyDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 1"), '导入旧图片宠物');
+        legacyId = await mjs("document.querySelector('.dps-choice[data-kind^=pet-]').dataset.kind");
+        pet.webContents.send('desk-pet-state', { pet: legacyId, scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 80, mood: 'ok', account: '', mode: 'idle', phase: null, tasks: 0, waiting: 0, asking: 0, mini: null, desk: true, privacy: false });
+        await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().image === 'idle'"), '旧图片宠物开启桌面显示 idle');
+        assert.equal(await js('window.__petDesk.state().hands'), false, '未提供手图的自定义图片宠物默认不画游离假爪');
+        assert.equal(await js('window.__petDesk.state().customHands'), false);
+
+        const ocDir = path.join(root, 'oc-layered-pet');
+        fs.mkdirSync(ocDir, { recursive: true });
+        for (const f of ['idle.png', 'work.png', 'poke.png', 'desk-body.png', 'desk-li.png', 'desk-lt.png', 'desk-ri.png', 'desk-rm.png', 'desk-priv.png']) {
+          fs.writeFileSync(path.join(ocDir, f), tinyPng);
+        }
+        fs.writeFileSync(path.join(ocDir, 'pet.json'), JSON.stringify({
+          name: '分层OC测试',
+          states: { idle: 'idle.png', work: 'work.png', poke: 'poke.png' },
+          desk: {
+            offsetY: -4,
+            scale: 1,
+            track: 0.35,
+            eyeBox: { cx: 143, cy: 56, halfSpan: 17 },
+            images: {
+              body: 'desk-body.png',
+              leftIdle: 'desk-li.png',
+              leftTap: 'desk-lt.png',
+              rightIdle: 'desk-ri.png',
+              rightMouse: 'desk-rm.png',
+              privacy: 'desk-priv.png',
+            },
+          },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [ocDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 2"), '导入分层 OC 宠物');
+        ocId = await mjs("Array.from(document.querySelectorAll('.dps-choice[data-kind^=pet-]')).map(n => n.dataset.kind).find(id => id !== '" + legacyId + "')");
+        const ocIdle = { pet: ocId, scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 80, mood: 'ok', account: '', mode: 'idle', phase: null, tasks: 0, waiting: 0, asking: 0, mini: null, desk: true, privacy: false };
+        pet.webContents.send('desk-pet-state', ocIdle);
+        await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().image === 'desk:body' && window.__petDesk.state().hands === true && window.__petDesk.state().customHands === true"), '分层图片宠物空闲时展示桌后 body 与自定义前景手');
+        // 双击 poke 切全身反应图并隐去前景手
+        await tapStage(); await delay(80); await tapStage();
+        await until(() => js("document.getElementById('dp-stage').dataset.action === 'poke' && window.__petDesk.state().image === 'poke' && window.__petDesk.state().hands === false && window.__petDesk.state().customHands === false"), 'poke 期间切回全身图且隐藏前景手');
+        await until(() => js("!document.getElementById('dp-stage').dataset.action && window.__petDesk.state().image === 'desk:body' && window.__petDesk.state().customHands === true"), 'poke 结束后恢复 desk:body 与自定义手', 4000);
+        // AI 干活且未打字时显示 work；一打字立刻优先切到 desk:body + 自定义手
+        pet.webContents.send('desk-pet-state', { ...ocIdle, mode: 'work', phase: 'tool', tasks: 1 });
+        await until(() => js("window.__petDesk.state().visible === false && window.__petDesk.state().image === 'work'"), 'AI 干活未打字显示 work');
+        pet.webContents.send('desk-pet-input', { type: 'key', key: 'J', row: 1, col: 6, hand: 'right' });
+        await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().image === 'desk:body' && window.__petDesk.state().customHands === true && window.__petDesk.state().floats.includes('J')"), 'AI 干活时打字优先切至 desk:body 并使用自定义手');
+        // 密码框切专属 privacy 整图并隐藏前景手
+        pet.webContents.send('desk-pet-input', { type: 'password', active: true });
+        await until(() => js("window.__petDesk.state().image === 'desk:privacy' && window.__petDesk.state().hands === false && window.__petDesk.state().floats.length === 0"), '密码框切至专属 privacy 图且不叠假爪');
+        pet.webContents.send('desk-pet-input', { type: 'password', active: false });
+        // 关闭键鼠桌面回 idle
+        pet.webContents.send('desk-pet-state', { ...ocIdle, desk: false });
+        await until(() => js("window.__petDesk.state().visible === false && window.__petDesk.state().image === 'idle'"), '关闭键鼠桌面恢复 idle 全身图');
+        // 清理两个测试自定义宠物
+        for (let k = 0; k < 2; k++) {
+          await mjs("document.querySelector('.dps-remove').click()");
+          await mjs("document.querySelector('.dps-remove').click()");
+          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${1 - k}`), '清理测试自定义宠物');
+        }
+        await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && !document.getElementById('dp-canvas').hidden"), '清理后回到松鼠');
+      } finally { dialog.showOpenDialog = origOpen; }
+      console.log('PASS desk pet UI: legacy custom image pets suppress fallback paws, while layered pet.json desk packs switch body, custom hands, work-mode typing, poke isolation and privacy art');
+    }
     // 内置宠物（松鼠）开启键鼠桌面时：站姿接管双手（hands=true），双击戳一下（poke）期间保留键鼠但自动隐去前景手，结束后恢复接管
     pet.webContents.send('desk-pet-state', { ...awake, desk: true, privacy: false });
     await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().hands === true"), '松鼠空闲站姿接管双手');

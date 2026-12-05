@@ -109,6 +109,9 @@ async function main() {
       '在总览额度卡片、额度详情宽进度条、Claude 按型号周额度、Antigravity 分组双窗口以及托盘小面板进度条上，于实色已用进度条后追加同色半透明浅色延伸段与柔和端帽以直观展示重置时预计用量，并在预计提前耗尽且达到预警阈值时同步转为琥珀色提醒；「本周额度采样」折线图同步从最新采样点向重置时刻延伸半透明虚线预测轨迹与提前触顶标注。',
       '修复 Antigravity Gemini 单字母后缀模型拆分与思考等级丢失（v0.4.18）',
       '扩展 Antigravity 内部 Gemini 型号归一规则以识别 -a 等单字母路由后缀（如 gemini-4-neon-a 自动归并至 gemini-4-neon，同时在请求明细中保留原始返回型号并正确核验），同族非数字后缀变体在未带档位后缀时也会继承模型标签中的思考等级（跨型号或跨版本子代理保持独立）；升级后将自动重扫 Antigravity 本地对话库以回填历史缺失的思考等级与归并型号。',
+      '适配键鼠互动桌面时，可在 pet.json 中可选添加 desk 字段：在 images 里提供同画布比例（基准 288×224，也支持 2× 高清）的透明分层图 body（桌后本体）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（捂眼整图），并可用 offsetY、scale、track、hands（auto / custom / paw / none）、pawColor、eyeBox 微调对齐；未提供手图时默认不再叠加假爪。',
+      '自定义图片桌宠新增键鼠互动分层手部接口，并修复默认假爪叠加问题（v0.4.19）',
+      'pet.json 现支持可选的 desk 配置：可在 images 中提供同画布比例（基准 288×224，支持 2× 高清）的透明分层图 body（桌后本体，支持动画 WebP/GIF）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（输密码专属捂眼整图），按「本体 → 键鼠 → 前景手 → 飘字与 AI 忙碌微标」四层合成并支持左手打字与右手握鼠独立联动，同时可用 offsetY、scale、track、hands、pawColor 与 eyeBox 微调对齐；未提供手图的自定义图片宠物在默认 auto 模式下不再强画椭圆假爪，并同步修复首帧取色未重绘与缓存失效问题。',
     ];
     for (const s of newStrings) {
       const out = i18n.t(s);
