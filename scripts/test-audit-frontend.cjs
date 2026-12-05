@@ -119,6 +119,8 @@ async function main() {
       'Live2D 核心运行时',
       'Live2D 模型（.model3.json）',
       '选一个含 pet.json、theme.json 或 Live2D .model3.json 的文件夹',
+      '修复 Live2D 官方 Cubism Core 6 加载失败并优化物理与高清贴图抗锯齿（v0.4.21）',
+      '修复新版 Live2D Cubism SDK for Web（Core 6.x）异步 WASM 初始化未就绪前即调用 Moc.fromArrayBuffer 报错、以及 renderOrders 从 drawables 迁移至 model 导致渲染抛出异常并提示「Live2D 加载失败」的问题；同步兼容 Core 6 blendModes（Add / Multiply / Screen），为 2 的幂次 2K/4K 贴图启用 WebGL Mipmap 抗锯齿，修正 .physics3.json 角度输出为弧度制缩放消除发丝甩动过猛，放宽 offsetX/offsetY 至 ±400 便于全身模型裁取半身构图，并在加载/渲染出错时于悬停提示展示具体原因。',
     ];
     for (const s of newStrings) {
       const out = i18n.t(s);

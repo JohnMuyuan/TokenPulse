@@ -1032,57 +1032,76 @@ app.whenReady().then(async () => {
         // 4. Live2D（.model3.json）双模式 + 本地核心热加载 + 真实 WebGL 双通道合成端到端
         const fakeMoc3 = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.from([4, 0, 0, 0, 9, 8, 7, 6])]);
         const mockCorePath = path.join(root, 'live2dcubismcore.min.js');
+        // 模拟官方 Cubism Core 6：WASM 异步就绪（前 2 次 csmGetVersion 抛异常）+ renderOrders 挂在 model 而非 drawables + blendModes
         fs.writeFileSync(mockCorePath, `
-          window.Live2DCubismCore = {
-            Version: { csmGetVersion: () => 0x050000 },
-            Utils: {
-              hasBlendAdditiveBit: f => (f & 1) !== 0,
-              hasBlendMultiplicativeBit: f => (f & 2) !== 0,
-              hasIsDoubleSidedBit: f => (f & 4) !== 0,
-              hasIsInvertedMaskBit: f => (f & 8) !== 0,
-              hasIsVisibleBit: f => (f & 1) !== 0,
-            },
-            Moc: { fromArrayBuffer: ab => ({ bytes: ab.byteLength, release() {} }) },
-            Model: {
-              fromMoc: () => {
-                const ids = ['ParamAngleX', 'ParamAngleY', 'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath', 'CatParamLeftHandDown', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown'];
-                const values = new Float32Array([0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
-                const mins = new Float32Array([-30, -30, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0]);
-                const maxs = new Float32Array([30, 30, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1]);
-                const defs = new Float32Array(values);
-                const quad = (x0, y0, x1, y1) => new Float32Array([x0, y0, x1, y0, x1, y1, x0, y1]);
-                const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-                const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
-                const m = {
-                  canvasinfo: { CanvasWidth: 500, CanvasHeight: 500, CanvasOriginX: 250, CanvasOriginY: 250, PixelsPerUnit: 250 },
-                  parameters: { count: ids.length, ids, values, minimumValues: mins, maximumValues: maxs, defaultValues: defs },
-                  parts: { count: 2, ids: ['PartBody', 'PartArmL'], parentIndices: new Int32Array([-1, 0]), opacities: new Float32Array([1, 1]) },
-                  drawables: {
-                    count: 3,
-                    ids: ['DrawMask', 'DrawBody', 'DrawArmL'],
-                    parentPartIndices: new Int32Array([0, 0, 1]),
-                    constantFlags: new Uint8Array([4, 4, 4]),
-                    dynamicFlags: new Uint8Array([1, 1, 1]),
-                    textureIndices: new Int32Array([0, 0, 0]),
-                    drawOrders: new Int32Array([0, 1, 2]),
-                    renderOrders: new Int32Array([0, 1, 2]),
-                    opacities: new Float32Array([1, 1, 1]),
-                    maskCounts: new Int32Array([0, 1, 0]),
-                    masks: [new Int32Array([]), new Int32Array([0]), new Int32Array([])],
-                    vertexCounts: new Int32Array([4, 4, 4]),
-                    vertexPositions: [quad(-0.6, -0.6, 0.6, 0.6), quad(-0.5, -0.5, 0.5, 0.5), quad(-0.2, -0.4, 0.2, 0.1)],
-                    vertexUvs: [uv, uv, uv],
-                    indexCounts: new Int32Array([6, 6, 6]),
-                    indices: [idx, idx, idx],
-                    resetDynamicFlags() {},
-                  },
-                  update() { window.__lastL2dParams = Object.fromEntries(ids.map((k, i) => [k, Number(values[i].toFixed(3))])); },
-                  release() {},
-                };
-                return m;
+          (() => {
+            let wasmReadyAt = Date.now() + 25;
+            window.Live2DCubismCore = {
+              ColorBlendType_Normal: 0,
+              ColorBlendType_Add: 1,
+              ColorBlendType_Multiply: 4,
+              ColorBlendType_Screen: 8,
+              Version: {
+                csmGetVersion: () => {
+                  if (Date.now() < wasmReadyAt) throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+                  return 0x06000001;
+                },
               },
-            },
-          };
+              Utils: {
+                hasBlendAdditiveBit: f => (f & 1) !== 0,
+                hasBlendMultiplicativeBit: f => (f & 2) !== 0,
+                hasIsDoubleSidedBit: f => (f & 4) !== 0,
+                hasIsInvertedMaskBit: f => (f & 8) !== 0,
+                hasIsVisibleBit: f => (f & 1) !== 0,
+              },
+              Moc: {
+                fromArrayBuffer: ab => {
+                  if (Date.now() < wasmReadyAt) throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+                  return { bytes: ab.byteLength, _release() {} };
+                },
+              },
+              Model: {
+                fromMoc: () => {
+                  const ids = ['ParamAngleX', 'ParamAngleY', 'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath', 'CatParamLeftHandDown', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown'];
+                  const values = new Float32Array([0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
+                  const mins = new Float32Array([-30, -30, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0]);
+                  const maxs = new Float32Array([30, 30, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1]);
+                  const defs = new Float32Array(values);
+                  const quad = (x0, y0, x1, y1) => new Float32Array([x0, y0, x1, y0, x1, y1, x0, y1]);
+                  const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+                  const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+                  const m = {
+                    canvasinfo: { CanvasWidth: 500, CanvasHeight: 500, CanvasOriginX: 250, CanvasOriginY: 250, PixelsPerUnit: 250 },
+                    parameters: { count: ids.length, ids, values, minimumValues: mins, maximumValues: maxs, defaultValues: defs },
+                    parts: { count: 2, ids: ['PartBody', 'PartArmL'], parentIndices: new Int32Array([-1, 0]), opacities: new Float32Array([1, 1]) },
+                    renderOrders: new Int32Array([0, 1, 2]),
+                    drawables: {
+                      count: 3,
+                      ids: ['DrawMask', 'DrawBody', 'DrawArmL'],
+                      parentPartIndices: new Int32Array([0, 0, 1]),
+                      constantFlags: new Uint8Array([4, 4, 4]),
+                      dynamicFlags: new Uint8Array([1, 1, 1]),
+                      blendModes: new Int32Array([0, 0, 0, 0, 0, 0]),
+                      textureIndices: new Int32Array([0, 0, 0]),
+                      drawOrders: new Int32Array([0, 1, 2]),
+                      opacities: new Float32Array([1, 1, 1]),
+                      maskCounts: new Int32Array([0, 1, 0]),
+                      masks: [new Int32Array([]), new Int32Array([0]), new Int32Array([])],
+                      vertexCounts: new Int32Array([4, 4, 4]),
+                      vertexPositions: [quad(-0.6, -0.6, 0.6, 0.6), quad(-0.5, -0.5, 0.5, 0.5), quad(-0.2, -0.4, 0.2, 0.1)],
+                      vertexUvs: [uv, uv, uv],
+                      indexCounts: new Int32Array([6, 6, 6]),
+                      indices: [idx, idx, idx],
+                      resetDynamicFlags() {},
+                    },
+                    update() { window.__lastL2dParams = Object.fromEntries(ids.map((k, i) => [k, Number(values[i].toFixed(3))])); },
+                    release() {},
+                  };
+                  return m;
+                },
+              },
+            };
+          })();
         `);
         const l2dSoloDir = path.join(root, 'l2d-ui-solo');
         fs.mkdirSync(l2dSoloDir, { recursive: true });

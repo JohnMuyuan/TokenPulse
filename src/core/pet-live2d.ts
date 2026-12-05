@@ -300,11 +300,11 @@ export function normalizeLive2dConfig(
   }
   if (obj.offsetX != null) {
     const n = Number(obj.offsetX);
-    if (Number.isFinite(n)) out.offsetX = clampNum(n, -200, 200, 1);
+    if (Number.isFinite(n)) out.offsetX = clampNum(n, -400, 400, 1);
   }
   if (obj.offsetY != null) {
     const n = Number(obj.offsetY);
-    if (Number.isFinite(n)) out.offsetY = clampNum(n, -200, 200, 1);
+    if (Number.isFinite(n)) out.offsetY = clampNum(n, -400, 400, 1);
   }
   if (typeof obj.eyeBlink === "boolean") out.eyeBlink = obj.eyeBlink;
   if (typeof obj.breath === "boolean") out.breath = obj.breath;
