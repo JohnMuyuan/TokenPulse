@@ -2,7 +2,7 @@
 
 ## 最新已发布版本 · `v0.4.22` · 2026-12-05 · Live2D 物理重力坐标系与多节发束相对角修复
 
-- **Git 与发布**：[GitHub Release v0.4.22](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.22) 已正式公开并标记 `Latest`（Release ID `470159770`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:43:02Z`，`releases/latest` 核验为 `v0.4.22`；首次上传 `Portable.exe` 遭遇瞬时 `EOF` 遗留草稿 `470159040`，已删除草稿后完整重传并核验）。发布提交 `069da0ead172e7214ec3ce70bef559c75eab732e`（7 个文件，`+135/-74`）与签注标签 `v0.4.22`（`5a36ecc3773cd88a961fba6d295746a9974a1b7f`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；`CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；`clawd-pet-extracted/` 与仓库外皮肤包未改动。
+- **Git 与发布**：[GitHub Release v0.4.22](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.22)（标题已统一为 `TokenPulse v0.4.22`，后续发版须统一使用 `--title "TokenPulse vX.Y.Z"`，与 `v0.4.13`–`v0.4.21` 保持一致）已正式公开并标记 `Latest`（Release ID `470159770`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:43:02Z`，`releases/latest` 核验为 `v0.4.22`；首次上传 `Portable.exe` 遭遇瞬时 `EOF` 遗留草稿 `470159040`，已删除草稿后完整重传并核验）。发布提交 `069da0ead172e7214ec3ce70bef559c75eab732e`（7 个文件，`+135/-74`）与签注标签 `v0.4.22`（`5a36ecc3773cd88a961fba6d295746a9974a1b7f`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；`CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；`clawd-pet-extracted/` 与仓库外皮肤包未改动。
 - **用户反馈与根因**：实测 `v0.4.21` 反馈「头发都飘起来了」。核查真实 `Hiyori.physics3.json`（11 条链、58 顶点、含 11 节双马尾/侧发）：
   1. **重力 Y 轴反向（反重力倒立摆）**：Cubism `.physics3.json` 中 `EffectiveForces.Gravity` 使用 Y 朝上坐标系（`{ X: 0, Y: -1 }`），而 `Vertices[].Position` 向下延伸为 **`+Y`**（`(0,0) → (0,10) → ... → (0,100)`）；旧实现未对 `Gravity.Y` / `Wind.Y` 取反，稍有鼠标或待机动作扰动即 180° 倒立上翻飘在空中。
   2. **多节链绝对角叠加**：`VertexIndex >= 2` 原本相对世界竖直轴算转角，导致 7 骨双马尾发尾叠卷；按官方 `CubismPhysics` 应相对上一节父线段 `v[k-1] - v[k-2]` 计算。
