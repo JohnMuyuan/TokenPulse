@@ -1,6 +1,35 @@
-# 当前接手入口 · `v0.4.20` 已正式发布（真 Live2D `.model3.json` 双模式支持 + 轻量 2D 骨骼/物理人偶引擎）
+# 当前接手入口 · `v0.4.21` 已正式发布（修复 Live2D 官方 Cubism Core 6 加载失败 + 弧度制物理 + Mipmap 抗锯齿）
 
-## 最新已发布版本 · `v0.4.20` · 2026-12-05 · 真 Live2D（Cubism 4/5 `.model3.json`）双模式支持 + 本地核心导入 + 轻量 2D 骨骼/物理人偶
+## 最新已发布版本 · `v0.4.21` · 2026-12-05 · Live2D Cubism Core 6 兼容修复与画质/物理优化
+
+- **Git 与发布**：[GitHub Release v0.4.21](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.21) 已正式公开并标记 `Latest`（Release ID `470150173`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:25:49Z`，`releases/latest` 核验为 `v0.4.21`）。发布提交 `8c3c4725f22ff8119baa406e76ae953935b62b03`（10 个文件，`+184/-100`）与签注标签 `v0.4.21`（`ebec94159bb1266879b64a94b84347aa93d5b176`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；`CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；`clawd-pet-extracted/` 与仓库外皮肤包未改动。
+- **用户反馈与根因（用本机官方 Cubism Core `6.0.1` + 官方样例 `Hiyori.model3.json` 隔离 Electron 实测复现）**：
+  1. **异步 WASM 就绪竞态**：官方 `live2dcubismcore.min.js`（Core 6.0.1，`228,042` B）在 `<script onload>` 触发时即挂出 `Live2DCubismCore.Moc`，但内部 Emscripten WASM 约需 `~11ms` 异步实例化完成（且无 `.ready` Promise）；立即调用 `Moc.fromArrayBuffer()` 会抛出 `TypeError: Cannot read properties of undefined (reading 'apply') at a._csmMallocMoc`。
+  2. **Core 6 `renderOrders` 迁移**：Cubism Core 6 将 `renderOrders` 从 `model.drawables.renderOrders` 迁移到 `model.renderOrders` / `model.getRenderOrders()`；`v0.4.20` 在 `Live2dView.load()` `try/catch` 内调用 `loaders.onStatus()` 触发首帧 `render('all')` 时抛出 `TypeError`，被 `load()` 捕获并置为 `status = 'error'`（显示「Live2D 加载失败」）。
+  3. **画质与物理优化**：`Hiyori` 首次 4 格真机截图复查发现 `.physics3.json` 角度输出误用 `radToDeg(diff) * (scale / 10)`（约为官方弧度制 `diff * scale` 的 `5.73×`，快速转头时侧发甩动偏大），且 `2048×2048` 贴图缩小时缺少 mipmap 细线略闪。
+- **已完成改动**：
+  - [pet-live2d.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-live2d.js)：`coreReadyObj()` 与 `waitForCoreWasm(6000)` 轮询 `Version.csmGetVersion()` 等待 WASM 实例化完成（并避免重复注入 `<script>`）；`onStatus()` 移出 `load()` `try/catch`；兼容 `d.renderOrders || model.renderOrders || model.getRenderOrders?.() || d.drawOrders` 与 Core 6 `drawables.blendModes`（`Add`/`AddGlow`/`Multiply`/`Screen`）；2 的幂次贴图启用 `gl.generateMipmap` + `LINEAR_MIPMAP_LINEAR`；`.physics3.json` 角度输出改为官方弧度制 `diff * out.scale`。
+  - [desk-pet.html](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.html)：CSP 新增 `connect-src data:`（仍严格 `default-src 'none'` 零外网），兼容旧版 Emscripten `fetch(data:...)`。
+  - [desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)：`paintDeskLayer()` 隔离 `live2dView.step/render` 异常并打 `console.warn`；`hintText()` 在 `status === 'error'` 时悬停展示具体错误原因。
+  - [pet-live2d.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-live2d.ts)：`offsetX` / `offsetY` 范围从 `±200` 放宽至 `±400`，便于全身 Live2D 模型放大裁成桌后半身构图。
+  - [test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)：升级合成 Live2D mock 为 Core 6 形态（延迟 `25ms` WASM 就绪 + `model.renderOrders` + `drawables.blendModes`）。
+  - [package.json](file:///d:/CodePorject/Tools/TokenPulse/package.json)、[package-lock.json](file:///d:/CodePorject/Tools/TokenPulse/package-lock.json)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[release-0.4.21.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.21.md)：升版 `0.4.21` 与双语更新说明。
+- **验证结果**：
+  - `npm test`（`tsc` + **83/83** 套 Node 回归，含 `test-features.cjs` **46/46**、`test-audit-frontend.cjs` **9/9**、`test-memory-optimizations.cjs` **5/5**）：退出 `0`。
+  - **真实官方 `live2dcubismcore.min.js`（6.0.1）+ `Hiyori.model3.json` 隔离 Electron 4 格 WebGL 渲染**（`scratch/hiyori-qa-v2.png` 人工目测）：加载 `368 ms`、4 格 `glErr=0`、深浅底色零黑/白边、眼睛裁切遮罩准确、Mipmap 抗锯齿细线顺滑、弧度制物理发丝自然轻摆。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`：**25/25** 通过（退出 `0`）。
+  - `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与打包 `app.asar` 各 **3/3** 通过（退出 `0`）。
+  - 未执行项：BongoCat 真实社区模型与用户自制 `.model3.json` 真机目测、其余无关 UI 套件、`npm run test:update`、覆盖安装用户本机正式软件。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`（已签名）；`EXE` 版本 `0.4.21` / `0.4.21.0`；`app.asar` `ASAR_PKG_VERSION=0.4.21`、`FORBIDDEN=[]`、`ASAR_CHECKS_ALL_TRUE=true`（9 项全 `true`，`fd` 在 `finally` 关闭）；`latest.yml` SHA-512 与大小一致；远端 4 项附件 `REMOTE_VERIFY_ALL_OK=true`：
+  - `dist/TokenPulse-0.4.21-Setup.exe`：`113,102,802` B，SHA-256 `0e78149a472152c560b1fa983e1acee924cb567448a5f6744cfc15a257482456`
+  - `dist/TokenPulse-0.4.21-Portable.exe`：`112,845,658` B，SHA-256 `a8e2e845d6416519d2f2a9b495ab2347b404200e5a3eded98d7a5c39cb5f8040`
+  - `dist/TokenPulse-0.4.21-Setup.exe.blockmap`：`120,061` B，SHA-256 `a0b296cc5b65fb26adcabbf9bb6ddb1c8250b965f3e3deeb87e366835f399767`
+  - `dist/latest.yml`：`352` B，SHA-256 `c18efc57da8e3caaf6cc08bca219fade0fd0190ed796dc72aca693295625a6c5`
+- **占用与下一步**：`REPO_OR_TEST_PROCS=0`；`build/` 与 `dist/` 共 7 项 `FileShare.None` 只读检查 `LOCKED_COUNT=0`（句柄 `finally` 关闭），终端位于项目根目录。下一步：待用户更新至 `v0.4.21` 实测 `Hiyori`（已导入的核心与 `pet-92bbb09e` 无需重新导入）及后续 BongoCat / 自制江木源模型。
+
+---
+
+## 历史已发布版本 · `v0.4.20` · 2026-12-05 · 真 Live2D（Cubism 4/5 `.model3.json`）双模式支持 + 本地核心导入 + 轻量 2D 骨骼/物理人偶
 
 - **Git 与发布**：[GitHub Release v0.4.20](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.20) 已正式公开并标记 `Latest`（Release ID `470136739`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:04:53Z`，`releases/latest` 核验为 `v0.4.20`）。发布提交 `91fddcbb28055bf05c06756c1a665b85cc0a015b`（20 个文件，`+4011/-96`）与签注标签 `v0.4.20`（`350b13b2e2d82f70ae556494553e726359d399d8`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`、`BUNDLED_CORE_FILES=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 完整保留；仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/` 与 `jiang-muyuan-puppet-preview/` 未改动。
 - **已确认方案**：按用户 3 项选择落地——① 闭源 `live2dcubismcore.min.js` **零入库、零联网**，由用户在设置页本地导入一次缓存至 `~/.tokenpulse/live2d-core/`（或随模型放入目录，全局优先）；② **双模式兼容**（裸 `.model3.json` 全态导入 + `pet.json` `live2d` 字段 `mode: "desk" | "full"`，支持仅键鼠态切 Live2D 并保留 15 套全身图片动画）；③ **保留 `pet-puppet.js`** 作为普通图片包的轻量人偶增强。
