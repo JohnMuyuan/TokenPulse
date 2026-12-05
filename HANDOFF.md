@@ -1,6 +1,56 @@
-# 当前接手入口 · `v0.4.18` 已正式发布（Antigravity Gemini 单字母后缀归一与思考等级提取修复）
+# 当前接手入口 · `v0.4.19` 已正式发布（自定义图片桌宠 `pet.json` `desk` 分层键鼠手部接口与默认假爪修复）
 
-## 最新已发布版本 · `v0.4.18` · 2026-12-03 · 修复 Antigravity Gemini 单字母后缀模型拆分与思考等级丢失
+## 最新已发布版本 · `v0.4.19` · 2026-12-04 · 自定义图片桌宠键鼠互动分层手部接口与默认假爪修复
+
+- **Git 与发布**：[GitHub Release v0.4.19](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.19) 已正式公开并标记 `Latest`（Release ID `470079544`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T06:25:54Z`，`releases/latest` 核验为 `v0.4.19`）。发布提交 `dd886075fb6189d6c7edfce611c144d7af24c78e`（11 个文件，`+508/-42`）与签注标签 `v0.4.19`（`b98e4f1604b8ddd6f9d44abe6eec741cc80cbe46`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动；仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/` 原有 16 个文件未动。
+- **发布内容（通用接口，适用于所有自定义图片宠物）**：
+  1. **`pet.json` 可选 `desk` 清单校验与导入**（[pet-pack.ts](file:///d:/CodePorject/Tools/TokenPulse/src/core/pet-pack.ts)）：新增 `PET_DESK_IMAGES`（`body`、`leftIdle`、`leftTap`、`rightIdle`、`rightTap`、`rightMouse`、`rightClick`、`privacy`）与 `PetDeskConfig`（`hands`: `auto | custom | paw | none`、`offsetY`: `-96..24`、`scale`: `0.5..1.25`、`track`: `0..1`、`pawColor` 安全颜色校验、`eyeBox`: `{ cx, cy, halfSpan }`）。沿用同级单文件名、`lstatSync().isFile()`、文件头魔数校验与共享 20 MB 总量上限，导入时复制为 `desk-${slot}.${ext}`；旧包省略 `desk` 保持零破坏。
+  2. **四层合成与独立左右手/握鼠选帧**（[pet-desk.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-desk.js)）：按 `底层本体 (#dp-img) → 中层键鼠 → 前景自定义左右手层 → 顶层 AI 忙碌微标与键帽飘字` 顺序渲染。新增导出 `deskLayoutTransform`、`deskHitBox`、`hasCustomHandImages`、`selectCustomHands`：支持 `offsetY`/`scale` 键鼠变换与气泡顶边防裁切；支持 `288×224` 与 2× 高清等比图自动贴底居中对齐；支持左手按键盘 + 右手滑鼠/点击独立组合、柔和 `track` 跟随（静止偏移严格为 `0`，`track=0` 或减弱动态时零偏移）及缺槽优雅回退。
+  3. **自定义图片宠物渲染接入与缺陷修复**（[desk-pet.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet.js)）：新增 `wantsDeskHands()`，`hands: "auto"` 下未提供手图的图片宠物默认不再叠画游离假爪；提供 `desk.images.body` 时在键鼠待机与打字/滑鼠态（含 AI 干活期间用户操作键鼠优先切换）切至 `desk:body`（原生支持动画 WebP），`poke`/`wave`/`look` 等全身反应期间自动隐去前景手；密码框优先切 `desk:privacy` 整图且不叠假爪/腮红；`measureEyeBox()` 优先读取 `desk.eyeBox`；`hitAt()` 跟随 `deskHitBox()`；修复 `measurePack()` `probe.onload` 后补 `draw(true)` 并将 `customColor` 与 `desk` 布局参数纳入 `sig`。
+  4. **设置页说明、双语更新日志与回归测试**（[desk-pet-settings.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/desk-pet-settings.js)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)、[test-desk-pet-ui.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet-ui.cjs)、[package.json](file:///d:/CodePorject/Tools/TokenPulse/package.json)、[package-lock.json](file:///d:/CodePorject/Tools/TokenPulse/package-lock.json)）：补充 `desk` 格式提示与 `0.4.19` 中英文更新日志，新增导入校验/非法拦截/坐标变换/`selectCustomHands` 单元测试与旧包/分层包 Electron UI 全链路回归。
+  5. **仓库外半身坐姿对齐参考包**：在 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan-desk-guide/` 生成 `guide-desk-{288x224,576x448}.png`、`guide-sit-ref-{288x224,576x448}.png`（按 `offsetY: -4, scale: 1` 及真实 180° 翻转键帽与避让框绘制）、`pet-desk-snippet.json` 与 `README.md`；会话产物目录留有构图对比图 `pose-compare.png`。
+- **验证结果**：
+  - 升版 `0.4.19` 后 `npm test`（`tsc -p tsconfig.json` + **83/83** 套 Node 回归，含 `test-desk-pet.cjs`、`test-features.cjs` `46/46` 英文零漏翻、`test-audit-frontend.cjs` `9/9`、`test-memory-optimizations.cjs` `5/5`）：退出 `0`。
+  - 升版 `0.4.19` 后 `.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-intro-ui.cjs`：源码与 `TOKENPULSE_TEST_APP` 指向打包 `app.asar` 各 **3/3** 通过，退出 `0`。
+  - 升版前（桌宠逻辑与最终包完全一致）`.\node_modules\.bin\electron.cmd --lang=zh-CN scripts/test-desk-pet-ui.cjs`：**24/24** 通过（首跑新增用例误用内置宠物 `tap()` 读 `0×0` `#dp-canvas` 触发 `IndexSizeError`，改为点击 `#dp-stage` 中心后重跑全过），退出 `0`。
+  - `git diff --check`：退出 `0`。
+  - 未执行项：`npm run test:ui` 其余无关子页、`npm run test:update`、覆盖安装用户正式版软件真机验证，以及等待用户补绘 `jiang-muyuan` `desk-*` 分层图后的实机导入预览。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`（含 `signtool.exe` 签名）；`dist/win-unpacked/TokenPulse.exe` 文件版本 `0.4.19`、产品版本 `0.4.19.0`；`dist/win-unpacked/resources/app.asar` 核验 `ASAR_MISSING=[]`、`ASAR_PKG_VERSION=0.4.19`、`ASAR_CHECKS_ALL_TRUE=true`（`petPackDesk`、`petDeskSelect`、`deskPetWants`、`settingsHint`、`intro0419`、`i18n0419` 全部为 `true`，`fd` 在 `finally` 关闭）；`dist/latest.yml` 的版本、SHA-512 与字节数（`113068445`）均与 `TokenPulse-0.4.19-Setup.exe` 一致；发布说明位于 [release-0.4.19.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.19.md)。以下 4 项附件均已上传至 Release `470079544` 且远端 `state: uploaded`、字节数与 SHA-256 逐项匹配（`REMOTE_VERIFY_ALL_OK=true`）：
+  - `dist/TokenPulse-0.4.19-Setup.exe`：`113,068,445` B，SHA-256 `fdf380d980085a5cf62f4fd6527a6d15818b21488eb07502eb9a23fd45d5e231`
+  - `dist/TokenPulse-0.4.19-Portable.exe`：`112,811,219` B，SHA-256 `f77f41a3c0736cda60c7eb99bb638f6440b6770035e518069e90f0245f36f202`
+  - `dist/TokenPulse-0.4.19-Setup.exe.blockmap`：`120,023` B，SHA-256 `c9ab548c91e500437d7aed4ba3d893b39c9e52ccb147532dbae92a7493f37e4a`
+  - `dist/latest.yml`：`352` B，SHA-256 `af293466df55b2b1356163d9fc479f05576e8679ced7ec33ec5bcd2307889f11`
+- **占用与下一步**：仓库及测试路径可执行进程 `REPO_OR_TEST_PROCS=0`（用户正式软件未动）；`build/core/pet-pack.js`、`dist/win-unpacked/{TokenPulse.exe,resources/app.asar}` 与 4 项 `v0.4.19` 发行资产共 7 项 `FileShare.None` 只读独占检查 `LOCKED_COUNT=0`，句柄均在 `finally` 即时关闭，终端位于项目根目录。后续待用户完成皮肤包 `desk-*` 补图后可协助校验导入与实机预览。
+
+---
+
+## 当前工作 · 2026-12-04 · 独立江木源桌宠包（完成，基线 `0.4.18`）
+
+- 已交付至仓库外 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan/`（`pet.json` 和 15 个 `288 × 224` 透明 WebP，共 83 帧，图片合计 1,975,708 字节）及 `D:/CodePorject/Tools/TokenPulse-pets/jiang-muyuan-desk/`（独立的钴蓝 `desk.json`）。沿用用户的 `spritesheet-extended.png` 中的角色与动作，用内置生图补充打字和侧卧熟睡。角色通过「导入自己的桌宠」导入，键鼠通过「键鼠样式 → 导入键盘样式」导入。
+- Pillow 逐帧检查画布和透明边界通过，现有 `node scripts/test-desk-pet.cjs` 通过，两个交付目录的 17 个文件逐一核对哈希通过。隔离 Electron 脚本首次受限启动退出 `-2147483645`，使用桌面权限重跑退出 `0`。通过实际导入器、Chromium 解码 15/15、待机/工作/思考/睡眠状态、键鼠样式、模拟按键高亮与飘字、隐私状态清空飘字检查。按键和隐私截图使用演示数据，图片包使用通用手，当前角色的捂眼位置目测偏低。未执行全量 Electron UI 或安装包运行验证。
+- Electron 和 Node 验证已退出，离屏测试目录已清理，项目内近期 Electron 进程数 `0`。17 项交付文件、2 项 `build` 文件和 6 项 `dist` 关键文件的 `FileShare.None` 只读检查通过，句柄即时关闭。`git diff --check` 通过。版本仍为 `0.4.18`，基线 HEAD `4fe2429`。未改产品源码、编译、打包、写入用户桌宠偏好、安装、提交或发布。
+
+## 当前工作 · 2026-12-04 · 自定义桌宠资源清理（完成）
+
+- 基线 `0.4.18`，HEAD `4fe2429`。按用户要求从项目目录删除了自定义资源包的 16 个文件（`pet.json` 和 15 个 WebP）及所属目录，并移除 README 的对应导入入口。README 已恢复到 HEAD 内容，桌宠源码与内置资源均未变动。已有未跟踪目录 `clawd-pet-extracted/` 保留。
+- `git ls-tree` 确认 `v0.4.18` 标签未收录该资源包。用 `node -` 只读核对 `dist/win-unpacked/resources/app.asar` 的文件索引，确认包含桌宠渲染代码且无对应资源路径，文件句柄已关闭。ASAR 的 `FileShare.None` 只读检查通过并即时关闭句柄，`git diff --check` 通过。本轮无需编译或运行 Electron 复测，未改动既有 `v0.4.18` 产物，未安装、提交或发布。用户数据目录未写入。
+
+## 调研记录 · 2026-12-04 · 个性化桌宠适配（基线 `v0.4.18`）
+
+- 基线 `0.4.18`，HEAD `4fe2429`。已核对 README、`src/core/pet-pack.ts`、`src/core/pet-theme.ts`、`renderer/desk-pet.js`、`renderer/pet-theme.js` 与桌宠主进程。图片包通过 `pet.json` 接入，包含 `idle / work / think / doze / sleep / celebrate / tight / empty / wave / startle / drag / poke / look / peek / dizzy` 15 个槽位，只有 `idle` 必填。额度补充复用 `celebrate`，提问或等待确认复用 `wave`，出错复用 `startle`。极简探头位于左右屏边。
+- 额度与任务数标签、额度气泡、右键菜单、问题卡片、键鼠桌面与隐私捂眼由应用渲染。跟随光标的眼睛、随机待机动作、按并发数切换动作和左右贴边专用动画可通过 `theme.json` 扩展，提示音通过设置单独导入。下一步取得角色参考图或外观描述后，根据所需交互确定图片包或主题包，再制作和验证素材。
+- 键鼠适配补查。外观独立走 `desk.json`，可选配色、特效与同级 `images.keyboard` / `images.mouse` 贴图，通过「桌宠 → 键鼠样式 → 导入键盘样式」导入。程序沿用固定键位绘制高亮、飘字与按键动作。图片宠物使用通用前景手，接入时应准备双手收好的待机姿势；SVG 主题用 `eyeTracking.ids` 定位身体与眼睛，由渲染器在身体中识别两侧矩形手，再接管敲键、握鼠标和捂眼。非矩形手无显式插槽。补查只读源码与现有测试，未运行 Electron 或生成资源。
+- 本轮交付适配清单与交接记录。`node -` 只读核对参考包 `artifacts/pets/jiang-muyuan/`，15 个状态键与源码一致，所有图片存在并符合体积限制，合计 1,618,088 字节，命令已退出。`git diff --check` 通过。未执行编译或 Electron 运行验证，未启动构建或预览进程。未新增素材、提交、打包、安装或发布。`dist/` 沿用 `v0.4.18` 产物。
+
+## 历史验证 · 2026-12-04 · 江木源桌宠（基线 `v0.4.18`，资源已移出项目）
+
+- 当时的资源包清单为 `pet.json`，15 个状态各对应一个 `288 × 224` 透明 WebP，合计 67 帧、1,618,088 字节。待机 4 帧、挥手 9 帧。图片桌宠导入器无固定尺寸或帧数，限制单图 5 MiB、整套 20 MiB。导入、设置选择和渲染沿用 `src/core/pet-pack.ts` 与 `renderer/desk-pet.js`。
+- `3.png` 及追加的 `Photos` 顶层是角色照，作为内置生图的造型参考。四组全身动作素材按追加要求统一了眼周、额头和口罩外沿露出的黑色皮肤，保留白发、蓝眼睛、圆熊耳、黑布口罩、黑蓝冲锋衣和宽肩厚体型。挥手帧检查了戴黑手套的四指和拇指。切帧后逐帧检查尺寸、Alpha 和边缘留白。
+- `npm run compile`、`node scripts/test-desk-pet.cjs`、资源包逐帧检查及 `git diff --check` 通过。桌面权限下运行 `electron.cmd --lang=zh-CN <隔离验证脚本>`，用演示数据通过设置页导入、切回内置角色、重新选择江木源和偏好落盘。桌宠窗口 15/15 状态使用对应文件并捕获到可见角色像素。待机和挥手分别捕获到 4 帧、3 帧不同的 Electron 合成画面。沙箱内既有 Electron UI 脚本未启动；隔离验证脚本首轮的 `screen` 就绪时序错误已修正，末轮退出码为 0。未执行全量应用 UI 套件或发行包复测。
+- 已通过原导入函数添加至本机用户数据目录，ID 为 `pet-7b6655b5`，回读 15 个文件与工作区版本逐字节一致；未切换用户原有选择。项目版本 `0.4.18`，HEAD 基线 `4fe2429`，本轮未打包、覆盖安装程序、提交或发布，`dist/` 仍为原 `v0.4.18` 产物。已有未跟踪目录 `clawd-pet-extracted/` 保留。
+- 本轮 Electron / Node 进程已退出，4 个隔离测试目录已在进程退出后清理。资源包 16 文件、`build` 关键文件 2 项和 `dist` 关键文件 6 项共 24 项 `FileShare.None` 只读检查全部通过，句柄已即时关闭，终端在项目根目录。
+
+## 历史已发布版本 · `v0.4.18` · 2026-12-03 · 修复 Antigravity Gemini 单字母后缀模型拆分与思考等级丢失
 
 - **Git 与发布**：[GitHub Release v0.4.18](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.18) 已正式公开并标记 `Latest`（Release ID `468797199`，`draft: false`，`prerelease: false`，发布时间 `2026-12-04T07:03:05Z`）。发布提交 `be45d3b9aeb5e4c5f97bd63363779767f41b8377`（12 个文件，`+67/-16`）与签注标签 `v0.4.18`（`0f24d64e532ece2b293156e8bdd1186bcc4e21ba`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；暂存区新增内容扫描 `CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；本交接另有一条 docs 提交推送至 `origin/main`；已有未跟踪目录 `clawd-pet-extracted/` 保持未动。
 - **起因与根因**：2026-12-04T00:00:15Z 起 Antigravity 服务端将 `Gemini 4 Neon (XHigh)`（`MODEL_PLACEHOLDER_M535`）的 `gen_metadata` field `1.19` 实际执行模型写为 `gemini-4-neon-a`（未附带 `-xhigh` 后缀）。此前 `normalizeModel()` 与知识库别名仅剥离 `-b` / `-n` 单字母后缀，未覆盖 `-a` 等单字母路由后缀；`resolveModel()` 见 `normalizeModel(rawModel) !== normalizeModel(labelModel)` 直接返回 `rawParsed` 并丢弃 `labelEffort`，导致请求被拆成 `gemini-4-neon-a` 且 `effort` 为空。
