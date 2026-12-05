@@ -157,6 +157,7 @@
       }
       if (sn > 0) customColor = `rgb(${Math.round(sr / sn)},${Math.round(sg / sn)},${Math.round(sb / sn)})`;
       layout();
+      if (view && ctl) draw(true);
     };
     probe.src = src;
   }
@@ -375,6 +376,12 @@
       const [x0, y0, x1, y1] = themeView.bodyCells();
       return { cx: (x0 + x1) / 2, cy: y0 + (y1 - y0) * 0.44, halfSpan: Math.max(4, Math.min(8, (x1 - x0) * 0.16)) };
     }
+    if (custom() && pack?.desk?.eyeBox) {
+      const eb = pack.desk.eyeBox;
+      const dx = bt ? bt.x / scale : 0;
+      const dy = bt ? bt.y / scale : 0;
+      return { cx: eb.cx / 4 + dx, cy: eb.cy / 4 + dy, halfSpan: eb.halfSpan / 4 };
+    }
     if (custom() && customBox) {
       const [x0, y0, x1, y1] = customBox;
       return { cx: (x0 + x1) / 2, cy: y0 + (y1 - y0) * 0.38, halfSpan: Math.max(4, Math.min(7, (x1 - x0) * 0.16)) };
@@ -441,6 +448,25 @@
     };
   }
 
+  /** 计算当前帧是否绘制前景手以及是否使用自定义图片宠物的分层手图（避免未提供手图的位图宠物出现四只手）。 */
+  function wantsDeskHands(dm, nativeHands) {
+    if (!dm.show || dm.hands === false) return { showHands: false, customHands: false };
+    if (themed()) return { showHands: Boolean(nativeHands) || Boolean(desk?.covering), customHands: false };
+    if (custom()) {
+      const cfg = pack?.desk || null;
+      const mode = cfg?.hands || 'auto';
+      if (desk?.covering) {
+        if (cfg?.images?.privacy) return { showHands: false, customHands: false };
+        return { showHands: mode === 'paw', customHands: false };
+      }
+      if (mode === 'none') return { showHands: false, customHands: false };
+      if (mode === 'paw') return { showHands: true, customHands: false };
+      const hasImgs = Boolean(Desk?.hasCustomHandImages?.(cfg));
+      return { showHands: hasImgs, customHands: hasImgs };
+    }
+    return { showHands: true, customHands: false };
+  }
+
   function paintDeskLayer(dm, now = Date.now(), force = true) {
     if (!deskCanvas || !Desk || !desk) return;
     if (stage.dataset.desk !== dm.state) stage.dataset.desk = dm.state;
@@ -449,10 +475,11 @@
     const wantHands = dm.show && dm.hands !== false;
     const bt = applyBodyMotion(wantHands, now);
     const nativeHands = syncThemeHands(wantHands, bt);
-    // 悬空手熔断保护：主题包 SVG 只要未能识别原生左右方块手（如非标准站姿 SVG），除密码捂眼外绝不画游离前景手
-    const showHands = wantHands && (!themed() || Boolean(nativeHands) || desk.covering);
+    const { showHands, customHands } = wantsDeskHands(dm, nativeHands);
     const handsVal = showHands ? '1' : '0';
     if (stage.dataset.deskHands !== handsVal) stage.dataset.deskHands = handsVal;
+    const customHandsVal = customHands ? '1' : '0';
+    if (stage.dataset.deskCustomHands !== customHandsVal) stage.dataset.deskCustomHands = customHandsVal;
     if (!dm.show) {
       if (!deskCanvas.hidden) deskCanvas.hidden = true;
       if ((!view || view.desk !== true || view.mini) && (deskCanvas.width !== 0 || deskCanvas.height !== 0)) {
@@ -463,8 +490,9 @@
     }
     if (deskCanvas.width === 0 || deskCanvas.height === 0) syncCanvasBuffers();
     const deskStyle = view.deskStyle || 'white';
+    const petDesk = custom() && !themed() ? (pack?.desk || null) : null;
     const animatedStyle = !reduced.matches && Desk.isAnimatedStyle?.(deskStyle, deskPack);
-    const sig = `${dm.state}|${handsVal}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.mood}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
+    const sig = `${dm.state}|${handsVal}|${customHandsVal}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.mood}|${customColor}|${petDesk?.hands || ''}|${petDesk?.offsetY || 0}|${petDesk?.scale || 1}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
     if (!force && sig === lastDeskSig && !dm.aiBadge && !desk.covering && !animatedStyle) return;
     lastDeskSig = sig;
     lastDeskPaintAt = now;
@@ -473,6 +501,7 @@
       theme: view.theme,
       style: deskStyle,
       deskPack,
+      petDesk,
       pet: view.pet,
       mood: view.mood,
       customColor,
@@ -505,8 +534,9 @@
         // 状态切换（例如刚进入/退出方案 A、捂眼或切换接管双手）时完整重绘一次宠物本体
         const prevDeskState = stage.dataset.desk || '';
         const prevHands = stage.dataset.deskHands === '1';
-        const nextShowHands = dm.show && dm.hands !== false && (!themed() || Boolean(getThemeMetrics()?.hands) || desk.covering);
-        if ((prevDeskState === 'hidden') !== (!dm.show) || (prevDeskState === 'privacy') !== (dm.state === 'privacy') || prevHands !== nextShowHands) draw(true);
+        const prevCustomHands = stage.dataset.deskCustomHands === '1';
+        const nextHands = wantsDeskHands(dm, themed() ? getThemeMetrics()?.hands : null);
+        if ((prevDeskState === 'hidden') !== (!dm.show) || (prevDeskState === 'privacy') !== (dm.state === 'privacy') || prevHands !== nextHands.showHands || prevCustomHands !== nextHands.customHands) draw(true);
         else paintDeskLayer(dm, now, true);
       }
       if (busy) wakeDeskAnim();
@@ -556,9 +586,18 @@
       } else {
         if (!svgHost.hidden) svgHost.hidden = true;
         if (img.hidden !== !pack) img.hidden = !pack;
-        const key = dm.poseIdle ? 'idle' : imageKey();
+        const deskImgs = pack?.desk?.images;
+        let key = dm.poseIdle ? 'idle' : imageKey();
+        let src = pack?.images?.[key] || pack?.images?.idle || '';
+        if (desk?.covering && dm.show && deskImgs?.privacy) {
+          key = 'desk:privacy';
+          src = deskImgs.privacy;
+        } else if (dm.show && dm.hands && deskImgs?.body) {
+          key = 'desk:body';
+          src = deskImgs.body;
+        }
         if (stage.dataset.image !== key) stage.dataset.image = key;
-        if (pack && key !== shownKey) { shownKey = key; img.src = pack.images[key] || pack.images.idle || ''; }
+        if (pack && key !== shownKey) { shownKey = key; img.src = src; }
       }
       if (badge.hidden !== !view.badge) badge.hidden = !view.badge;
       if (view.badge) {
@@ -714,7 +753,7 @@
     // 键鼠互动桌面开着时，点在像素桌面上也算命中宠物（方便拖走/点开气泡）
     if (Desk && deskCanvas && !deskCanvas.hidden) {
       const gx = lx / scale, gy = ly / scale;
-      const [dx0, dy0, dx1, dy1] = Desk.DESK_HIT_BOX;
+      const [dx0, dy0, dx1, dy1] = Desk.deskHitBox ? Desk.deskHitBox(custom() && !themed() ? pack?.desk : null) : Desk.DESK_HIT_BOX;
       if (gx >= dx0 && gx <= dx1 + 1 && gy >= dy0 && gy <= dy1 + 1) return true;
     }
     return false;
@@ -1036,6 +1075,8 @@
       style: view?.deskStyle || 'white',
       deskPackId: deskPack?.id || '',
       hands: stage.dataset.deskHands === '1',
+      customHands: stage.dataset.deskCustomHands === '1',
+      image: stage.dataset.image || '',
       hiddenThemeHands: hiddenThemeHands.length,
       covering: !!desk?.covering,
       passwordActive: !!desk?.passwordActive,

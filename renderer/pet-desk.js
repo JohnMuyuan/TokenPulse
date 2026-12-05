@@ -1493,7 +1493,7 @@
     ctx.restore();
   }
 
-  function drawBubbles(ctx, state, dp, now, reducedMotion) {
+  function drawBubbles(ctx, state, dp, now, reducedMotion, offsetY = 0) {
     if (state.covering) return;
 
     if (state.floats.length) {
@@ -1514,7 +1514,7 @@
         }
         const lift = reducedMotion ? 26 * ease : 92 * ease;
         const cx = clamp(item.x, 22, LW - 22);
-        const cy = Math.max(20, item.y - lift);
+        const cy = Math.max(20, item.y + offsetY - lift);
 
         const tw = ctx.measureText(item.key).width;
         const boxW = item.isSpace ? 40 : Math.max(24, Math.ceil(tw + 13));
@@ -1568,7 +1568,7 @@
         const alpha = u < 0.65 ? 1 : clamp((1 - u) / 0.35, 0, 1);
         const lift = (reducedMotion ? 8 : 26) * (1 - Math.pow(1 - u, 2));
         const cx = clamp(b.x, 22, LW - 22);
-        const cy = Math.max(16, b.y - lift);
+        const cy = Math.max(16, b.y + offsetY - lift);
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.fillStyle = b.side === 'left' ? dp.mouseLeft : dp.mouseRight;
@@ -1582,12 +1582,118 @@
     }
   }
 
+  function deskLayoutTransform(petDesk) {
+    const offsetY = typeof petDesk?.offsetY === 'number' && Number.isFinite(petDesk.offsetY) ? clamp(petDesk.offsetY, -96, 24) : 0;
+    const scale = typeof petDesk?.scale === 'number' && Number.isFinite(petDesk.scale) ? clamp(petDesk.scale, 0.5, 1.25) : 1;
+    return { offsetY, scale };
+  }
+
+  function deskHitBox(petDesk) {
+    const { offsetY, scale } = deskLayoutTransform(petDesk);
+    if (offsetY === 0 && scale === 1) return DESK_HIT_BOX;
+    const cx = W / 2, cy = KB.cy / U, oy = offsetY / U;
+    const [x0, y0, x1, y1] = DESK_HIT_BOX;
+    return [
+      cx + (x0 - cx) * scale,
+      cy + oy + (y0 - cy) * scale,
+      cx + (x1 - cx) * scale,
+      cy + oy + (y1 - cy) * scale,
+    ];
+  }
+
+  function hasCustomHandImages(petDesk) {
+    const imgs = petDesk?.images;
+    return Boolean(imgs && (imgs.leftIdle || imgs.leftTap || imgs.rightIdle || imgs.rightTap || imgs.rightMouse || imgs.rightClick));
+  }
+
+  /** 为自定义图片宠物选择当前帧前景左右手图层与柔和跟随位移（288×224 逻辑坐标；静止时偏移严格为 0）。 */
+  function selectCustomHands(state, petDesk, now = Date.now(), reducedMotion = false, kbScale = 1) {
+    const imgs = petDesk?.images;
+    if (!imgs || state.covering) return { left: null, right: null };
+    const rawTrack = typeof petDesk.track === 'number' && Number.isFinite(petDesk.track) ? clamp(petDesk.track, 0, 1) : 0.35;
+    const track = reducedMotion ? 0 : rawTrack;
+    let hasHeldLeft = false, hasHeldRight = false;
+    if (state.heldKeys && state.heldKeys.size) {
+      for (const item of state.heldKeys.values()) {
+        if (item.hand === 'left') hasHeldLeft = true;
+        else if (item.hand === 'right') hasHeldRight = true;
+      }
+    }
+    const leftDown = Boolean((state.leftTap && now - state.leftTap.at < TAP_MS) || hasHeldLeft);
+    const rightDown = Boolean((state.rightTap && now - state.rightTap.at < TAP_MS) || hasHeldRight);
+    const rightTyping = Boolean((state.rightTap && now - state.rightTap.at < TAP_MS + 180) || hasHeldRight);
+    const mouseBusy = Boolean(state.mouseLeft || state.mouseRight || now - state.lastMouseActiveAt < MOUSE_BUSY_MS);
+    const rightOnMouse = !rightTyping && mouseBusy;
+    const mouseClicking = rightOnMouse && Boolean(state.mouseLeft || state.mouseRight);
+
+    const bodyDx = reducedMotion ? 0 : state.bodyShiftX * 2.0;
+    const bodyDy = reducedMotion ? 0 : state.bodyBob * 2.8;
+    const pick = (...slots) => {
+      for (const s of slots) if (imgs[s]) return { slot: s, src: imgs[s] };
+      return null;
+    };
+
+    let left = null;
+    const lPick = leftDown ? pick('leftTap', 'leftIdle') : pick('leftIdle', 'leftTap');
+    if (lPick) {
+      const kdx = clamp((state.leftPaw.x - 86) * 0.24 * track, -12, 14);
+      const kdy = clamp((state.leftPaw.y - 170) * 0.22 * track, -5, 6);
+      const amt = Math.max(state.leftPaw.squash || 0, hasHeldLeft ? 0.65 : 0);
+      const pressDy = reducedMotion ? 0 : (lPick.slot === 'leftTap' ? 1.8 : 4.2) * amt;
+      left = {
+        slot: lPick.slot,
+        src: lPick.src,
+        dx: Math.round((bodyDx * 0.55 + kdx) * 10) / 10,
+        dy: Math.round((bodyDy * 0.45 + kdy + pressDy) * 10) / 10,
+      };
+    }
+
+    let right = null;
+    const rPick = rightOnMouse
+      ? (mouseClicking ? pick('rightClick', 'rightMouse', 'rightTap', 'rightIdle') : pick('rightMouse', 'rightIdle', 'rightTap'))
+      : (rightDown ? pick('rightTap', 'rightIdle') : pick('rightIdle', 'rightMouse', 'rightTap'));
+    if (rPick) {
+      let dx = 0, dy = 0;
+      if (rightOnMouse && (rPick.slot === 'rightMouse' || rPick.slot === 'rightClick')) {
+        const mTrack = track > 0 ? clamp(0.45 + track * 0.55, 0, 1) : 0;
+        const mdx = (state.smx - 0.5) * MOUSE.rangeX * kbScale * mTrack;
+        const mdy = (state.smy - 0.5) * MOUSE.rangeY * kbScale * mTrack;
+        const clickAmt = Math.max(state.mouseLeftPress || 0, state.mouseRightPress || 0);
+        const clickDy = reducedMotion ? 0 : (rPick.slot === 'rightClick' ? 1.2 : 2.8) * clickAmt;
+        dx = mdx;
+        dy = mdy + clickDy;
+      } else {
+        const kdx = clamp((state.rightPaw.x - 186) * 0.24 * track, -14, 12);
+        const kdy = clamp((state.rightPaw.y - 170) * 0.22 * track, -5, 6);
+        const amt = Math.max(state.rightPaw.squash || 0, hasHeldRight ? 0.65 : 0);
+        const pressDy = reducedMotion ? 0 : (rPick.slot === 'rightTap' ? 1.8 : 4.2) * amt;
+        dx = bodyDx * 0.55 + kdx;
+        dy = bodyDy * 0.45 + kdy + pressDy;
+      }
+      right = {
+        slot: rPick.slot,
+        src: rPick.src,
+        dx: Math.round(dx * 10) / 10,
+        dy: Math.round(dy * 10) / 10,
+      };
+    }
+    return { left, right };
+  }
+
+  function drawCustomHandImage(ctx, img, dx, dy) {
+    const k = Math.min(LW / img.naturalWidth, LH / img.naturalHeight);
+    const dw = img.naturalWidth * k, dh = img.naturalHeight * k;
+    const ox = (LW - dw) / 2, oy = LH - dh;
+    ctx.drawImage(img, ox + dx, oy + dy, dw, dh);
+  }
+
   function paintDesk(canvas, state, opts) {
     if (!canvas) return;
     const {
       theme = 'light',
       style = 'white',
       deskPack = null,
+      petDesk = null,
       pet = 'squirrel',
       mood = 'ok',
       customColor = '',
@@ -1632,14 +1738,35 @@
 
     const resolved = resolveStyle(style, deskPack, theme);
     const dp = resolved.dp;
-    const pp = pawPalette(pet, mood, customColor, crabHint);
+    const pp = pawPalette(pet, mood, petDesk?.pawColor || customColor, crabHint);
+    const { offsetY: kbOffsetY, scale: kbScale } = deskLayoutTransform(petDesk);
+    const hasKbTransform = kbOffsetY !== 0 || kbScale !== 1;
+    const applyKbTransform = () => {
+      ctx.translate(LW / 2, KB.cy + kbOffsetY);
+      ctx.scale(kbScale, kbScale);
+      ctx.translate(-LW / 2, -KB.cy);
+    };
 
-    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（按用户所选款式或自定义样式包绘制）
+    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（支持 pet.json desk.offsetY / scale 对齐角色比例）
+    ctx.save();
+    if (hasKbTransform) applyKbTransform();
     drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad);
     drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad);
+    ctx.restore();
 
-    // 2. 仅当桌宠处于可接管站姿（showHands=true）时绘制前景双手；随机待机或点击反应期间隐藏接管手并还原原画手，杜绝悬空手/四只手
-    if (showHands) {
+    // 2. 仅当桌宠处于可接管站姿（showHands=true）时绘制前景双手；支持自定义图片宠物独立透明手层
+    const customHandsActive = Boolean(petDesk && (petDesk.hands === 'custom' || (petDesk.hands !== 'paw' && petDesk.hands !== 'none' && hasCustomHandImages(petDesk))));
+    if (showHands && customHandsActive) {
+      const sel = selectCustomHands(state, petDesk, now, reducedMotion, kbScale);
+      if (sel.left) {
+        const li = getCustomImage(sel.left.src, onImageLoad);
+        if (li) drawCustomHandImage(ctx, li, sel.left.dx, sel.left.dy);
+      }
+      if (sel.right) {
+        const ri = getCustomImage(sel.right.src, onImageLoad);
+        if (ri) drawCustomHandImage(ctx, ri, sel.right.dx, sel.right.dy);
+      }
+    } else if (showHands) {
       const eyes = eyeBox || DEFAULT_EYES[pet] || DEFAULT_EYES.custom;
       const leftEyeX = (eyes.cx - eyes.halfSpan) * U;
       const rightEyeX = (eyes.cx + eyes.halfSpan) * U;
@@ -1647,10 +1774,13 @@
       const coverT = state.coverT;
       const shyBob = coverT > 0.2 && !reducedMotion ? Math.sin(now * 0.0075) * 1.8 * coverT : 0;
 
-      const lx = lerp(state.leftPaw.x, leftEyeX, coverT);
-      const ly = lerp(state.leftPaw.y, eyeY + shyBob, coverT);
-      const rx = lerp(state.rightPaw.x, rightEyeX, coverT);
-      const ry = lerp(state.rightPaw.y, eyeY - shyBob, coverT);
+      const mapKbPt = (x, y) => (hasKbTransform ? { x: LW / 2 + (x - LW / 2) * kbScale, y: KB.cy + kbOffsetY + (y - KB.cy) * kbScale } : { x, y });
+      const lp = mapKbPt(state.leftPaw.x, state.leftPaw.y);
+      const rp = mapKbPt(state.rightPaw.x, state.rightPaw.y);
+      const lx = lerp(lp.x, leftEyeX, coverT);
+      const ly = lerp(lp.y, eyeY + shyBob, coverT);
+      const rx = lerp(rp.x, rightEyeX, coverT);
+      const ry = lerp(rp.y, eyeY - shyBob, coverT);
 
       // 捂眼态柔和害羞腮红
       if (coverT > 0.45) {
@@ -1684,7 +1814,7 @@
         drawOctopusTentacle(ctx, 100 + sh, 124 + bob, lx, ly, coverT < 0.2 ? state.leftPaw.squash : 0, pp, covering, 'left');
         drawOctopusTentacle(ctx, 188 + sh, 124 + bob, rx, ry, coverT < 0.2 ? state.rightPaw.squash : 0, pp, covering, 'right');
       } else {
-        // 松鼠栗栗（暖棕圆爪）/ 仓鼠豆豆（粉嫩小爪）/ 自定义图片宠物
+        // 松鼠栗栗（暖棕圆爪）/ 仓鼠豆豆（粉嫩小爪）/ 显式开启 hands: "paw" 的自定义图片宠物
         drawPresetPaw(ctx, lx, ly, state.leftPaw.rot, coverT < 0.2 ? state.leftPaw.squash : 0, pp, covering, 'left');
         drawPresetPaw(ctx, rx, ry, state.rightPaw.rot, coverT < 0.2 ? state.rightPaw.squash : 0, pp, covering, 'right');
       }
@@ -1694,7 +1824,7 @@
       drawAiIndicator(ctx, dp, aiPhase, subagents, now);
     }
 
-    drawBubbles(ctx, state, dp, now, reducedMotion);
+    drawBubbles(ctx, state, dp, now, reducedMotion, kbOffsetY);
 
     ctx.restore();
   }
@@ -1735,6 +1865,10 @@
     TAP_MS,
     FLOAT_MS,
     DESK_HIT_BOX,
+    deskLayoutTransform,
+    deskHitBox,
+    hasCustomHandImages,
+    selectCustomHands,
     DEFAULT_EYES,
     DESK_STYLES,
     keyRect,

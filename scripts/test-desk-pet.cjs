@@ -2009,6 +2009,109 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     fs.writeFileSync(path.join(badDir, 'fake.png'), 'not an image');
     fs.writeFileSync(path.join(badDir, 'desk.json'), JSON.stringify({ name: '假图', images: { keyboard: 'fake.png' } }));
     assert.throws(() => deskPacks.importDeskPack(badDir), /不是 PNG、GIF、WebP 或 JPEG 图片/);
+
+    // 5. 自定义图片宠物 pet.json 的可选 desk 分层接口（校验、导入、读取、坐标变换与左右手独立选帧）
+    const layeredDir = path.join(root, 'pet-layered');
+    fs.mkdirSync(layeredDir, { recursive: true });
+    for (const f of ['idle.png', 'body.png', 'l-idle.png', 'l-tap.png', 'r-idle.png', 'r-tap.png', 'r-mouse.png', 'r-click.png', 'priv.png']) {
+      fs.writeFileSync(path.join(layeredDir, f), tinyPng);
+    }
+    fs.writeFileSync(path.join(layeredDir, 'pet.json'), '\uFEFF' + JSON.stringify({
+      name: '分层小熊',
+      author: 'QA',
+      states: { idle: 'idle.png' },
+      desk: {
+        hands: 'auto',
+        offsetY: -4,
+        scale: 0.9,
+        track: 0.4,
+        pawColor: '#1f1d23',
+        eyeBox: { cx: 143, cy: 55.5, halfSpan: 17 },
+        images: {
+          body: 'body.png',
+          leftIdle: 'l-idle.png',
+          leftTap: 'l-tap.png',
+          rightIdle: 'r-idle.png',
+          rightTap: 'r-tap.png',
+          rightMouse: 'r-mouse.png',
+          rightClick: 'r-click.png',
+          privacy: 'priv.png',
+        },
+      },
+    }));
+    const layeredPack = packs.importPetPack(layeredDir);
+    assert.equal(layeredPack.desk.offsetY, -4);
+    assert.equal(layeredPack.desk.scale, 0.9);
+    assert.equal(layeredPack.desk.track, 0.4);
+    assert.equal(layeredPack.desk.pawColor, '#1f1d23');
+    assert.deepEqual(layeredPack.desk.eyeBox, { cx: 143, cy: 55.5, halfSpan: 17 });
+    assert.equal(layeredPack.desk.images.body, 'desk-body.png');
+    assert.equal(layeredPack.desk.images.rightMouse, 'desk-rightMouse.png');
+    const listedLayered = packs.listPetPacks().find(p => p.id === layeredPack.id);
+    assert.equal(listedLayered.desk.images.privacy, 'desk-privacy.png');
+    const layeredData = packs.petPackImages(layeredPack.id);
+    assert.match(layeredData.desk.images.body, /^data:image\/png;base64,/);
+    assert.match(layeredData.desk.images.leftTap, /^data:image\/png;base64,/);
+    assert.equal(Desk.hasCustomHandImages(layeredData.desk), true);
+    assert.equal(Desk.hasCustomHandImages({ images: { body: 'x', privacy: 'y' } }), false);
+    assert.equal(packs.removePetPack(layeredPack.id), true);
+
+    // 非法 pet.json desk 字段拦截（hands 枚举、pawColor 注入、路径穿越、伪造图片）
+    const badPetDesk = path.join(root, 'pet-bad-desk');
+    fs.mkdirSync(badPetDesk, { recursive: true });
+    fs.writeFileSync(path.join(badPetDesk, 'idle.png'), tinyPng);
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '坏手', states: { idle: 'idle.png' }, desk: { hands: 'robot' } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /desk\.hands/);
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '坏色', states: { idle: 'idle.png' }, desk: { pawColor: 'url(x)' } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /desk\.pawColor/);
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '穿越', states: { idle: 'idle.png' }, desk: { images: { leftTap: '../idle.png' } } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /同一个文件夹里的文件名/);
+    fs.writeFileSync(path.join(badPetDesk, 'bad.png'), 'not-img');
+    fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '假图', states: { idle: 'idle.png' }, desk: { images: { body: 'bad.png' } } }));
+    assert.throws(() => packs.readPetFolder(badPetDesk), /不是 PNG、GIF、WebP 或 JPEG 图片/);
+
+    // deskLayoutTransform / deskHitBox 裁剪与坐标变换
+    assert.deepEqual(Desk.deskLayoutTransform({ offsetY: -200, scale: 5 }), { offsetY: -96, scale: 1.25 });
+    assert.deepEqual(Desk.deskHitBox(null), Desk.DESK_HIT_BOX);
+    const shiftedHit = Desk.deskHitBox({ offsetY: -40, scale: 1 });
+    assert.equal(shiftedHit[1], Desk.DESK_HIT_BOX[1] - 10);
+    assert.equal(shiftedHit[3], Desk.DESK_HIT_BOX[3] - 10);
+
+    // selectCustomHands：静止偏移严格为 0、左手拍键 + 右手滑鼠/点击独立组合、track=0 零偏移、隐私态清空
+    const hs = new Desk.DeskState();
+    const tBase = 5_000_000;
+    for (let i = 0; i < 40; i++) hs.step(tBase + i * 25);
+    const mockDesk = {
+      track: 0.35,
+      images: {
+        leftIdle: 'data:li', leftTap: 'data:lt',
+        rightIdle: 'data:ri', rightTap: 'data:rt',
+        rightMouse: 'data:rm', rightClick: 'data:rc',
+      },
+    };
+    const restSel = Desk.selectCustomHands(hs, mockDesk, tBase + 1000, false, 1);
+    assert.deepEqual(restSel.left, { slot: 'leftIdle', src: 'data:li', dx: 0, dy: 0 });
+    assert.deepEqual(restSel.right, { slot: 'rightIdle', src: 'data:ri', dx: 0, dy: 0 });
+    hs.onMouseMove(0.5, 0.5, tBase + 1100);
+    hs.onMouseMove(0.95, 0.8, tBase + 1120);
+    hs.onKey({ key: 'W', row: 0, col: 1, hand: 'left', hold: true }, tBase + 1130);
+    hs.step(tBase + 1170);
+    const comboSel = Desk.selectCustomHands(hs, mockDesk, tBase + 1170, false, 1);
+    assert.equal(comboSel.left.slot, 'leftTap', '左手按住 W 时显示 leftTap');
+    assert.equal(comboSel.right.slot, 'rightMouse', '右手同时滑鼠标时独立显示 rightMouse');
+    assert.ok(comboSel.right.dx > 0 && comboSel.right.dy > 0, '右手握鼠随鼠标向右下移动');
+    hs.onMouseButton(true, false, tBase + 1180);
+    hs.step(tBase + 1200);
+    assert.equal(Desk.selectCustomHands(hs, mockDesk, tBase + 1200, false, 1).right.slot, 'rightClick', '鼠标按下切到 rightClick');
+    const noClickDesk = { track: 0.35, images: { leftIdle: 'data:li', rightMouse: 'data:rm' } };
+    assert.equal(Desk.selectCustomHands(hs, noClickDesk, tBase + 1200, false, 1).right.slot, 'rightMouse', '缺 rightClick 时回退 rightMouse');
+    const stillSel = Desk.selectCustomHands(hs, { ...mockDesk, track: 0 }, tBase + 1200, false, 1);
+    assert.equal(stillSel.right.dx, 0, 'track=0 时右手握鼠不水平偏移');
+    const reducedSel = Desk.selectCustomHands(hs, mockDesk, tBase + 1200, true, 1);
+    assert.equal(reducedSel.left.dx, 0); assert.equal(reducedSel.left.dy, 0);
+    assert.equal(reducedSel.right.dx, 0); assert.equal(reducedSel.right.dy, 0);
+    hs.setPassword(true, tBase + 1250);
+    assert.deepEqual(Desk.selectCustomHands(hs, mockDesk, tBase + 1250, false, 1), { left: null, right: null }, '密码捂眼态不画键盘前景手');
   });
 
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 临时目录删不掉不影响结果 */ }

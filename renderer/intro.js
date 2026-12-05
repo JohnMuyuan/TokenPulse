@@ -14,6 +14,9 @@
 
   /* 每个版本的新内容：只写用户看得见、用得上的变化，一条一句话。以后发版在这里加一项。 */
   const NOTES = {
+    '0.4.19': [
+      ['pet', '自定义图片桌宠新增键鼠互动分层手部接口，并修复默认假爪叠加问题（v0.4.19）', 'pet.json 现支持可选的 desk 配置：可在 images 中提供同画布比例（基准 288×224，支持 2× 高清）的透明分层图 body（桌后本体，支持动画 WebP/GIF）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（输密码专属捂眼整图），按「本体 → 键鼠 → 前景手 → 飘字与 AI 忙碌微标」四层合成并支持左手打字与右手握鼠独立联动，同时可用 offsetY、scale、track、hands、pawColor 与 eyeBox 微调对齐；未提供手图的自定义图片宠物在默认 auto 模式下不再强画椭圆假爪，并同步修复首帧取色未重绘与缓存失效问题。'],
+    ],
     '0.4.18': [
       ['usage', '修复 Antigravity Gemini 单字母后缀模型拆分与思考等级丢失（v0.4.18）', '扩展 Antigravity 内部 Gemini 型号归一规则以识别 -a 等单字母路由后缀（如 gemini-4-neon-a 自动归并至 gemini-4-neon，同时在请求明细中保留原始返回型号并正确核验），同族非数字后缀变体在未带档位后缀时也会继承模型标签中的思考等级（跨型号或跨版本子代理保持独立）；升级后将自动重扫 Antigravity 本地对话库以回填历史缺失的思考等级与归并型号。'],
     ],
