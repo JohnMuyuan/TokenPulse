@@ -1,6 +1,30 @@
-# 当前接手入口 · `v0.4.21` 已正式发布（修复 Live2D 官方 Cubism Core 6 加载失败 + 弧度制物理 + Mipmap 抗锯齿）
+# 当前接手入口 · `v0.4.22` 已正式发布（修复 Live2D `.physics3.json` 物理重力反向导致头发倒立飘起）
 
-## 最新已发布版本 · `v0.4.21` · 2026-12-05 · Live2D Cubism Core 6 兼容修复与画质/物理优化
+## 最新已发布版本 · `v0.4.22` · 2026-12-05 · Live2D 物理重力坐标系与多节发束相对角修复
+
+- **Git 与发布**：[GitHub Release v0.4.22](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.22) 已正式公开并标记 `Latest`（Release ID `470159770`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:43:02Z`，`releases/latest` 核验为 `v0.4.22`；首次上传 `Portable.exe` 遭遇瞬时 `EOF` 遗留草稿 `470159040`，已删除草稿后完整重传并核验）。发布提交 `069da0ead172e7214ec3ce70bef559c75eab732e`（7 个文件，`+135/-74`）与签注标签 `v0.4.22`（`5a36ecc3773cd88a961fba6d295746a9974a1b7f`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；`CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；`clawd-pet-extracted/` 与仓库外皮肤包未改动。
+- **用户反馈与根因**：实测 `v0.4.21` 反馈「头发都飘起来了」。核查真实 `Hiyori.physics3.json`（11 条链、58 顶点、含 11 节双马尾/侧发）：
+  1. **重力 Y 轴反向（反重力倒立摆）**：Cubism `.physics3.json` 中 `EffectiveForces.Gravity` 使用 Y 朝上坐标系（`{ X: 0, Y: -1 }`），而 `Vertices[].Position` 向下延伸为 **`+Y`**（`(0,0) → (0,10) → ... → (0,100)`）；旧实现未对 `Gravity.Y` / `Wind.Y` 取反，稍有鼠标或待机动作扰动即 180° 倒立上翻飘在空中。
+  2. **多节链绝对角叠加**：`VertexIndex >= 2` 原本相对世界竖直轴算转角，导致 7 骨双马尾发尾叠卷；按官方 `CubismPhysics` 应相对上一节父线段 `v[k-1] - v[k-2]` 计算。
+- **已完成改动**：
+  - [pet-live2d.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/pet-live2d.js)：按官方 `CubismPhysics::updateParticles` 重写 `PhysicsRig`——对 `Gravity.Y` / `Wind.Y` 取反（`(0, +1)` 向下）、引入 `airResistance = 5.0` 方向旋转阻尼 + 固定时间步长累加（默认 `30 Hz`，支持 `Meta.Fps`）及帧间线性插值（`15 / 30 / 60 / 120 FPS` 阻尼一致），`VertexIndex >= 2` 相对上一节父线段计算转角。
+  - [test-desk-pet.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-desk-pet.cjs)：将物理测试夹具改为真实 Cubism `+Y` 向下 3 节点链，并新增 5 秒 `15 FPS` 静止回稳与防倒立飘起断言。
+  - [package.json](file:///d:/CodePorject/Tools/TokenPulse/package.json)、[package-lock.json](file:///d:/CodePorject/Tools/TokenPulse/package-lock.json)、[intro.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/intro.js)、[i18n.js](file:///d:/CodePorject/Tools/TokenPulse/renderer/i18n.js)、[test-audit-frontend.cjs](file:///d:/CodePorject/Tools/TokenPulse/scripts/test-audit-frontend.cjs)、[release-0.4.22.md](file:///d:/CodePorject/Tools/TokenPulse/dist/release-0.4.22.md)：升版 `0.4.22` 与双语更新说明。
+- **验证结果**：
+  - `Hiyori.physics3.json` 全 11 条链 10 秒 300 帧 Node 仿真：全部自然垂落（`minTipY` 始终接近 `tipBaseY`）、峰值合理、10 秒后全部精确回稳到 `0.0000`。
+  - 真实 `Hiyori.model3.json` + 官方 Core `6.0.1` 隔离 Electron 6 秒混帧（`15/30/60 FPS`）剧烈左右甩头压力渲染（`scratch/hiyori-physics-qa.png` 上半身高清 4 格目测）：`glErr=0`，右甩左飘、左甩右飘、半眨眼遮罩无溢出，`t=6.7s` 回中稳稳归零（`hf=0, hb=-0.006, r1=0, l1=0, s1=0, minTipY=3`）。
+  - `npm test`（`tsc` + **83/83** 套 Node 回归）、`test-desk-pet-ui.cjs`（**25/25**）、`test-intro-ui.cjs`（源码与打包 `app.asar` 各 **3/3**）：全部退出 `0`。
+  - 未执行项：BongoCat 社区模型与用户自制 `.model3.json` 真机目测、其余无关 UI 套件、`npm run test:update`、覆盖安装用户本机正式软件。
+- **Windows 构建与线上资产校验**：`npm run dist` 退出 `0`（已签名）；`EXE` 版本 `0.4.22` / `0.4.22.0`；`app.asar` `ASAR_PKG_VERSION=0.4.22`、`FORBIDDEN=[]`、`ASAR_CHECKS_ALL_TRUE=true`（6 项全 `true`，`fd` 在 `finally` 关闭）；`latest.yml` SHA-512 与大小一致；远端 4 项附件 `REMOTE_VERIFY_ALL_OK=true`：
+  - `dist/TokenPulse-0.4.22-Setup.exe`：`113,103,924` B，SHA-256 `c10bbf2386534880d78fba195e0e41c91d724110d9c71c4f42019ab998018ceb`
+  - `dist/TokenPulse-0.4.22-Portable.exe`：`112,846,782` B，SHA-256 `310f97a9e3331643a89915a253ac5653d5e0b9d91bc60538c4000b3144d470b1`
+  - `dist/TokenPulse-0.4.22-Setup.exe.blockmap`：`120,294` B，SHA-256 `3b15605dabce7f93a646882f421c450f25a039f25a4684cdb6fcfc80f4d2f723`
+  - `dist/latest.yml`：`352` B，SHA-256 `65edec5e84604dcc4d3477de4a5f60e726e29db0f28cd66a0c45d062fbd14a78`
+- **占用与下一步**：`REPO_OR_TEST_PROCS=0`；`dist/` 共 6 项 `FileShare.None` 只读检查 `LOCKED_COUNT=0`（句柄 `finally` 关闭），终端位于项目根目录。下一步：待用户更新至 `v0.4.22` 复测 `Hiyori` 及后续 BongoCat / 自制江木源模型。
+
+---
+
+## 历史已发布版本 · `v0.4.21` · 2026-12-05 · Live2D Cubism Core 6 兼容修复与画质/物理优化
 
 - **Git 与发布**：[GitHub Release v0.4.21](https://github.com/JohnMuyuan/TokenPulse/releases/tag/v0.4.21) 已正式公开并标记 `Latest`（Release ID `470150173`，`draft: false`，`prerelease: false`，发布时间 `2026-12-05T08:25:49Z`，`releases/latest` 核验为 `v0.4.21`）。发布提交 `8c3c4725f22ff8119baa406e76ae953935b62b03`（10 个文件，`+184/-100`）与签注标签 `v0.4.21`（`ebec94159bb1266879b64a94b84347aa93d5b176`）已 `git push --atomic` 至 `origin/main` 并以 `git ls-remote` 核对；`CACHED_SECRET_HITS=0`、`SESSION_RESIDUE_HITS=0`；`clawd-pet-extracted/` 与仓库外皮肤包未改动。
 - **用户反馈与根因（用本机官方 Cubism Core `6.0.1` + 官方样例 `Hiyori.model3.json` 隔离 Electron 实测复现）**：
