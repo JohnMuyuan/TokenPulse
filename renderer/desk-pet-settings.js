@@ -18,7 +18,7 @@
     { id: 'hamster', name: '仓鼠 · 豆豆', line: '腮帮子越鼓额度越多，干活时在跑轮里冲刺。' },
     { id: 'octopus', name: '章鱼 · 墨墨', line: '身体颜色表示额度，每条举起的触手抱着一个任务。' },
   ];
-  const S = { prefs: null, packs: [], deskPacks: [], deskPackData: {}, accounts: [], view: null, visible: false, images: {}, sounds: {} };
+  const S = { prefs: null, packs: [], deskPacks: [], deskPackData: {}, accounts: [], view: null, visible: false, images: {}, sounds: {}, live2dCore: { installed: false } };
   const N = {};
   let built = false, frameTimer = 0, statusTimer = 0, loadSeq = 0, saving = 0, lastDeskTheme = '';
   let previews = [], deskPreviews = [];
@@ -44,15 +44,32 @@
     return { state: v?.mode || 'idle', quota: v?.quota ?? 72, mood: v?.mood || 'ok', tasks: v?.tasks || 0, subagents: v?.subagents || 0, fidget: S.prefs?.deskPetFidget !== false };
   }
 
-  /** 一块会动的预览。内置宠物画在 canvas 上；自定义宠物显示它的 idle 图。 */
+  /** 一块会动的预览。内置宠物画在 canvas 上；自定义宠物显示它的 idle 图，无预览图的纯 Live2D 包显示简洁徽标。 */
   function preview(kind, scale) {
     if (!BUILT_IN.some(item => item.id === kind)) {
+      const packMeta = S.packs.find(p => p.id === kind);
+      const wrap = el('div', { class: 'dps-custom-wrap' });
+      const w = Pet.W * scale + 'px', h = Pet.H * scale + 'px';
       const image = el('img', { class: 'dps-custom-img', alt: '' });
-      image.style.width = Pet.W * scale + 'px'; image.style.height = Pet.H * scale + 'px';
-      const show = images => { if (images?.idle) image.src = images.idle; };
-      if (S.images[kind]) show(S.images[kind]);
-      else pet.packImages(kind).then(data => { S.images[kind] = data?.images || null; show(S.images[kind]); }).catch(() => undefined);
-      return image;
+      image.style.width = w; image.style.height = h;
+      const show = images => {
+        if (images?.idle) {
+          image.src = images.idle;
+          wrap.replaceChildren(image);
+        } else if (packMeta?.kind === 'live2d' || packMeta?.live2d) {
+          const tag = el('span', { class: 'dps-live2d-placeholder', translate: 'no', text: 'Live2D' });
+          tag.style.width = w; tag.style.height = h;
+          wrap.replaceChildren(tag);
+        } else {
+          wrap.replaceChildren(image);
+        }
+      };
+      if (Object.prototype.hasOwnProperty.call(S.images, kind)) show(S.images[kind]);
+      else {
+        show(null);
+        pet.packImages(kind).then(data => { S.images[kind] = data?.images || null; if (wrap.isConnected) show(S.images[kind]); }).catch(() => undefined);
+      }
+      return wrap;
     }
     const canvas = el('canvas', { class: 'dps-canvas', 'aria-hidden': 'true' });
     const pixel = Math.max(1, Math.round(scale * (window.devicePixelRatio || 1)));
@@ -137,11 +154,19 @@
         }
         pet.removePack(pack.id).then(packs => { S.packs = packs; delete S.images[pack.id]; return load(); }).catch(() => toast(api.isDemo?.() ? '演示模式下不能更改' : '删除失败，请检查数据目录权限', { kind: 'warning' }));
       });
-      const by = pack.author ? L(`作者：${pack.author}`, `By ${pack.author}`) : pack.kind === 'theme' ? L('导入的主题包', 'Imported theme') : L('自己导入的宠物', 'Your imported pet');
+      const by = pack.author
+        ? L(`作者：${pack.author}`, `By ${pack.author}`)
+        : pack.kind === 'theme'
+          ? L('导入的主题包', 'Imported theme')
+          : pack.kind === 'live2d'
+            ? L('Live2D 模型', 'Live2D model')
+            : pack.live2d
+              ? L('图片 + Live2D 模型', 'Image + Live2D model')
+              : L('自己导入的宠物', 'Your imported pet');
       return choiceCard(pack.id, pack.name, by, current === pack.id, [remove]);
     });
     const add = el('button', { type: 'button', class: 'dps-choice dps-add', id: 'dps-import' }, [
-      icon('plus'), el('b', { text: '导入自己的宠物' }), el('small', { text: '选一个放着 pet.json 和图片的文件夹，或者 Clawd on Desk 格式的主题文件夹' }),
+      icon('plus'), el('b', { text: '导入自己的宠物' }), el('small', { text: '选一个含 pet.json、theme.json 或 Live2D .model3.json 的文件夹' }),
     ]);
     add.addEventListener('click', importPack);
     N.choices.replaceChildren(...BUILT_IN.map(item => choiceCard(item.id, item.name, item.line, current === item.id)), ...custom, add);
@@ -190,7 +215,60 @@
       p.deskPetSound ? soundList() : null,
       row('dps-badge', '自定义宠物的额度标签', '在自定义宠物右下角叠加剩余额度与任务数', p.deskPetBadge, [
         { value: true, label: '显示', hint: '默认' }, { value: false, label: '不显示' }], value => save({ deskPetBadge: value })),
+      live2dCoreRow(),
     ].filter(Boolean));
+  }
+
+  function live2dCoreRow() {
+    if (!pet.importLive2dCore) return null;
+    const st = S.live2dCore || { installed: false };
+    const kb = st.size ? Math.max(1, Math.round(st.size / 1024)) : 0;
+    const hashShort = st.sha256 ? st.sha256.slice(0, 10) : '';
+    const hintText = st.installed
+      ? L(
+          `已导入：${st.name || 'live2dcubismcore.min.js'}（${kb} KB${hashShort ? `，SHA-256 ${hashShort}…` : ''}）`,
+          `Imported: ${st.name || 'live2dcubismcore.min.js'} (${kb} KB${hashShort ? `, SHA-256 ${hashShort}…` : ''})`,
+        )
+      : L(
+          '未导入 live2dcubismcore.min.js（导入官方 SDK 核心后即可离线渲染 .model3.json 模型）',
+          'live2dcubismcore.min.js not imported (import the official SDK core once to render .model3.json models offline)',
+        );
+    const pick = el('button', { type: 'button', class: 'btn', id: 'dps-import-live2d-core' }, [
+      icon('folder'),
+      el('span', { text: st.installed ? '更换核心文件' : '导入核心文件' }),
+    ]);
+    pick.addEventListener('click', async () => {
+      let result;
+      try { result = await pet.importLive2dCore(); }
+      catch { toast(api.isDemo?.() ? '演示模式下不能导入' : '导入失败', { kind: 'warning' }); return; }
+      if (!result || result.canceled) return;
+      if (!result.ok) { toast(result.error || '导入失败', { kind: 'warning' }); return; }
+      S.live2dCore = result.status || { installed: true };
+      toast('已导入 Live2D 核心文件');
+      render();
+    });
+    const remove = st.installed ? el('button', { type: 'button', class: 'text-btn', id: 'dps-remove-live2d-core', text: '移除' }) : null;
+    remove?.addEventListener('click', async () => {
+      try {
+        S.live2dCore = (await pet.removeLive2dCore()) || { installed: false };
+        toast('已移除 Live2D 核心文件');
+        render();
+      } catch {
+        toast(api.isDemo?.() ? '演示模式下不能更改' : '删除失败，请检查数据目录权限', { kind: 'warning' });
+      }
+    });
+    return el('div', { class: 'setting-block setting-flex-row', id: 'dps-live2d-core' }, [
+      el('div', { class: 'setting-label-col' }, [
+        el('div', { class: 'setting-title setting-title-row' }, [
+          el('span', { text: 'Live2D 核心运行时' }),
+          typeof infoTip === 'function'
+            ? infoTip('因 Live2D 官方许可限制，TokenPulse 不内置闭源核心文件。请从 Live2D 官网下载 Cubism SDK for Web，取出其中的 live2dcubismcore.min.js 在此导入一次（本地离线缓存，所有 Live2D 模型共用）；也可直接放入模型文件夹。', 'Live2D 核心运行时说明', '', 'help')
+            : null,
+        ].filter(Boolean)),
+        el('p', { class: 'setting-hint', id: 'dps-live2d-core-status', translate: 'no', text: hintText }),
+      ]),
+      el('div', { class: 'setting-control dps-live2d-actions' }, [remove, pick].filter(Boolean)),
+    ]);
   }
 
   /* ---------- 键鼠样式选择与导入 ---------- */
@@ -410,8 +488,68 @@
         el('summary', { text: 'Clawd on Desk 格式的主题包' }),
         el('p', { class: 'setting-hint', text: '也可以导入 Clawd on Desk 格式的主题包：选放着 theme.json 的那个文件夹（动画放在文件夹里、assets 或 assets/svg 里都行）。会用到它的待机、思考、干活（按任务数换姿势）、在问你、庆祝、出错、打哈欠、打盹、睡觉、醒来、转晕，以及拖动、点左右、双击、连点的反应；待机时眼睛跟着鼠标转。SVG 会先去掉脚本、外部链接这类内容再保存，最多 150 个动画、整套不超过 20 MB。TokenPulse 不带任何主题素材，导入之前请确认这个主题包的许可允许你这样用。' }),
       ]),
+      live2dGuide(),
       deskGuide(),
     );
+  }
+
+  function live2dGuide() {
+    const l2dExample = JSON.stringify({
+      name: '我的 Live2D 桌宠',
+      author: '可选',
+      states: {
+        idle: 'idle.webp',
+        work: 'work.webp',
+        sleep: 'sleep.webp',
+      },
+      live2d: {
+        model: 'live2d/character.model3.json',
+        mode: 'desk',
+        hideDesk: 'auto',
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+        frontParts: ['PartArmL*', 'PartArmR*'],
+        paramMap: {
+          leftHandDown: 'CatParamLeftHandDown',
+          rightHandDown: 'CatParamRightHandDown',
+          mouseX: 'ParamMouseX',
+          mouseY: 'ParamMouseY',
+          mouseLeft: 'ParamMouseLeftDown',
+          mouseRight: 'ParamMouseRightDown',
+        },
+        expressions: {
+          privacy: 'privacy',
+          work: 'focus',
+          sleep: 'sleep',
+          celebrate: 'happy',
+        },
+        motions: {
+          idle: 'Idle',
+          celebrate: 'TapBody',
+          wave: 'Wave',
+        },
+      },
+    }, null, 2);
+    const copyBtn = el('button', { type: 'button', class: 'btn', id: 'dps-copy-live2d-template', text: '复制 Live2D 模板' });
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await api.copyText(l2dExample);
+        toast('已复制 Live2D 模板');
+      } catch {
+        toast('复制失败', { kind: 'warning' });
+      }
+    });
+    return el('details', { class: 'dps-format', id: 'dps-live2d-guide' }, [
+      el('summary', { text: 'Live2D 模型（.model3.json）' }),
+      el('p', { class: 'setting-hint', text: '支持两种方式导入 Live2D Cubism 4/5 模型（单文件不超过 20 MB、整包不超过 60 MB）：① 直接选择含 .model3.json 的文件夹（全状态 Live2D）；② 在 pet.json 中添加 live2d 字段，mode 设为 desk 时仅在键鼠互动时切换 Live2D、其余状态保留全身图片动画，设为 full 时全状态启用 Live2D。首次使用需在上方「Live2D 核心运行时」导入官方 live2dcubismcore.min.js（或随模型放入同一目录）。' }),
+      el('p', { class: 'setting-hint', text: '默认兼容标准头眼呼吸（ParamAngleX/Y/Z、ParamEyeBallX/Y、ParamEyeLOpen/ROpen、ParamBodyAngleX/Y/Z、ParamBreath）与 BongoCat 键鼠参数（CatParamLeftHandDown/RightHandDown、ParamMouseX/Y、ParamMouseLeftDown/RightDown），另支持扩展参数（ParamLeftHandX/Y、ParamRightHandX/Y、ParamMouseActive、ParamPrivacy）、.physics3.json 物理、.exp3.json 表情、.motion3.json 动作与 .pose3.json 互斥。自带键鼠的模型可设 hideDesk: true；想让双臂叠在 TokenPulse 内置键鼠前方可填 frontParts。' }),
+      el('div', { class: 'dps-code-head' }, [
+        el('span', { class: 'setting-hint', text: '混合模式 pet.json 示例（若省略 states 则为纯 Live2D 全态配置）：' }),
+        copyBtn,
+      ]),
+      el('pre', { class: 'dps-code', translate: 'no', text: l2dExample }),
+    ]);
   }
 
   function deskGuide() {
@@ -509,16 +647,17 @@
 
   async function load() {
     const seq = ++loadSeq;
-    const [prefs, packs, deskPacks, accounts, status, sounds] = await Promise.all([
+    const [prefs, packs, deskPacks, accounts, status, sounds, live2dCore] = await Promise.all([
       api.readPrefs(),
       pet.packs(),
       pet.deskPacks ? pet.deskPacks() : Promise.resolve([]),
       pet.accounts(),
       pet.status(),
       pet.sounds(),
+      pet.live2dCoreStatus ? pet.live2dCoreStatus() : Promise.resolve({ installed: false }),
     ]);
     if (seq !== loadSeq) return;
-    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.accounts = accounts || []; S.view = status?.view || null; S.sounds = sounds || {};
+    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.accounts = accounts || []; S.view = status?.view || null; S.sounds = sounds || {}; S.live2dCore = live2dCore || { installed: false };
     lastDeskTheme = currentTheme();
     loadSounds();
     render();

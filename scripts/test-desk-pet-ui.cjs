@@ -983,13 +983,173 @@ app.whenReady().then(async () => {
         // 关闭键鼠桌面回 idle
         pet.webContents.send('desk-pet-state', { ...ocIdle, desk: false });
         await until(() => js("window.__petDesk.state().visible === false && window.__petDesk.state().image === 'idle'"), '关闭键鼠桌面恢复 idle 全身图');
-        // 清理两个测试自定义宠物
+
+        // 轻量 2D 骨骼人偶（torso/head/eyes/eyelids/earLeft/earRight/frontHair + leftUpper/rightUpper + desk.rig）同帧合成回归
+        const rigDir = path.join(root, 'oc-puppet-pet');
+        fs.mkdirSync(rigDir, { recursive: true });
+        for (const f of ['idle.png', 'poke.png', 'torso.png', 'head.png', 'eyes.png', 'lids.png', 'el.png', 'er.png', 'fh.png', 'lu.png', 'ru.png', 'li.png', 'ri.png', 'rm.png', 'priv.png']) {
+          fs.writeFileSync(path.join(rigDir, f), tinyPng);
+        }
+        fs.writeFileSync(path.join(rigDir, 'pet.json'), JSON.stringify({
+          name: '骨骼人偶UI',
+          states: { idle: 'idle.png', poke: 'poke.png' },
+          desk: {
+            offsetY: -4,
+            track: 0.6,
+            rig: {
+              neck: { x: 143, y: 82 },
+              leftArm: { shoulder: { x: 102, y: 102 }, elbow: { x: 84, y: 143 }, tip: { x: 97, y: 184 }, bend: -1 },
+              rightArm: { shoulder: { x: 184, y: 102 }, elbow: { x: 190, y: 145 }, tip: { x: 158, y: 184 }, mouseTip: { x: 234, y: 189 }, bend: 1 },
+            },
+            images: {
+              torso: 'torso.png', head: 'head.png', eyes: 'eyes.png', eyelids: 'lids.png',
+              earLeft: 'el.png', earRight: 'er.png', frontHair: 'fh.png',
+              leftUpper: 'lu.png', rightUpper: 'ru.png',
+              leftIdle: 'li.png', rightIdle: 'ri.png', rightMouse: 'rm.png', privacy: 'priv.png',
+            },
+          },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [rigDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 3"), '导入骨骼人偶宠物');
+        const rigId = await mjs("Array.from(document.querySelectorAll('.dps-choice[data-kind^=pet-]')).map(n => n.dataset.kind).find(id => id !== '" + legacyId + "' && id !== '" + ocId + "')");
+        const rigIdle = { pet: rigId, scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 80, mood: 'ok', account: '', mode: 'idle', phase: null, tasks: 0, waiting: 0, asking: 0, mini: null, desk: true, privacy: false };
+        pet.webContents.send('desk-pet-state', rigIdle);
+        await until(() => js("window.__petDesk.state().puppet === true && window.__petDesk.state().riggedArms === true && window.__petDesk.state().image === 'desk:puppet' && document.getElementById('dp-img').hidden === true"), '骨骼人偶由 Canvas 同帧绘制且隐藏重复 #dp-img');
+        pet.webContents.send('desk-pet-input', { type: 'password', active: true });
+        await until(() => js("window.__petDesk.state().puppet === false && window.__petDesk.state().image === 'desk:privacy' && document.getElementById('dp-img').hidden === false"), '密码框切回专属 privacy 整图');
+        pet.webContents.send('desk-pet-input', { type: 'password', active: false });
+        await until(() => js("window.__petDesk.state().puppet === true && window.__petDesk.state().image === 'desk:puppet'"), '离开密码框恢复骨骼人偶');
+
+        // 清理三个测试自定义宠物
+        for (let k = 0; k < 3; k++) {
+          await mjs("document.querySelector('.dps-remove').click()");
+          await mjs("document.querySelector('.dps-remove').click()");
+          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${2 - k}`), '清理测试自定义宠物');
+        }
+        await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && !document.getElementById('dp-canvas').hidden"), '清理后回到松鼠');
+
+        // 4. Live2D（.model3.json）双模式 + 本地核心热加载 + 真实 WebGL 双通道合成端到端
+        const fakeMoc3 = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.from([4, 0, 0, 0, 9, 8, 7, 6])]);
+        const mockCorePath = path.join(root, 'live2dcubismcore.min.js');
+        fs.writeFileSync(mockCorePath, `
+          window.Live2DCubismCore = {
+            Version: { csmGetVersion: () => 0x050000 },
+            Utils: {
+              hasBlendAdditiveBit: f => (f & 1) !== 0,
+              hasBlendMultiplicativeBit: f => (f & 2) !== 0,
+              hasIsDoubleSidedBit: f => (f & 4) !== 0,
+              hasIsInvertedMaskBit: f => (f & 8) !== 0,
+              hasIsVisibleBit: f => (f & 1) !== 0,
+            },
+            Moc: { fromArrayBuffer: ab => ({ bytes: ab.byteLength, release() {} }) },
+            Model: {
+              fromMoc: () => {
+                const ids = ['ParamAngleX', 'ParamAngleY', 'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath', 'CatParamLeftHandDown', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown'];
+                const values = new Float32Array([0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
+                const mins = new Float32Array([-30, -30, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0]);
+                const maxs = new Float32Array([30, 30, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1]);
+                const defs = new Float32Array(values);
+                const quad = (x0, y0, x1, y1) => new Float32Array([x0, y0, x1, y0, x1, y1, x0, y1]);
+                const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+                const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+                const m = {
+                  canvasinfo: { CanvasWidth: 500, CanvasHeight: 500, CanvasOriginX: 250, CanvasOriginY: 250, PixelsPerUnit: 250 },
+                  parameters: { count: ids.length, ids, values, minimumValues: mins, maximumValues: maxs, defaultValues: defs },
+                  parts: { count: 2, ids: ['PartBody', 'PartArmL'], parentIndices: new Int32Array([-1, 0]), opacities: new Float32Array([1, 1]) },
+                  drawables: {
+                    count: 3,
+                    ids: ['DrawMask', 'DrawBody', 'DrawArmL'],
+                    parentPartIndices: new Int32Array([0, 0, 1]),
+                    constantFlags: new Uint8Array([4, 4, 4]),
+                    dynamicFlags: new Uint8Array([1, 1, 1]),
+                    textureIndices: new Int32Array([0, 0, 0]),
+                    drawOrders: new Int32Array([0, 1, 2]),
+                    renderOrders: new Int32Array([0, 1, 2]),
+                    opacities: new Float32Array([1, 1, 1]),
+                    maskCounts: new Int32Array([0, 1, 0]),
+                    masks: [new Int32Array([]), new Int32Array([0]), new Int32Array([])],
+                    vertexCounts: new Int32Array([4, 4, 4]),
+                    vertexPositions: [quad(-0.6, -0.6, 0.6, 0.6), quad(-0.5, -0.5, 0.5, 0.5), quad(-0.2, -0.4, 0.2, 0.1)],
+                    vertexUvs: [uv, uv, uv],
+                    indexCounts: new Int32Array([6, 6, 6]),
+                    indices: [idx, idx, idx],
+                    resetDynamicFlags() {},
+                  },
+                  update() { window.__lastL2dParams = Object.fromEntries(ids.map((k, i) => [k, Number(values[i].toFixed(3))])); },
+                  release() {},
+                };
+                return m;
+              },
+            },
+          };
+        `);
+        const l2dSoloDir = path.join(root, 'l2d-ui-solo');
+        fs.mkdirSync(l2dSoloDir, { recursive: true });
+        fs.writeFileSync(path.join(l2dSoloDir, 'bongo.moc3'), fakeMoc3);
+        fs.writeFileSync(path.join(l2dSoloDir, 'tex.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dSoloDir, 'bongo.model3.json'), JSON.stringify({
+          Version: 3,
+          FileReferences: { Moc: 'bongo.moc3', Textures: ['tex.png'] },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [l2dSoloDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 1 && !!document.querySelector('.dps-live2d-placeholder')"), '未装核心时导入裸 .model3.json 并显示 Live2D 占位徽标');
+        const soloId = await mjs("document.querySelector('.dps-choice[data-kind^=pet-]').dataset.kind");
+        await until(() => js("window.__petDesk.state().live2d?.status === 'missing-core' && window.__petDesk.state().visible === true"), '未装核心时桌宠报 missing-core 并保留提示层');
+
+        // 设置页一键导入本地 live2dcubismcore.min.js → 桌宠窗口即时热加载并启用 WebGL 渲染
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [mockCorePath] });
+        await mjs("document.getElementById('dps-import-live2d-core').click()");
+        await until(() => mjs("!!document.getElementById('dps-remove-live2d-core')"), '设置页显示已导入核心与移除按钮');
+        await until(() => js("window.__petDesk.state().live2d?.status === 'ready' && window.__petDesk.state().live2d?.active === true && window.__petDesk.state().live2d?.hideDesk === true && window.__petDesk.state().image === 'live2d' && !document.getElementById('dp-live2d').hidden"), '导入核心后 BongoCat Live2D 即时热加载且自动隐藏内置键鼠');
+        pet.webContents.send('desk-pet-input', { type: 'key', key: 'Z', row: 2, col: 8, hand: 'left', hold: true });
+        await until(() => js("window.__petDesk.state().floats.includes('Z') && (window.__lastL2dParams?.CatParamLeftHandDown ?? 0) > 0.1"), 'hideDesk 时仍保留键帽飘字且实时驱动 Live2D 左手参数');
+        pet.webContents.send('desk-pet-input', { type: 'keyup', key: 'Z', row: 2, col: 8, hand: 'left' });
+
+        // 导入混合模式 pet.json（mode: desk + frontParts 双通道合成）
+        const l2dHybDir = path.join(root, 'l2d-ui-hybrid');
+        fs.mkdirSync(l2dHybDir, { recursive: true });
+        fs.writeFileSync(path.join(l2dHybDir, 'idle.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dHybDir, 'work.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dHybDir, 'hyb.moc3'), fakeMoc3);
+        fs.writeFileSync(path.join(l2dHybDir, 'tex.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dHybDir, 'hyb.model3.json'), JSON.stringify({
+          Version: 3,
+          FileReferences: { Moc: 'hyb.moc3', Textures: ['tex.png'] },
+        }));
+        fs.writeFileSync(path.join(l2dHybDir, 'pet.json'), JSON.stringify({
+          name: 'HybridLive2D',
+          states: { idle: 'idle.png', work: 'work.png' },
+          live2d: { model: 'hyb.model3.json', mode: 'desk', frontParts: ['PartArm*'] },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [l2dHybDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 2"), '导入混合 Live2D 宠物');
+        const hybId = await mjs("Array.from(document.querySelectorAll('.dps-choice[data-kind^=pet-]')).map(n => n.dataset.kind).find(id => id !== '" + soloId + "')");
+        const hybView = { pet: hybId, scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 80, mood: 'ok', account: '', mode: 'idle', phase: null, tasks: 0, waiting: 0, asking: 0, mini: null, desk: true, privacy: false };
+        pet.webContents.send('desk-pet-state', hybView);
+        await until(() => js("window.__petDesk.state().live2d?.active === true && window.__petDesk.state().live2d?.split === true && window.__petDesk.state().live2d?.hideDesk === false && document.getElementById('dp-live2d').classList.contains('is-offscreen')"), '混合 Live2D 桌面态启用 frontParts 双通道合成');
+        // AI 干活且无键鼠输入 → 无缝切回全身 work.png；打字 → 立即切回 Live2D 键鼠态
+        pet.webContents.send('desk-pet-state', { ...hybView, mode: 'work', phase: 'tool', tasks: 1 });
+        await until(() => js("window.__petDesk.state().live2d?.active === false && window.__petDesk.state().image === 'work' && !document.getElementById('dp-img').hidden"), 'AI 干活无输入时混合 Live2D 回退全身工作图', 4500);
+        pet.webContents.send('desk-pet-input', { type: 'key', key: 'F', row: 1, col: 3, hand: 'left' });
+        await until(() => js("window.__petDesk.state().live2d?.active === true && window.__petDesk.state().image === 'live2d'"), 'AI 干活期间打字立即切入 Live2D 键鼠互动');
+
+        // 切回裸 Live2D 后在设置页移除核心 → 立即回落 missing-core
+        await mjs(`document.querySelector('.dps-choice[data-kind="${soloId}"] .dps-pick').click()`);
+        await until(() => js("window.__petDesk.state().live2d?.status === 'ready'"), '切回独立 Live2D');
+        await mjs("document.getElementById('dps-remove-live2d-core').click()");
+        await until(() => mjs("!document.getElementById('dps-remove-live2d-core')"), '设置页移除 Live2D 核心');
+        await until(() => js("window.__petDesk.state().live2d?.status === 'missing-core'"), '移除核心后桌宠立即回落 missing-core');
+
         for (let k = 0; k < 2; k++) {
           await mjs("document.querySelector('.dps-remove').click()");
           await mjs("document.querySelector('.dps-remove').click()");
-          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${1 - k}`), '清理测试自定义宠物');
+          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${1 - k}`), '清理 Live2D 测试宠物');
         }
-        await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && !document.getElementById('dp-canvas').hidden"), '清理后回到松鼠');
+        await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && !document.getElementById('dp-canvas').hidden"), '清理 Live2D 后回到松鼠');
+        console.log('PASS desk pet UI: Live2D supports standalone & hybrid desk/full modes, live core import/removal, WebGL clipping masks, BongoCat auto-hideDesk, and frontParts two-pass compositing');
       } finally { dialog.showOpenDialog = origOpen; }
       console.log('PASS desk pet UI: legacy custom image pets suppress fallback paws, while layered pet.json desk packs switch body, custom hands, work-mode typing, poke isolation and privacy art');
     }

@@ -112,6 +112,13 @@ async function main() {
       '适配键鼠互动桌面时，可在 pet.json 中可选添加 desk 字段：在 images 里提供同画布比例（基准 288×224，也支持 2× 高清）的透明分层图 body（桌后本体）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（捂眼整图），并可用 offsetY、scale、track、hands（auto / custom / paw / none）、pawColor、eyeBox 微调对齐；未提供手图时默认不再叠加假爪。',
       '自定义图片桌宠新增键鼠互动分层手部接口，并修复默认假爪叠加问题（v0.4.19）',
       'pet.json 现支持可选的 desk 配置：可在 images 中提供同画布比例（基准 288×224，支持 2× 高清）的透明分层图 body（桌后本体，支持动画 WebP/GIF）、leftIdle / leftTap、rightIdle / rightTap、rightMouse / rightClick 与 privacy（输密码专属捂眼整图），按「本体 → 键鼠 → 前景手 → 飘字与 AI 忙碌微标」四层合成并支持左手打字与右手握鼠独立联动，同时可用 offsetY、scale、track、hands、pawColor 与 eyeBox 微调对齐；未提供手图的自定义图片宠物在默认 auto 模式下不再强画椭圆假爪，并同步修复首帧取色未重绘与缓存失效问题。',
+      '桌宠新增真 Live2D（Cubism 4/5 .model3.json）双模式支持（v0.4.20）',
+      '支持直接导入含 .model3.json 的文件夹（全状态 Live2D），或在 pet.json 中通过 live2d 字段混合挂载（mode: "desk" 仅在键鼠互动时启用 Live2D、其余状态保留全身图片动画）。内置零外部依赖的轻量原生 WebGL 渲染器，支持 ArtMesh 连续变形、离屏裁切遮罩（含反相遮罩）、多混合模式、.physics3.json 钟摆物理、.exp3.json 表情、.motion3.json 动作与 .pose3.json 部件互斥，兼容标准头眼呼吸与 BongoCat 键鼠参数、自定义 paramMap、hideDesk 自动隐藏内置键鼠以及 frontParts 前景双通道合成，并复用空闲降帧节能。遵循官方许可，仓库不内置闭源核心，需在「桌宠」设置页本地导入一次官方 live2dcubismcore.min.js（或放入模型目录）。',
+      '自定义图片桌宠新增轻量 2D 骨骼 IK 与弹簧物理人偶模式',
+      '扩展 pet.json 的 desk.images（新增 torso、head、eyes、eyelids、earLeft/Right、frontHair、backHair、acc、leftUpper/RightUpper）与 desk.rig 配置，支持单段肘轴与解析 2-Bone IK 手臂联动、眼球光标追踪、自动眨眼、呼吸微动及双耳/前发/挂件阻尼弹簧物理，在 Canvas 上与键鼠同帧合成零撕裂并支持空闲自动降帧。',
+      'Live2D 核心运行时',
+      'Live2D 模型（.model3.json）',
+      '选一个含 pet.json、theme.json 或 Live2D .model3.json 的文件夹',
     ];
     for (const s of newStrings) {
       const out = i18n.t(s);

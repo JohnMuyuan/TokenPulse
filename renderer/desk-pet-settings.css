@@ -10,6 +10,12 @@
 .dps-stage { padding: 18px 22px 10px; min-width: 260px; min-height: 190px; }
 .dps-canvas, .dps-custom-img { display: block; max-width: 100%; height: auto; image-rendering: pixelated; }
 .dps-custom-img { object-fit: contain; object-position: 50% 100%; image-rendering: auto; }
+.dps-live2d-placeholder {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px dashed var(--line); border-radius: 10px;
+  color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .04em;
+}
+.dps-live2d-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dps-hero-text { display: grid; gap: 8px; min-width: 0; }
 .dps-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 .dps-toggle-row b { font-size: 17px; font-weight: 650; }

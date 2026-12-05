@@ -9,10 +9,10 @@ import { accountSpeed, speedSeries } from "../core/pass-speed";
 import { copyShareCard, renderShareCard, saveShareCard, shareMilestones, shareMonth, shareWeek } from "./share";
 import { maybeWeeklySummary } from "../core/weekly-summary";
 import { destroyTrayPanel, hideTrayPanel, pushTrayPanel, resizeTrayPanel, setupTrayPanel, toggleTrayPanel, trayPanelData, type TrayPanelAgent } from "./tray-panel";
-import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
+import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
 import { importPetSound, listPetSounds, petSoundData, removePetSound } from "../core/pet-sound-file";
 import { accountKey, normalizeDeskPet } from "../core/desk-pet-model";
-import { importPetPack, listPetPacks, petPackImages, removePetPack } from "../core/pet-pack";
+import { importLive2dCore, importPetPack, listPetPacks, live2dCoreStatus, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetPack } from "../core/pet-pack";
 import { deskPackData, importDeskPack, listDeskPacks, removeDeskPack } from "../core/desk-pack";
 import fsSync from "fs";
 import fs from "fs/promises";
@@ -1615,11 +1615,35 @@ if (!app.requestSingleInstanceLock()) {
       return listPetPacks();
     });
     ipcMain.handle("desk-pet:import-pack", async () => {
-      const options = { title: tr("选择宠物文件夹（里面有 pet.json 或 theme.json）"), properties: ["openDirectory" as const] };
+      const options = { title: tr("选择宠物文件夹（pet.json、theme.json 或 .model3.json）"), properties: ["openDirectory" as const] };
       const picked = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
       if (picked.canceled || !picked.filePaths[0]) return { ok: false as const, canceled: true };
       try { return { ok: true as const, pack: importPetPack(picked.filePaths[0]), packs: listPetPacks() }; }
       catch (error) { return { ok: false as const, error: importError(error) }; }
+    });
+    ipcMain.handle("desk-pet:live2d-data", (_event, id: unknown) => petLive2dData(id));
+    ipcMain.handle("desk-pet:live2d-core-status", () => live2dCoreStatus());
+    ipcMain.handle("desk-pet:live2d-core-script", (_event, id?: unknown) => petLive2dCoreScript(id));
+    ipcMain.handle("desk-pet:import-live2d-core", async () => {
+      const options = {
+        title: tr("选择 Live2D 官方核心文件（live2dcubismcore.min.js）"),
+        properties: ["openFile" as const],
+        filters: [{ name: tr("JavaScript 文件"), extensions: ["js"] }],
+      };
+      const picked = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      if (picked.canceled || !picked.filePaths[0]) return { ok: false as const, canceled: true };
+      try {
+        const status = importLive2dCore(picked.filePaths[0]);
+        notifyDeskPetLive2dCore();
+        return { ok: true as const, status };
+      } catch (error) {
+        return { ok: false as const, error: importError(error) };
+      }
+    });
+    ipcMain.handle("desk-pet:remove-live2d-core", () => {
+      removeLive2dCore();
+      notifyDeskPetLive2dCore();
+      return live2dCoreStatus();
     });
     ipcMain.handle("desk-pet:desk-packs", () => listDeskPacks());
     ipcMain.handle("desk-pet:desk-pack-data", (_event, id: unknown) => deskPackData(id));

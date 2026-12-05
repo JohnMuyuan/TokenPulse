@@ -27,7 +27,7 @@ import { accountIdOf } from "../core/accounts";
 import { authFile, claudeProfileFile, readCliAccounts } from "../core/credentials";
 import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
 import { deskPackData, listDeskPacks } from "../core/desk-pack";
-import { petPackImages } from "../core/pet-pack";
+import { live2dCoreStatus, petPackImages } from "../core/pet-pack";
 import { DeskPetInputMonitor, type DeskPetInputEvent } from "./desk-pet-input";
 import { tr } from "./i18n";
 
@@ -525,6 +525,11 @@ export function deskPetReady() {
     pack: view && PACK_ID.test(view.pet) ? petPackImages(view.pet) : null,
     deskPack: view && DESK_PACK_ID.test(view.deskStyle) ? deskPackData(view.deskStyle) : null,
   };
+}
+
+/** 设置页导入或移除 Live2D 核心文件后，通知桌宠窗口即时重载当前模型。 */
+export function notifyDeskPetLive2dCore() {
+  if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-live2d-core", live2dCoreStatus());
 }
 
 /** 鼠标在不在宠物身上：在的时候接鼠标，不在的时候点击穿透到后面。 */
