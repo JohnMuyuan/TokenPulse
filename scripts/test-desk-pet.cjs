@@ -2248,7 +2248,8 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
         Output: [{ Destination: { Target: 'Parameter', Id: 'ParamHairFront' }, VertexIndex: 1, Scale: 15, Weight: 100, Type: 'Angle', Reflect: false }],
         Vertices: [
           { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
-          { Position: { X: 0, Y: -5 }, Mobility: 0.9, Delay: 0.8, Acceleration: 1.5, Radius: 5 },
+          { Position: { X: 0, Y: 5 }, Mobility: 0.9, Delay: 0.8, Acceleration: 1.5, Radius: 5 },
+          { Position: { X: 0, Y: 10 }, Mobility: 0.85, Delay: 0.85, Acceleration: 1.2, Radius: 5 },
         ],
         Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -10, Default: 0, Maximum: 10 } },
       }],
@@ -2404,17 +2405,26 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.ok(valOf('CustomLeftTap') > 0.5, '自定义 paramMap 驱动左手拍键');
     assert.ok(valOf('ParamMouseX') > 12 && valOf('ParamMouseLeftDown') > 0.7, '鼠标位置与左键映射到参数自身量程');
     assert.ok(Number.isFinite(valOf('ParamHairFront')) && Math.abs(valOf('ParamHairFront')) > 0.01, '.physics3.json 钟摆物理产生有效摆动');
+    assert.ok(ctrl.physicsRig.rigs[0].vertices[2].y > 5, '重力方向向下：多节发束不得倒立飘起');
     assert.ok(fakeModel.parts.opacities[2] === 1 && fakeModel.parts.opacities[3] < 0.2, '.pose3.json 互斥组淡出同组部件');
 
-    ds.setPassword(true, t0 + 300);
+    // 回中静止 5 秒（混合 15 FPS 空闲步长）：头发必须保持自然下垂并彻底回稳到 0
+    for (let i = 1; i <= 90; i++) {
+      ctrl.step(t0 + 192 + i * 60, { desk: null, look: { x: 0, y: 0 }, state: 'idle' });
+      assert.ok(ctrl.physicsRig.rigs[0].vertices[2].y > 4, '静止回稳全程不得出现反重力上翻');
+    }
+    assert.ok(Math.abs(valOf('ParamHairFront')) < 0.05, '回中静止后发丝物理平滑归零');
+
+    const tPriv = t0 + 5800;
+    ds.setPassword(true, tPriv);
     for (let i = 1; i <= 25; i++) {
-      ds.step(t0 + 300 + i * 20);
-      ctrl.step(t0 + 300 + i * 20, { desk: ds, look: { x: 2, y: 0 }, state: 'idle' });
+      ds.step(tPriv + i * 20);
+      ctrl.step(tPriv + i * 20, { desk: ds, look: { x: 2, y: 0 }, state: 'idle' });
     }
     assert.ok(valOf('ParamPrivacy') > 0.9, '隐私态激活 privacy 表情与 ParamPrivacy');
     assert.ok(valOf('ParamEyeLOpen') < 0.05 && valOf('ParamEyeROpen') < 0.05, '隐私态平滑闭眼');
 
-    ctrl.step(t0 + 900, { desk: ds, look: { x: 2, y: 0 }, state: 'idle', reducedMotion: true });
+    ctrl.step(tPriv + 600, { desk: ds, look: { x: 2, y: 0 }, state: 'idle', reducedMotion: true });
     assert.equal(valOf('ParamEyeLOpen'), 0);
 
     packs.removePetPack(soloPack.id);
