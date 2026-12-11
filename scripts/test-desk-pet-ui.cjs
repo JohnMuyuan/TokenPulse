@@ -32,7 +32,9 @@ const petFolder = path.join(root, 'my-cat');
 fs.mkdirSync(petFolder, { recursive: true });
 fs.writeFileSync(path.join(petFolder, 'idle.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4a00000000049454e44ae426082', 'hex'));
 fs.writeFileSync(path.join(petFolder, 'work.gif'), Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'latin1'));
-fs.writeFileSync(path.join(petFolder, 'pet.json'), JSON.stringify({ name: '测试猫', author: 'QA', states: { idle: 'idle.png', work: 'work.gif', tight: 'work.gif' } }));
+// tight 用一张两帧的 1×1 动图 GIF（黑 → 白，各 100ms，无限循环）：动图走补帧画布 #dp-anim，静态图仍是 <img>
+fs.writeFileSync(path.join(petFolder, 'tight.gif'), Buffer.from('47494638396101000100800000000000ffffff21ff0b4e45545343415045322e30030100000021f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001000002024c01003b', 'hex'));
+fs.writeFileSync(path.join(petFolder, 'pet.json'), JSON.stringify({ name: '测试猫', author: 'QA', states: { idle: 'idle.png', work: 'work.gif', tight: 'tight.gif' } }));
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [petFolder] });
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -117,7 +119,8 @@ app.whenReady().then(async () => {
 
     // 点一下：冒出对话气泡。还没有官方账号：宠物说没拿到额度，下面一行任务摘要；宠物的悬停提示让开
     await js('window.tokenpulse.deskPet.click()');
-    const bubble = await until(() => { const w = bubbleOf(); return w && w.isVisible() ? w : null; }, '气泡');
+    // 气泡窗口隐藏一段时间后会被主进程销毁、再次打开时重建，因此用 let 保存并在重开时重新获取
+    let bubble = await until(() => { const w = bubbleOf(); return w && w.isVisible() ? w : null; }, '气泡');
     const bjs = code => bubble.webContents.executeJavaScript(code);
     await until(() => bjs("!!document.querySelector('.bb-say')"), '气泡画出来');
     assert.match(await bjs("document.querySelector('.bb-say').textContent"), /^(还没拿到额度数据呢|额度数据还在路上～)$/);
@@ -423,16 +426,18 @@ app.whenReady().then(async () => {
     assert.equal(prefsNow().deskPetMini, true, '记住极简模式');
     await until(() => js("document.body.classList.contains('mini') && document.getElementById('dp-stage').dataset.mini === 'tuck'"), '贴边藏着');
     const angle = () => js("(() => { const m = new DOMMatrix(getComputedStyle(document.getElementById('dp-stage')).transform); return Math.round(Math.atan2(m.b, m.a) * 180 / Math.PI); })()");
-    // 画面上宠物从屏幕右边探出来多宽（CSS 像素）：截窗口，找最左边一列有颜色的（只看提示条下面）
+    // 画面上宠物从屏幕右边探出来多宽（CSS 像素）：截窗口，找最左边一列有颜色的（藏起提示条与贴边胶囊，只量宠物像素）
     const outWidth = async () => {
+      await js("document.getElementById('dp-hint').style.visibility = 'hidden'; document.getElementById('dp-badge').style.visibility = 'hidden'");
       const image = await pet.webContents.capturePage(), { width, height } = image.getSize(), bits = image.toBitmap(), k = width / (await js('innerWidth'));
+      await js("document.getElementById('dp-hint').style.visibility = ''; document.getElementById('dp-badge').style.visibility = ''");
       for (let x = 0; x < width; x++) for (let y = Math.round(34 * k); y < height; y++) if (bits[(y * width + x) * 4 + 3] > 40) return Math.round((width - x) / k);
       return 0;
     };
-    await until(async () => await angle() === -30, '平时歪 30 度，只有头探出来');
+    await until(async () => await angle() === -18, '平时歪 18 度，只有头探出来');
     const tucked = await outWidth();
-    // 测试用的是松鼠：身体 42 格宽，放大两倍是 84 像素；平时探出 55%
-    assert.ok(tucked > 84 * 0.4 && tucked < 84 * 0.7, `平时探出一点，实际 ${tucked}`);
+    // 测试用的是松鼠：身体 42 格宽，放大两倍是 84 像素；平时探出 62%
+    assert.ok(tucked > 84 * 0.45 && tucked < 84 * 0.85, `平时探出一点，实际 ${tucked}`);
     await until(() => js("getComputedStyle(document.getElementById('dp-stage')).transitionDuration !== '0s'"), '探出来有过渡');
     await until(() => js("!document.getElementById('dp-stage').dataset.action"), '揉完眼睛、落地做完', 6000);
     // 从屏幕边往里一格一格移鼠标，碰到宠物就算悬停上了（歪着的宠物要按转回去的位置判断）
@@ -443,7 +448,7 @@ app.whenReady().then(async () => {
     assert.equal(await hover(2, 2), false, '透明的地方不算');
     await hover(edge.x, edge.y);
     await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), '探出来');
-    await until(async () => await angle() === -20, '探出来时身子直一些');
+    await until(async () => await angle() === -10, '探出来时身子直一些');
     await until(async () => await outWidth() > tucked + 8, '探得更出来');
     assert.equal(await js("document.getElementById('dp-stage').dataset.action"), 'wave', '打招呼');
     assert.equal(await hover(2, 2), false);
@@ -464,16 +469,22 @@ app.whenReady().then(async () => {
     assert.equal(prefsNow().deskPetMini, false, '测试时不按屏幕边自动贴边');
     console.log('PASS desk pet UI: mini mode tucks the pet at the right edge, peeks out with a wave on hover, and dragging it out leaves mini mode');
 
-    // 另外三条边：左边是右边左右翻过来；下边从屏幕底边冒出上半身；上边倒挂着荡秋千。量画面上有颜色的范围（先把提示条藏起来）
+    // 另外三条边：左边是右边左右翻过来；下边从屏幕底边冒出上半身；上边倒挂着荡秋千。量画面上有颜色的范围（先把提示条与胶囊藏起来）
     const extent = async () => {
-      await js("document.getElementById('dp-hint').style.visibility = 'hidden'");
+      await js("document.getElementById('dp-hint').style.visibility = 'hidden'; document.getElementById('dp-badge').style.visibility = 'hidden'");
       const image = await pet.webContents.capturePage(), { width, height } = image.getSize(), bits = image.toBitmap(), k = width / (await js('innerWidth'));
-      await js("document.getElementById('dp-hint').style.visibility = ''");
+      await js("document.getElementById('dp-hint').style.visibility = ''; document.getElementById('dp-badge').style.visibility = ''");
       let x0 = width, y0 = height, x1 = -1, y1 = -1;
       for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (bits[(y * width + x) * 4 + 3] > 40) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
       assert.ok(x1 >= 0, '画面上有宠物');
       return { x0: x0 / k, y0: y0 / k, x1: (x1 + 1) / k, y1: (y1 + 1) / k, left: Math.round(x0 / k), top: Math.round(y0 / k), right: Math.round((width - 1 - x1) / k), bottom: Math.round((height - 1 - y1) / k), width: Math.round((x1 - x0 + 1) / k), height: Math.round((y1 - y0 + 1) / k) };
     };
+    const badgeMetrics = () => js(`(() => {
+      const b = document.getElementById('dp-badge');
+      const r = b.getBoundingClientRect();
+      const m = new DOMMatrix(getComputedStyle(b).transform);
+      return { hidden: b.hidden, inBody: b.parentElement === document.body, a: Math.round(m.a * 100) / 100, b: Math.round(m.b * 100) / 100, left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: innerWidth, h: innerHeight };
+    })()`);
     // 在画面范围里一格一格移鼠标，碰到宠物就算悬停上了（翻着、倒着的要按变回去的位置判断）
     const hoverIn = e => js(`(() => { for (let y = ${Math.floor(e.y0)}; y < ${Math.ceil(e.y1)}; y += 3) for (let x = ${Math.floor(e.x0)}; x < ${Math.ceil(e.x1)}; x += 3) {
       document.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y, bubbles: true }));
@@ -483,10 +494,10 @@ app.whenReady().then(async () => {
     // （主进程的状态没变就不重发，这份留得住）
     const petModel = require(path.join(appRoot, 'build/core/desk-pet-model.js')), widths = {};
     const edges = {
-      right: { away: [2, 2], touches: e => e.right === 0, size: e => e.width, tucked: [84 * 0.4, 84 * 0.7] },
-      left: { away: [236, 2], touches: e => e.left === 0, size: e => e.width, tucked: [84 * 0.4, 84 * 0.7] },
+      right: { away: [2, 2], touches: e => e.right === 0, size: e => e.width, tucked: [84 * 0.45, 84 * 0.85] },
+      left: { away: [236, 2], touches: e => e.left === 0, size: e => e.width, tucked: [84 * 0.45, 84 * 0.85] },
       top: { away: [2, 140], touches: e => e.top === 0, size: e => e.height, tucked: [96 * 0.6 * 0.6, 96 * 0.6 * 1.25] },
-      bottom: { away: [2, 2], touches: e => e.bottom === 0, size: e => e.height, tucked: [96 * 0.5 * 0.4, 96 * 0.5 * 1.25] },
+      bottom: { away: [2, 2], touches: e => e.bottom === 0, size: e => e.height, tucked: [96 * 0.55 * 0.45, 96 * 0.55 * 1.25] },
     };
     for (const [edge, want] of Object.entries(edges)) {
       deskPetMain.setDeskPetMini(true, edge);
@@ -509,12 +520,27 @@ app.whenReady().then(async () => {
       widths[edge] = want.size(tucked);
       const spot = await hoverIn(tucked);
       assert.ok(spot, `${edge}：露出来的那截能悬停`);
-      await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), `${edge} 探出来`);
-      await delay(450);
-      const peeked = await extent();
-      assert.ok(want.touches(peeked) && want.size(peeked) > want.size(tucked) + 8, `${edge}：探得更出来，${want.size(tucked)} → ${want.size(peeked)}`);
-      assert.equal(await hover(...want.away), false, '离宠物远的地方不算');
-      await until(() => js("document.getElementById('dp-stage').dataset.mini === 'tuck'"), `${edge} 鼠标移开缩回去`);
+      if (edge === 'bottom') {
+        // 贴底边（任务栏）鼠标路过/悬停绝不自动蹦出或挥手，点击开气泡才探头、关气泡即使仍在悬停也自动缩回
+        await delay(280);
+        assert.equal(await js("document.getElementById('dp-stage').dataset.mini"), 'tuck', 'bottom：鼠标悬停路过保持稳坐不蹦出');
+        assert.equal(await js("document.getElementById('dp-stage').dataset.action"), '', 'bottom：鼠标悬停不误触挥手');
+        pet.webContents.send('desk-pet-event', { type: 'bubble', open: true });
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), 'bottom 开气泡正常探出来');
+        await delay(450);
+        const peeked = await extent();
+        assert.ok(want.touches(peeked) && want.size(peeked) > want.size(tucked) + 8, `bottom：开气泡探得更出来，${want.size(tucked)} → ${want.size(peeked)}`);
+        pet.webContents.send('desk-pet-event', { type: 'bubble', open: false });
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'tuck'"), 'bottom 关气泡即使光标未移开也缩回');
+        assert.equal(await hover(...want.away), false, '离宠物远的地方不算');
+      } else {
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), `${edge} 探出来`);
+        await delay(450);
+        const peeked = await extent();
+        assert.ok(want.touches(peeked) && want.size(peeked) > want.size(tucked) + 8, `${edge}：探得更出来，${want.size(tucked)} → ${want.size(peeked)}`);
+        assert.equal(await hover(...want.away), false, '离宠物远的地方不算');
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'tuck'"), `${edge} 鼠标移开缩回去`);
+      }
       deskPetMain.setDeskPetMini(false);
       assert.equal(prefsNow().deskPetMini, false);
       await until(() => js("!document.body.classList.contains('mini') && document.body.dataset.edge === '' && getComputedStyle(document.getElementById('dp-stage')).animationName === 'none'"), `${edge} 退出极简模式`);
@@ -541,6 +567,19 @@ app.whenReady().then(async () => {
     assert.equal(await mjs("document.querySelector('.dps-choice.on').dataset.kind"), 'hamster', '正在用的标出来');
     assert.equal(await mjs("document.getElementById('page-pet').textContent.includes('null')"), false, '没有把空值写成「null」');
     assert.ok(await mjs("document.querySelectorAll('#page-pet canvas').length") >= 4, '有会动的预览');
+    // 大小滑块：1×–8×（步进 0.25），拖动实时保存并保持焦点与 DOM 节点不销毁，支持放大到超过旧 3× 上限
+    assert.deepEqual(
+      await mjs("(() => { const s = document.getElementById('dps-scale'); return [s.type, s.min, s.max, s.step, s.value, document.getElementById('dps-scale-value').textContent]; })()"),
+      ['range', '1', '8', '0.25', '3', '3× · 216 × 168'],
+      '大小滑块范围与初始读数正确',
+    );
+    await mjs("(() => { const s = document.getElementById('dps-scale'); window.__scaleNode = s; s.focus(); s.value = '4.5'; s.dispatchEvent(new Event('input', { bubbles: true })); s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+    assert.equal(await mjs("document.getElementById('dps-scale-value').textContent"), '4.5× · 324 × 252', '滑块读数实时更新');
+    await until(() => JSON.parse(fs.readFileSync(path.join(root, 'data', 'prefs.json'), 'utf8')).deskPetScale === 4.5, '滑块小数倍率写入 prefs.json');
+    await until(() => { const b = pet.getBounds(); return b.width === 348 && b.height === 282; }, '窗口宽高随滑块实时放大到 4.5×');
+    assert.equal(await mjs("document.getElementById('dps-scale') === window.__scaleNode && document.activeElement === window.__scaleNode"), true, '拖动滑块不重建 DOM、不丢焦点');
+    await mjs("window.tokenpulse.writePrefs({ deskPetScale: 3 })");
+    await until(() => { const b = pet.getBounds(); return b.width === 240 && b.height === 198; }, '恢复 3× 供后续用例');
     // 提示音开关：关掉存下来；打开时试听一下（测试里记下要放哪个，不真放）
     await mjs("window.__played = []; window.PulsePetSound.play = kind => (window.__played.push(kind), true); true");
     const pickSound = label => mjs(`(async () => { document.getElementById('dps-sound').click(); await new Promise(r => setTimeout(r, 50));
@@ -625,7 +664,12 @@ app.whenReady().then(async () => {
     pet.webContents.send('desk-pet-state', { pet: custom, scale: 3, theme: 'light', fidget: false, badge: true, sound: false, quota: 12, mood: 'tight', account: '', mode: 'idle', tasks: 0, waiting: 0, mini: null });
     await until(() => js("document.getElementById('dp-stage').dataset.image === 'idle'"), '紧张时平时照常待着');
     await until(() => js("document.getElementById('dp-stage').dataset.image === 'tight'"), '隔一阵紧张一下', 5000);
+    // 动图 tight：解码后由动作图画布放（<img> 收起）；状态切换不做淡入淡出，没有快照层
+    await until(() => js("document.getElementById('dp-stage').dataset.image === 'tight' && !document.getElementById('dp-anim').hidden && document.getElementById('dp-img').hidden && document.getElementById('dp-anim').width > 0"), '动图改用动作图画布播放', 3000);
+    assert.equal(await js("document.getElementById('dp-xfade')"), null, '不再有切换淡出快照层');
+    assert.equal(await js("getComputedStyle(document.getElementById('dp-anim')).pointerEvents"), 'none', '补帧画布不拦鼠标');
     await until(() => js("document.getElementById('dp-stage').dataset.image === 'idle'"), '两三秒后恢复平静', 5000);
+    await until(() => js("document.getElementById('dp-anim').hidden && !document.getElementById('dp-img').hidden"), '静态 idle 回到 <img>');
     deskPetMain.pushDeskPet(true);
     // 自定义宠物是 <img>：浏览器不能把图片拖走（以前按住一拖是拖出一张图片的虚影），按住拖动拖的是宠物窗口
     assert.deepEqual(await js("(() => { const i = document.getElementById('dp-img'), s = getComputedStyle(i), e = new DragEvent('dragstart', { bubbles: true, cancelable: true }); i.dispatchEvent(e); return [i.draggable, s.pointerEvents, s.webkitUserDrag, e.defaultPrevented]; })()"), [false, 'none', 'none', true]);
@@ -801,13 +845,50 @@ app.whenReady().then(async () => {
       const deskIdle = { ...idleView, desk: true, privacy: false };
       pet.webContents.send('desk-pet-state', deskIdle);
       await until(() => js("window.__petDesk.state().visible === true && document.getElementById('dp-stage').dataset.desk === 'idle'"), '开启键鼠桌面后空闲态显示极简桌面');
-      // 键鼠桌面显示时，额度/任务角标挪到左上角，不被右下角鼠标/键盘遮挡
+      // 额度/任务角标居中浮在舞台正上方留白区，零像素遮挡宠物五官、耳朵、头发与键鼠桌面，且完整留在窗口内不裁切
+      pet.webContents.send('desk-pet-state', { ...deskIdle, badge: true });
+      await until(() => js("!document.getElementById('dp-badge').hidden && document.getElementById('dp-badge').getBoundingClientRect().height > 0"), '单池额度角标可见');
       const badgeCheck = await js(`(() => {
         const sr = document.getElementById('dp-stage').getBoundingClientRect();
         const br = document.getElementById('dp-badge').getBoundingClientRect();
-        return { top: Math.round(br.top - sr.top), left: Math.round(br.left - sr.left), bottom: Math.round(br.bottom - sr.top) };
+        return {
+          top: Math.round(br.top),
+          bottom: Math.round(br.bottom),
+          stageTop: Math.round(sr.top),
+          left: Math.round(br.left),
+          right: Math.round(br.right),
+          winW: window.innerWidth,
+          width: Math.round(br.width),
+          height: Math.round(br.height),
+        };
       })()`);
-      assert.ok(badgeCheck.top <= 10 && badgeCheck.left <= 10 && badgeCheck.bottom < 45, `键鼠桌面开启时角标位于左上角不被遮挡：${JSON.stringify(badgeCheck)}`);
+      assert.ok(
+        badgeCheck.width > 0 && badgeCheck.height > 0 && badgeCheck.height <= 26 && badgeCheck.bottom <= badgeCheck.stageTop && badgeCheck.top >= 0 && badgeCheck.left >= 0 && badgeCheck.right <= badgeCheck.winW,
+        `额度标签应位于舞台上方留白区且不裁切：${JSON.stringify(badgeCheck)}`,
+      );
+      // 双池 + 任务数角标在 240px 窗口宽下同样单行居中不越界、零遮挡
+      pet.webContents.send('desk-pet-state', {
+        ...deskIdle,
+        badge: true,
+        tasks: 1,
+        subagents: 2,
+        pools: [
+          { id: 'pool:gemini', label: 'Gemini', quota: 63, mood: 'ok' },
+          { id: 'pool:3p', label: 'Claude / GPT', quota: 100, mood: 'ok' },
+        ],
+      });
+      await until(() => js("!document.getElementById('dp-badge').hidden && document.getElementById('dp-badge').classList.contains('multi') && document.getElementById('dp-badge').classList.contains('has-tasks')"), '双池带任务角标就绪');
+      const multiCheck = await js(`(() => {
+        const sr = document.getElementById('dp-stage').getBoundingClientRect();
+        const br = document.getElementById('dp-badge').getBoundingClientRect();
+        return { top: Math.round(br.top), bottom: Math.round(br.bottom), stageTop: Math.round(sr.top), left: Math.round(br.left), right: Math.round(br.right), winW: window.innerWidth, width: Math.round(br.width), height: Math.round(br.height) };
+      })()`);
+      assert.ok(
+        multiCheck.width > 0 && multiCheck.height > 0 && multiCheck.height <= 26 && multiCheck.bottom <= multiCheck.stageTop && multiCheck.top >= 0 && multiCheck.left >= 0 && multiCheck.right <= multiCheck.winW,
+        `双池带任务角标应单行浮在宠物头顶上方且不裁切：${JSON.stringify(multiCheck)}`,
+      );
+      pet.webContents.send('desk-pet-state', deskIdle);
+      await until(() => js("document.getElementById('dp-badge').hidden"), '恢复隐藏角标');
       // 主题包播放随机待机动画期间：按方案 A 保留桌前键鼠、隐藏前景接管手、绝不出现悬空手；用户一打字立刻打断待机动画回到站姿
       pet.webContents.send('desk-pet-state', { ...deskIdle, fidget: true });
       await until(() => js("document.getElementById('dp-stage').dataset.action === 'idle:0' && document.getElementById('dp-stage').dataset.image === 'look.svg'"), '空闲超时播随机待机', 36000);
@@ -1031,6 +1112,7 @@ app.whenReady().then(async () => {
 
         // 4. Live2D（.model3.json）双模式 + 本地核心热加载 + 真实 WebGL 双通道合成端到端
         const fakeMoc3 = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.from([4, 0, 0, 0, 9, 8, 7, 6])]);
+        const fakeMoc3Full = Buffer.concat([fakeMoc3, Buffer.from([1])]);
         const mockCorePath = path.join(root, 'live2dcubismcore.min.js');
         // 模拟官方 Cubism Core 6：WASM 异步就绪（前 2 次 csmGetVersion 抛异常）+ renderOrders 挂在 model 而非 drawables + blendModes
         fs.writeFileSync(mockCorePath, `
@@ -1061,18 +1143,28 @@ app.whenReady().then(async () => {
                 },
               },
               Model: {
-                fromMoc: () => {
-                  const ids = ['ParamAngleX', 'ParamAngleY', 'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath', 'CatParamLeftHandDown', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown'];
-                  const values = new Float32Array([0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
-                  const mins = new Float32Array([-30, -30, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0]);
-                  const maxs = new Float32Array([30, 30, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1]);
-                  const defs = new Float32Array(values);
+                fromMoc: (moc) => {
+                  const isFull = moc && moc.bytes === ${fakeMoc3Full.length};
+                  const ids = ['ParamAngleX', 'ParamAngleY', 'ParamEyeBallX', 'ParamEyeBallY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath', 'CatParamLeftHandDown', 'CatParamRightHandDown', 'ParamMouseX', 'ParamMouseY', 'ParamMouseLeftDown', 'ParamDeskMode', 'ParamWorkMode', 'ParamArmLShoulder', 'ParamArmLElbow'];
+                  const values = [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                  const mins = [-30, -30, -1, -1, 0, 0, 0, 0, 0, -30, -30, 0, 0, 0, -90, -90];
+                  const maxs = [30, 30, 1, 1, 1, 1, 1, 1, 1, 30, 30, 1, 1, 2, 90, 90];
+                  if (isFull) {
+                    ids.push('ParamActPose', 'ParamActCycle', 'ParamActPhase');
+                    values.push(0, 0, 0);
+                    mins.push(0, 0, 0);
+                    maxs.push(12, 1, 1);
+                  }
+                  const valsArr = new Float32Array(values);
+                  const minsArr = new Float32Array(mins);
+                  const maxsArr = new Float32Array(maxs);
+                  const defsArr = new Float32Array(valsArr);
                   const quad = (x0, y0, x1, y1) => new Float32Array([x0, y0, x1, y0, x1, y1, x0, y1]);
                   const uv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
                   const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
                   const m = {
                     canvasinfo: { CanvasWidth: 500, CanvasHeight: 500, CanvasOriginX: 250, CanvasOriginY: 250, PixelsPerUnit: 250 },
-                    parameters: { count: ids.length, ids, values, minimumValues: mins, maximumValues: maxs, defaultValues: defs },
+                    parameters: { count: ids.length, ids, values: valsArr, minimumValues: minsArr, maximumValues: maxsArr, defaultValues: defsArr },
                     parts: { count: 2, ids: ['PartBody', 'PartArmL'], parentIndices: new Int32Array([-1, 0]), opacities: new Float32Array([1, 1]) },
                     renderOrders: new Int32Array([0, 1, 2]),
                     drawables: {
@@ -1094,7 +1186,7 @@ app.whenReady().then(async () => {
                       indices: [idx, idx, idx],
                       resetDynamicFlags() {},
                     },
-                    update() { window.__lastL2dParams = Object.fromEntries(ids.map((k, i) => [k, Number(values[i].toFixed(3))])); },
+                    update() { window.__lastL2dParams = Object.fromEntries(ids.map((k, i) => [k, Number(valsArr[i].toFixed(3))])); },
                     release() {},
                   };
                   return m;
@@ -1155,6 +1247,276 @@ app.whenReady().then(async () => {
         pet.webContents.send('desk-pet-input', { type: 'key', key: 'F', row: 1, col: 3, hand: 'left' });
         await until(() => js("window.__petDesk.state().live2d?.active === true && window.__petDesk.state().image === 'live2d'"), 'AI 干活期间打字立即切入 Live2D 键鼠互动');
 
+        // 双姿态全身 Live2D（idleDeskMs 自动收起键盘 + 2-Bone IK 逐键驱动 + 多任务 ParamWorkMode=2 + 绕圈眩晕）
+        const l2dFullDir = path.join(root, 'l2d-ui-full-ik');
+        fs.mkdirSync(l2dFullDir, { recursive: true });
+        fs.writeFileSync(path.join(l2dFullDir, 'full.moc3'), fakeMoc3Full);
+        fs.writeFileSync(path.join(l2dFullDir, 'tex.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dFullDir, 'angry.exp3.json'), JSON.stringify({ Type: 'Live2D Expression', Parameters: [] }));
+        fs.writeFileSync(path.join(l2dFullDir, 'full.model3.json'), JSON.stringify({
+          Version: 3,
+          FileReferences: {
+            Moc: 'full.moc3',
+            Textures: ['tex.png'],
+            Expressions: [{ Name: 'Angry', File: 'angry.exp3.json' }],
+          },
+        }));
+        fs.mkdirSync(path.join(l2dFullDir, 'clips'), { recursive: true });
+        // 791 B 真实 6 帧 16×16 VP9+Alpha (yuva420p) WebM 测试片段，用于端到端验证 CSP media-src、WebGL texImage2D(video) 与贴边隔离
+        const tinyAlphaWebm = Buffer.from(
+          'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwH/////////EU2bdKtNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHNTbuMU6uEElTDZ1OsggEe7AEAAAAAAABoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmpyrXsYMPQkBNgI1MYXZmNjIuMTIuMTAyV0GNTGF2ZjYyLjEyLjEwMhZUrmvMrgEAAAAAAABD14EBc8WIoyQYPioYYnCcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QE95DV4JSwgRC6gRCagQJTwIEBVbCEVbmBARJUw2fcc3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2Mi4xMi4xMDJzc7ZjwItjxYijJBg+KhhicGfIpUWjh0VOQ09ERVJEh5hMYXZjNjIuMjguMTAyIGxpYnZweC12cDkfQ7Z1QWLngQCg3qGwgQAAAIJJg0IAAPAA9gA4JBwYXgAAICAAWDr/+AB///+Rr3//8uNK///uVr3HkpMAdaGppqfugQGlooJJg0IAAPAA9gA4JBwYXgAAICAAV0f///CHH///84mnFwCgsaGTgQBTAIYAQJKcAFGAAAMgAABCQHWhlqaU7oEBpY+GAECSnABRgAADIAAAQkD7ga2gsaGTgQCnAIYAQJKcAFBgAAMgAABCQHWhlqaU7oEBpY+GAECSnABQYAADIAAAQkD7gaygsaGTgQD6AIYAQJKcAFGAAAMgAABCQHWhlqaU7oEBpY+GAECSnABRgAADIAAAQkD7ga2gsaGTgQFNAIYAQJKcAE8AAAMgAABCQHWhlqaU7oEBpY+GAECSnABPAAADIAAAQkD7ga2gsaGTgQGhAIYAQJKcAFGAAAMgAABCQHWhlqaU7oEBpY+GAECSnABRgAADIAAAQkD7gaw=',
+          'base64',
+        );
+        fs.writeFileSync(path.join(l2dFullDir, 'clips', 'celebrate.webm'), tinyAlphaWebm);
+        fs.writeFileSync(path.join(l2dFullDir, 'clips', 'restock.webm'), tinyAlphaWebm);
+        fs.mkdirSync(path.join(l2dFullDir, 'clips', 'transitions'), { recursive: true });
+        fs.writeFileSync(path.join(l2dFullDir, 'clips', 'transitions', 'celebrate__to__restock.webm'), tinyAlphaWebm);
+        fs.writeFileSync(path.join(l2dFullDir, 'pet.json'), JSON.stringify({
+          name: 'DualPoseLive2D',
+          kind: 'live2d',
+          live2d: {
+            model: 'full.model3.json',
+            mode: 'full',
+            hideDesk: false,
+            idleDeskMs: 650,
+            deskScale: 1.56,
+            deskOffsetY: 128,
+            frontParts: ['PartArm*'],
+            armIk: {
+              left: { shoulder: [100, 118], elbow: [58, 158], tip: [88, 194], bend: -1 },
+            },
+            expressions: { dizzy: 'Angry' },
+            actionClips: {
+              celebrate: { file: 'clips/celebrate.webm', durationMs: 1200, stillMs: 250 },
+              restock: { file: 'clips/restock.webm', durationMs: 1200, stillMs: 250 },
+            },
+            actionTransitions: {
+              'celebrate->restock': { file: 'clips/transitions/celebrate__to__restock.webm', durationMs: 700, stillMs: 350 },
+            },
+          },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [l2dFullDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 3"), '导入双姿态 IK Live2D 宠物');
+        const fullIkId = await mjs("Array.from(document.querySelectorAll('.dps-choice[data-kind^=pet-]')).map(n => n.dataset.kind).find(id => id !== '" + soloId + "' && id !== '" + hybId + "')");
+        await delay(720);
+        const fullView = { pet: fullIkId, scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 80, mood: 'ok', account: '', mode: 'idle', phase: null, tasks: 0, waiting: 0, asking: 0, mini: null, desk: true, privacy: false };
+        pet.webContents.send('desk-pet-state', fullView);
+        await until(() => js("window.__petDesk.state().visible === false && window.__lastL2dParams?.ParamDeskMode === 0"), '无键鼠输入时自动收起桌面进入常态全身站姿', 2500);
+        pet.webContents.send('desk-pet-input', { type: 'key', key: 'Q', row: 0, col: 8, hand: 'left' });
+        await until(() => js("window.__petDesk.state().visible === true && window.__lastL2dParams?.ParamDeskMode === 1 && (Math.abs(window.__lastL2dParams?.ParamArmLShoulder || 0) + Math.abs(window.__lastL2dParams?.ParamArmLElbow || 0)) > 20"), '敲击 Q 键立即浮现键鼠并驱动刚性 2-Bone IK 转角');
+        await until(() => js("window.__petDesk.state().visible === false && window.__lastL2dParams?.ParamDeskMode === 0"), '停手超过 idleDeskMs 后自动收起键盘恢复全身站姿', 2500);
+        pet.webContents.send('desk-pet-state', { ...fullView, mode: 'work', phase: 'tool', tasks: 2, subagents: 1 });
+        await until(() => js("window.__lastL2dParams?.ParamWorkMode === 2"), '多任务/子代理并发驱动 ParamWorkMode=2');
+        pet.webContents.send('desk-pet-state', fullView);
+        await until(() => js("document.getElementById('dp-stage').dataset.state === 'idle'"), '切回空闲测绕圈眩晕');
+        for (let step = 0; step <= 20; step++) {
+          const ang = (step / 20) * Math.PI * 4.4;
+          pet.webContents.send('desk-pet-cursor', { x: Math.round(Math.cos(ang) * 80), y: Math.round(Math.sin(ang) * 80) });
+          await delay(18);
+        }
+        await until(() => js("document.getElementById('dp-stage').dataset.action === 'dizzy'"), 'Live2D 宠物支持鼠标绕圈眩晕');
+
+        // Live2D actionClips & actionTransitions：桌面居中触发 celebrate 中途切 restock 走直达过渡桥并保持 Live2D 舞台零闪切
+        assert.deepEqual(
+          await js("window.__petDesk.state().live2d?.actionClips?.slice().sort()"),
+          ['celebrate', 'restock'],
+          'Live2D 挂载 celebrate / restock 动作片段列表',
+        );
+        assert.deepEqual(
+          await js("window.__petDesk.state().live2d?.actionTransitions?.slice().sort()"),
+          ['celebrate->restock'],
+          'Live2D 挂载 celebrate->restock 直达过渡片段列表',
+        );
+        pet.webContents.send('desk-pet-event', { type: 'celebrate' });
+        await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'celebrate' && window.__petDesk.state().live2d?.activeClip?.ready === true && window.__petDesk.state().image === 'live2d'"), 'celebrate 事件激活真实 VP9+Alpha WebM 片段且无需切离 Live2D 画布', 3500);
+        await delay(220);
+        pet.webContents.send('desk-pet-event', { type: 'restock', from: 20 });
+        await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'tr:celebrate->restock' && window.__petDesk.state().live2d?.activeClip?.directTransition === true && window.__petDesk.state().live2d?.activeClip?.windDown === false"), 'celebrate 播中触发 restock 直接切入 celebrate->restock 过渡桥而非退回待机', 3500);
+        await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'restock' && window.__petDesk.state().live2d?.activeClip?.seekStartMs === 250"), '过渡桥播完无缝接续 restock 峰值恢复段（seekStartMs=250）', 3500);
+        await until(() => js("!document.getElementById('dp-stage').dataset.action && window.__petDesk.state().live2d?.activeClip === null"), 'restock 片段播完自动归还 Live2D 常态待机', 3500);
+
+        // 桌前打字期间触发 celebrate → 先退桌再播片段；片段中段被拎起（fly → landed）立刻中断片段交回 Live2D
+        pet.webContents.send('desk-pet-input', { type: 'key', key: 'A', row: 1, col: 0, hand: 'left' });
+        await until(() => js("window.__petDesk.state().visible === true && window.__lastL2dParams?.ParamDeskMode === 1"), '打字进入桌前近景以测试退桌切片段');
+        pet.webContents.send('desk-pet-event', { type: 'celebrate' });
+        await until(() => js("window.__petDesk.state().visible === false && window.__petDesk.state().live2d?.activeClip?.action === 'celebrate' && window.__petDesk.state().live2d?.activeClip?.ready === true"), '桌前打字期间触发 celebrate 平滑退桌并切入 VP9+Alpha 片段', 3500);
+        pet.webContents.send('desk-pet-event', { type: 'fly' });
+        await until(() => js("document.getElementById('dp-stage').dataset.action === 'drag' && window.__petDesk.state().live2d?.activeClip === null"), '片段播放中被拎起立即暂停视频并切回 Live2D 拎起态', 2500);
+        pet.webContents.send('desk-pet-event', { type: 'landed' });
+        await until(() => js("!document.getElementById('dp-stage').dataset.action && window.__petDesk.state().live2d?.activeClip === null"), '落地结束干净回到 Live2D 待机', 2500);
+
+        // Live2D 原生贴边：左贴边不 CSS 镜像 (no scaleX(-1))、向屏内注视、悬停探头不切站姿 wave、状态胶囊水平 0° 不裁边；1x 顶/底贴边在 240×86 视口内清晰可见
+        deskPetMain.setDeskPetMini(true, 'left');
+        pet.webContents.send('desk-pet-state', { ...fullView, badge: true, mini: petModel.miniPose('left') });
+        await until(() => js("document.body.dataset.edge === 'left' && document.getElementById('dp-stage').dataset.mini === 'tuck' && window.__lastL2dParams?.ParamActPose === 11"), 'Live2D 左贴边进入原生探头姿态 11');
+        // 贴边期间触发 celebrate 绝不劫持原生门框探头
+        pet.webContents.send('desk-pet-event', { type: 'celebrate' });
+        await delay(180);
+        assert.equal(await js("window.__petDesk.state().live2d?.activeClip"), null, '贴边极简模式下 celebrate 不启用居中全身片段，保护贴边校准');
+        await until(() => js("!document.getElementById('dp-stage').dataset.action && document.getElementById('dp-stage').dataset.mini === 'tuck'"), '贴边 celebrate 提示结束回到左半藏', 5500);
+        await delay(450);
+        const l2dLeftM = await matrix();
+        assert.ok(l2dLeftM.a > 0, `Live2D 原生左贴边绝不镜像翻转（m.a > 0），实得 ${JSON.stringify(l2dLeftM)}`);
+        assert.equal(await angle(), 18, 'Live2D 原生左贴边正向顺时针轻倾 +18°');
+        assert.ok(await js("(window.__lastL2dParams?.ParamAngleX || 0) > 5 && (window.__lastL2dParams?.ParamEyeBallX || 0) > 0.2"), 'Live2D 左贴边向屏内（右）注视');
+        const l2dLeftBadge = await badgeMetrics();
+        assert.ok(!l2dLeftBadge.hidden && l2dLeftBadge.inBody && l2dLeftBadge.a === 1 && l2dLeftBadge.b === 0, `Live2D 左贴边状态胶囊水平 0°：${JSON.stringify(l2dLeftBadge)}`);
+        assert.ok(l2dLeftBadge.left >= 3 && l2dLeftBadge.right <= l2dLeftBadge.w - 3 && l2dLeftBadge.top >= 1 && l2dLeftBadge.bottom <= l2dLeftBadge.h - 1, `Live2D 左贴边状态胶囊不裁边：${JSON.stringify(l2dLeftBadge)}`);
+        const l2dLeftExt = await extent();
+        const l2dSpot = await hoverIn(l2dLeftExt);
+        assert.ok(l2dSpot, 'Live2D 左贴边探出的身体能正常悬停');
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), 'Live2D 左贴边悬停触发 peek');
+        await delay(420);
+        assert.equal(await angle(), 10, 'Live2D 左贴边悬停探头轻倾 +10°');
+        assert.notEqual(await js("document.getElementById('dp-stage').dataset.action"), 'wave', 'Live2D 左贴边悬停不切回站姿 wave');
+        assert.equal(await hover(236, 2), false, '移开鼠标取消悬停');
+        await until(() => js("document.getElementById('dp-stage').dataset.mini === 'tuck'"), 'Live2D 左贴边移开缩回 tuck');
+
+        // Live2D 原生右贴边：同样不 CSS 镜像（m.a > 0）、反向轻倾 -18°、使用独立 pose=12 且向左注视
+        deskPetMain.setDeskPetMini(true, 'right');
+        pet.webContents.send('desk-pet-state', { ...fullView, badge: true, mini: petModel.miniPose('right') });
+        await until(() => js("document.body.dataset.edge === 'right' && document.getElementById('dp-stage').dataset.mini === 'tuck' && window.__lastL2dParams?.ParamActPose === 12"), 'Live2D 右贴边进入原生不镜像探头姿态 12');
+        await delay(420);
+        const l2dRightM = await matrix();
+        assert.ok(l2dRightM.a > 0, `Live2D 原生右贴边绝不镜像翻转（m.a > 0），实得 ${JSON.stringify(l2dRightM)}`);
+        assert.equal(await angle(), -18, 'Live2D 原生右贴边逆时针轻倾 -18°');
+        assert.ok(await js("(window.__lastL2dParams?.ParamAngleX || 0) < -5 && (window.__lastL2dParams?.ParamEyeBallX || 0) < -0.2"), 'Live2D 右贴边向屏内（左）注视');
+        const l2dRightBadge = await badgeMetrics();
+        assert.ok(!l2dRightBadge.hidden && l2dRightBadge.inBody && l2dRightBadge.a === 1 && l2dRightBadge.b === 0, `Live2D 右贴边状态胶囊水平 0°：${JSON.stringify(l2dRightBadge)}`);
+        assert.ok(l2dRightBadge.left >= 3 && l2dRightBadge.right <= l2dRightBadge.w - 3 && l2dRightBadge.top >= 1 && l2dRightBadge.bottom <= l2dRightBadge.h - 1, `Live2D 右贴边状态胶囊不裁边：${JSON.stringify(l2dRightBadge)}`);
+
+        // 1×（240×86）顶边与底边贴边：角色像素必须在视口内可见（>0 像素）且状态胶囊水平不裁边
+        await mjs("window.tokenpulse.writePrefs({ deskPetScale: 1 })");
+        await until(() => { const b = pet.getBounds(); return b.width === 240 && b.height === 86; }, '切换到 1× 窗口 240×86');
+        const countPetPixels = async () => {
+          await js("document.getElementById('dp-hint').style.visibility = 'hidden'; document.getElementById('dp-badge').style.visibility = 'hidden'");
+          const image = await pet.webContents.capturePage(), { width, height } = image.getSize(), bits = image.toBitmap();
+          await js("document.getElementById('dp-hint').style.visibility = ''; document.getElementById('dp-badge').style.visibility = ''");
+          let count = 0;
+          for (let i = 3; i < bits.length; i += 4) if (bits[i] > 40) count++;
+          return count;
+        };
+        for (const edge of ['top', 'bottom']) {
+          deskPetMain.setDeskPetMini(true, edge);
+          pet.webContents.send('desk-pet-state', { ...fullView, scale: 1, badge: true, mini: petModel.miniPose(edge) });
+          await until(() => js(`document.body.dataset.edge === '${edge}' && document.getElementById('dp-stage').dataset.mini === 'tuck'`), `1× Live2D 贴 ${edge} 边`);
+          await delay(380);
+          const visPx = await countPetPixels();
+          assert.ok(visPx > 100, `1× 240×86 贴 ${edge} 边角色必须在窗口内清晰可见（实得 ${visPx} 像素）`);
+          const bm1x = await badgeMetrics();
+          assert.ok(!bm1x.hidden && bm1x.inBody && bm1x.a === 1 && bm1x.b === 0, `1× 贴 ${edge} 边胶囊水平 0°：${JSON.stringify(bm1x)}`);
+          assert.ok(bm1x.left >= 2 && bm1x.right <= 238 && bm1x.top >= 1 && bm1x.bottom <= 85, `1× 贴 ${edge} 边胶囊完全收在 240×86 内：${JSON.stringify(bm1x)}`);
+        }
+        deskPetMain.setDeskPetMini(false);
+        await until(() => js("!document.body.classList.contains('mini')"), '退出 Live2D 极简模式');
+        await mjs("window.tokenpulse.writePrefs({ deskPetScale: 2 })");
+        await until(() => { const b = pet.getBounds(); return b.width === 240 && b.height === 142; }, '恢复 2× 窗口');
+
+        // 左右屏边完整工作态（work1/work2/think/workError/workWait + 悬空电脑常驻互动 + 零裁边零镜像 + 退回空闲还原门框探头）
+        const l2dSideWorkDir = path.join(root, 'l2d-ui-side-work');
+        fs.mkdirSync(path.join(l2dSideWorkDir, 'clips', 'transitions'), { recursive: true });
+        fs.mkdirSync(path.join(l2dSideWorkDir, 'assets'), { recursive: true });
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'full.moc3'), fakeMoc3Full);
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'tex.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'assets', 'work_laptop_overlay.png'), tinyPng);
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'full.model3.json'), JSON.stringify({
+          Version: 3,
+          FileReferences: { Moc: 'full.moc3', Textures: ['tex.png'] },
+        }));
+        for (const clipName of ['work1', 'work2', 'think', 'workIn', 'workOut', 'workToThink', 'thinkToWork', 'workError', 'workWait', 'headPat']) {
+          fs.writeFileSync(path.join(l2dSideWorkDir, 'clips', `${clipName}.webm`), tinyAlphaWebm);
+        }
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'clips', 'transitions', 'work1__to__headPat.webm'), tinyAlphaWebm);
+        fs.writeFileSync(path.join(l2dSideWorkDir, 'pet.json'), JSON.stringify({
+          name: 'SideWorkLive2D',
+          kind: 'live2d',
+          live2d: {
+            model: 'full.model3.json',
+            mode: 'full',
+            workLaptopOverlay: 'assets/work_laptop_overlay.png',
+            actionClips: {
+              work1: { file: 'clips/work1.webm', durationMs: 1200, stillMs: 400, loop: true, bottomShow: 0.587 },
+              work2: { file: 'clips/work2.webm', durationMs: 1200, stillMs: 400, loop: true, bottomShow: 0.587 },
+              think: { file: 'clips/think.webm', durationMs: 1200, stillMs: 400, loop: true, bottomShow: 0.587 },
+              workIn: { file: 'clips/workIn.webm', durationMs: 320, stillMs: 160, bottomShow: 0.587 },
+              workOut: { file: 'clips/workOut.webm', durationMs: 320, stillMs: 160, bottomShow: 0.587 },
+              workToThink: { file: 'clips/workToThink.webm', durationMs: 260, stillMs: 130, bottomShow: 0.587 },
+              thinkToWork: { file: 'clips/thinkToWork.webm', durationMs: 260, stillMs: 130, bottomShow: 0.587 },
+              workError: { file: 'clips/workError.webm', durationMs: 550, stillMs: 220, bottomShow: 0.587 },
+              workWait: { file: 'clips/workWait.webm', durationMs: 550, stillMs: 220, bottomShow: 0.587 },
+              headPat: { file: 'clips/headPat.webm', durationMs: 700, stillMs: 240 },
+            },
+            actionTransitions: {
+              'work1->headPat': {
+                file: 'clips/transitions/work1__to__headPat.webm',
+                durationMs: 360,
+                stillMs: 0,
+                endsAt: 'peak',
+                keepsWorkLaptop: true,
+                bottomShow: 0.587,
+              },
+            },
+          },
+        }));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [l2dSideWorkDir] });
+        await mjs("document.getElementById('dps-import').click()");
+        await until(() => mjs("document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === 4"), '导入左右边工作态测试 Live2D 宠物');
+        const sideWorkId = await mjs("Array.from(document.querySelectorAll('.dps-choice[data-kind^=pet-]')).map(n => n.dataset.kind).find(id => id !== '" + soloId + "' && id !== '" + hybId + "' && id !== '" + fullIkId + "')");
+        await delay(420);
+        const sideBase = { ...fullView, pet: sideWorkId, badge: true };
+        const stageBounds = () => js("(() => { const r = document.getElementById('dp-stage').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: window.innerWidth, h: window.innerHeight }; })()");
+        for (const edge of ['left', 'right']) {
+          const idlePose = edge === 'left' ? 11 : 12;
+          deskPetMain.setDeskPetMini(true, edge);
+          await until(() => js("document.body.classList.contains('mini')"), `进入贴${edge}边极简模式`, 2500);
+          await delay(650);
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'idle', phase: null, tasks: 0, subagents: 0, mini: petModel.miniPose(edge) });
+          await until(() => js(`document.body.dataset.edge === '${edge}' && document.getElementById('dp-stage').dataset.sideWork === '' && window.__lastL2dParams?.ParamActPose === ${idlePose} && window.__petDesk.state().live2d?.activeClip === null`), `贴${edge}边空闲保持原生探头 ${idlePose}`, 3500);
+
+          // 进入工作态：完整展开 0° 不镜像舞台 + work1 循环 + 零裁边 + 胶囊居上不压画面
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'work', phase: 'tool', tasks: 1, subagents: 0, mini: petModel.miniPose(edge) });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'work1' && window.__petDesk.state().live2d?.sideWorkLayoutActive === true && document.getElementById('dp-stage').dataset.sideWork === '1'"), `贴${edge}边工作态自动展开并播 work1`, 4000);
+          await delay(360);
+          const swMat = await matrix();
+          assert.equal(swMat.a, 1, `贴${edge}边工作态不镜像不缩放（m.a=1），实得 ${JSON.stringify(swMat)}`);
+          assert.equal(await angle(), 0, `贴${edge}边工作态 0° 正立不歪斜`);
+          const swRect = await stageBounds();
+          assert.ok(swRect.left >= -0.5 && swRect.right <= swRect.w + 0.5 && swRect.top >= -0.5 && swRect.bottom <= swRect.h + 0.5, `贴${edge}边工作态 72×56 完整舞台（含右侧悬空电脑）100% 落在窗口内零裁边：${JSON.stringify(swRect)}`);
+          const swBadge = await badgeMetrics();
+          assert.ok(!swBadge.hidden && swBadge.inBody && swBadge.a === 1 && swBadge.b === 0, `贴${edge}边工作态胶囊 0° 水平可见：${JSON.stringify(swBadge)}`);
+          assert.ok(swBadge.left >= 3 && swBadge.right <= swBadge.w - 3 && swBadge.top >= 1 && swBadge.bottom <= swBadge.h - 1 && swBadge.bottom <= swRect.top + 2, `贴${edge}边工作态胶囊稳居舞台上方零遮挡零裁边：badge=${JSON.stringify(swBadge)} stage=${JSON.stringify(swRect)}`);
+
+          // 多任务 work2 与思考 think
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'work', phase: 'tool', tasks: 2, subagents: 1, mini: petModel.miniPose(edge) });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'work2' && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边多任务切入 work2`, 3000);
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'work', phase: 'thinking', tasks: 1, subagents: 0, mini: petModel.miniPose(edge) });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'think' && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边思考态切入 think`, 3000);
+
+          // 出错红叉牌 workError 与等待确认黄问号牌 workWait
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'work', phase: 'tool', tasks: 1, subagents: 0, mini: petModel.miniPose(edge) });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'work1'"), `贴${edge}边回到 work1 测告警举牌`, 3000);
+          pet.webContents.send('desk-pet-event', { type: 'alert', kind: 'error' });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'workError' && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边出错告警举红叉牌 workError`, 3000);
+          pet.webContents.send('desk-pet-event', { type: 'alert', kind: 'waiting' });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'workWait' && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边等待确认举黄问号牌 workWait`, 3000);
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'work1'"), `贴${edge}边 workWait 结束自动恢复 work1`, 3500);
+
+          // 工作态点击头顶摸摸头热区：走 work1->headPat 直达过渡 + 前景悬空笔电常驻，播完直接回 work1
+          const clickPt = await js("(() => { const r = document.getElementById('dp-stage').getBoundingClientRect(); return { x: Math.round(r.left + 36 * 2), y: Math.round(r.top + 8 * 2) }; })()");
+          pet.webContents.sendInputEvent({ type: 'mouseDown', x: clickPt.x, y: clickPt.y, button: 'left', clickCount: 1 });
+          pet.webContents.sendInputEvent({ type: 'mouseUp', x: clickPt.x, y: clickPt.y, button: 'left', clickCount: 1 });
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'tr:work1->headPat' && window.__petDesk.state().live2d?.workLaptopActive === true && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边工作态点击头顶触发 work1->headPat 过渡桥`, 3000);
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'headPat' && window.__petDesk.state().live2d?.activeClip?.workLaptopOverlay === true && window.__petDesk.state().live2d?.sideWorkLayoutActive === true"), `贴${edge}边 headPat 恢复段期间持续叠放前景悬空笔电且零裁边`, 3500);
+          await until(() => js("window.__petDesk.state().live2d?.activeClip?.action === 'work1' && window.__petDesk.state().live2d?.activeClip?.workLaptopOverlay === false"), `贴${edge}边摸头结束后无缝回到 work1 且关闭前景笔电叠图`, 3500);
+
+          // 切回空闲：播完 workOut 自动缩回原生门框探头
+          pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'idle', phase: null, tasks: 0, subagents: 0, mini: petModel.miniPose(edge) });
+          await until(() => js(`window.__petDesk.state().live2d?.activeClip === null && window.__petDesk.state().live2d?.sideWorkLayoutActive === false && document.getElementById('dp-stage').dataset.sideWork === '' && window.__lastL2dParams?.ParamActPose === ${idlePose}`), `贴${edge}边退出工作态后播完 workOut 自动归还原生门框探头 ${idlePose}`, 4000);
+        }
+        deskPetMain.setDeskPetMini(false);
+        await until(() => js("!document.body.classList.contains('mini')"), '退出左右边工作态极简模式');
+
         // 切回裸 Live2D 后在设置页移除核心 → 立即回落 missing-core
         await mjs(`document.querySelector('.dps-choice[data-kind="${soloId}"] .dps-pick').click()`);
         await until(() => js("window.__petDesk.state().live2d?.status === 'ready'"), '切回独立 Live2D');
@@ -1162,10 +1524,10 @@ app.whenReady().then(async () => {
         await until(() => mjs("!document.getElementById('dps-remove-live2d-core')"), '设置页移除 Live2D 核心');
         await until(() => js("window.__petDesk.state().live2d?.status === 'missing-core'"), '移除核心后桌宠立即回落 missing-core');
 
-        for (let k = 0; k < 2; k++) {
+        for (let k = 0; k < 4; k++) {
           await mjs("document.querySelector('.dps-remove').click()");
           await mjs("document.querySelector('.dps-remove').click()");
-          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${1 - k}`), '清理 Live2D 测试宠物');
+          await until(() => mjs(`document.querySelectorAll('.dps-choice[data-kind^=pet-]').length === ${3 - k}`), '清理 Live2D 测试宠物');
         }
         await until(() => js("document.getElementById('dp-stage').dataset.pet === 'squirrel' && !document.getElementById('dp-canvas').hidden"), '清理 Live2D 后回到松鼠');
         console.log('PASS desk pet UI: Live2D supports standalone & hybrid desk/full modes, live core import/removal, WebGL clipping masks, BongoCat auto-hideDesk, and frontParts two-pass compositing');
@@ -1173,6 +1535,8 @@ app.whenReady().then(async () => {
       console.log('PASS desk pet UI: legacy custom image pets suppress fallback paws, while layered pet.json desk packs switch body, custom hands, work-mode typing, poke isolation and privacy art');
     }
     // 内置宠物（松鼠）开启键鼠桌面时：站姿接管双手（hands=true），双击戳一下（poke）期间保留键鼠但自动隐去前景手，结束后恢复接管
+    deskPetMain.deskPetInjectInput({ type: 'mousedelta', dx: 0, dy: 0 });
+    pet.webContents.send('desk-pet-idle', 0);
     pet.webContents.send('desk-pet-state', { ...awake, desk: true, privacy: false });
     await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().hands === true"), '松鼠空闲站姿接管双手');
     await tap(); await delay(80); await tap();
@@ -1182,7 +1546,7 @@ app.whenReady().then(async () => {
 
     // 英文模式自查：桌宠提示、对话气泡（quota + tasks + Swarm 子代理行与折叠）均无中文残留
     deskPetMain.openDeskPetBubble('tasks');
-    await until(() => bubble.isVisible(), '英文模式测试打开气泡');
+    bubble = await until(() => { const w = bubbleOf(); return w && w.isVisible() ? w : null; }, '英文模式测试打开气泡');
     const waitLoad = wc => new Promise(resolve => wc.once('did-finish-load', resolve));
     await bjs("localStorage.setItem('tokenpulse-lang', 'en')");
     const bLoaded = waitLoad(bubble.webContents), pLoaded = waitLoad(pet.webContents);

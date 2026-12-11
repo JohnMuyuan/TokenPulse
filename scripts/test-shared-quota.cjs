@@ -246,3 +246,50 @@ try {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// 稳态 Token 折算：美元底池不变、仅单窗口缓存命中率骤降（单位成本 4×）时，Token 容量保持稳态而不腰斩；离群异常费用窗口不污染稳态单价
+{
+  const FIVE_MS = 5 * 3600000;
+  for (const [kind, model] of [['claude', 'claude-sonnet-5'], ['chatgpt', 'gpt-5.5'], ['grok', 'grok-4.6']]) {
+    const accountId = kind + ':steady-cache';
+    const mkCycle = (cyclesAgo, tokensPerReq, costPerReq, pctStep = 5) => {
+      const end = now - cyclesAgo * FIVE_MS;
+      const reset = new Date(end + 3600000).toISOString();
+      const s = [0, pctStep, pctStep * 2].map((pct, i) => ({
+        account: accountId,
+        plan: 'plus',
+        at: end - (2 - i) * 5 * minute,
+        five: pct,
+        fiveReset: reset,
+        week: pct,
+        weekReset: new Date(now + 4 * 86400000).toISOString(),
+      }));
+      const r = [1, 2].map(i => ({
+        ...rows[0],
+        key: `${kind}-sc-${cyclesAgo}-${i}`,
+        at: end - (2 - i) * 5 * minute - minute,
+        model,
+        input: Math.round(tokensPerReq * 0.9),
+        output: Math.round(tokensPerReq * 0.1),
+        tokens: tokensPerReq,
+        costUsd: costPerReq,
+        account: { ...rows[0].account, id: accountId },
+      }));
+      return { s, r };
+    };
+    // 前 1 个异常高费用离群窗口（$150/窗，$3.75/M）+ 4 个常规高缓存窗口（$10/窗，$0.25/M -> 40M/窗）+ 最新 1 个低缓存窗口（$10/窗，$1.00/M -> 原始 10M/窗）
+    const parts = [
+      mkCycle(5, 2_000_000, 7.5),   // 10% -> $150 离群窗
+      mkCycle(4, 2_000_000, 0.5),   // 10% -> $10 / 40M ($0.25/M)
+      mkCycle(3, 2_000_000, 0.5),   // 10% -> $10 / 40M ($0.25/M)
+      mkCycle(2, 2_000_000, 0.5),   // 10% -> $10 / 40M ($0.25/M)
+      mkCycle(1, 2_000_000, 0.5),   // 10% -> $10 / 40M ($0.25/M)
+      mkCycle(0, 500_000, 0.5),     // 10% -> $10 / 10M ($1.00/M 低缓存)
+    ];
+    const cap = cleanCapacity(kind, parts.flatMap(p => p.s), parts.flatMap(p => p.r), [], 'five', now);
+    assert.ok(Math.abs(cap.current.costUsd - 10) < 0.5, `${kind} 美元底池稳在 ~$10（实际 $${cap.current.costUsd}）`);
+    assert.equal(Math.round(cap.history.points.at(-1).capacityTokens), 10_000_000, `${kind} 趋势仍保留单窗口原始观测值 10M`);
+    assert.ok(cap.current.tokens >= 35_000_000 && cap.current.tokens <= 45_000_000, `${kind} 低缓存单窗不再把稳态 Token 容量拉垮到 10M–20M（实际 ${Math.round(cap.current.tokens)}）`);
+  }
+  console.log('PASS Claude, ChatGPT and Grok: steady dollar-to-token conversion resists single-window cache-rate dips and cost outliers');
+}

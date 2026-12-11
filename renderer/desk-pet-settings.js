@@ -20,8 +20,10 @@
   ];
   const S = { prefs: null, packs: [], deskPacks: [], deskPackData: {}, accounts: [], view: null, visible: false, images: {}, sounds: {}, live2dCore: { installed: false } };
   const N = {};
+  const SCALE_MIN = 1, SCALE_MAX = 8, SCALE_STEP = 0.25;
   let built = false, frameTimer = 0, statusTimer = 0, loadSeq = 0, saving = 0, lastDeskTheme = '';
   let previews = [], deskPreviews = [];
+  let scaleTimer = 0, pendingScale = null, scaleWriting = false;
 
   function build() {
     if (built) return;
@@ -185,13 +187,105 @@
     ]);
   }
 
+  function clampScale(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 2;
+    const clamped = Math.max(SCALE_MIN, Math.min(SCALE_MAX, num));
+    return Math.round(clamped / SCALE_STEP) * SCALE_STEP;
+  }
+
+  function formatScale(value) {
+    const label = Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));
+    return `${label}× · ${Math.round(Pet.W * value)} × ${Math.round(Pet.H * value)}`;
+  }
+
+  async function flushScale(revert) {
+    clearTimeout(scaleTimer);
+    scaleTimer = 0;
+    if (scaleWriting || pendingScale == null) return;
+    scaleWriting = true;
+    saving++;
+    try {
+      while (pendingScale != null) {
+        const next = pendingScale;
+        pendingScale = null;
+        if (S.prefs?.deskPetScale === next) continue;
+        const seq = ++loadSeq;
+        const nextPrefs = await api.writePrefs({ deskPetScale: next });
+        if (seq === loadSeq) S.prefs = nextPrefs;
+      }
+    } catch {
+      pendingScale = null;
+      toast(api.isDemo?.() ? '演示模式下不能更改' : '保存失败，请检查数据目录权限', { kind: 'warning' });
+      revert?.();
+    } finally {
+      saving--;
+      scaleWriting = false;
+    }
+  }
+
+  function scaleRow(current) {
+    const initial = clampScale(current);
+    const ticksId = 'dps-scale-ticks';
+    const ticks = el('datalist', { id: ticksId }, Array.from({ length: SCALE_MAX - SCALE_MIN + 1 }, (_, i) => el('option', { value: String(SCALE_MIN + i) })));
+    const slider = el('input', {
+      type: 'range',
+      id: 'dps-scale',
+      class: 'dps-scale-slider',
+      min: String(SCALE_MIN),
+      max: String(SCALE_MAX),
+      step: String(SCALE_STEP),
+      value: String(initial),
+      list: ticksId,
+      'aria-label': L('大小', 'Size'),
+    });
+    const readout = el('output', { class: 'dps-scale-value num', id: 'dps-scale-value', for: 'dps-scale', translate: 'no' });
+    const paint = value => {
+      const text = formatScale(value);
+      readout.textContent = text;
+      slider.setAttribute('aria-valuetext', text);
+    };
+    const revert = () => {
+      const saved = clampScale(S.prefs?.deskPetScale ?? initial);
+      slider.value = String(saved);
+      paint(saved);
+    };
+    slider.addEventListener('input', () => {
+      const next = clampScale(slider.value);
+      paint(next);
+      pendingScale = next;
+      if (!scaleTimer) scaleTimer = setTimeout(() => flushScale(revert), 60);
+    });
+    slider.addEventListener('change', () => {
+      const next = clampScale(slider.value);
+      paint(next);
+      pendingScale = next;
+      flushScale(revert);
+    });
+    paint(initial);
+    return el('div', { class: 'setting-block setting-flex-row' }, [
+      el('div', { class: 'setting-label-col' }, [
+        el('div', { class: 'setting-title setting-title-row' }, [el('span', { text: '大小' })]),
+        el('p', { class: 'setting-hint', text: '拖动滑块自由调节显示尺寸（1× – 8×，默认 2×）' }),
+      ]),
+      el('div', { class: 'setting-control' }, [
+        el('div', { class: 'dps-scale-row' }, [
+          el('span', { class: 'dps-scale-bound', translate: 'no', text: `${SCALE_MIN}×` }),
+          slider,
+          el('span', { class: 'dps-scale-bound', translate: 'no', text: `${SCALE_MAX}×` }),
+          readout,
+          ticks,
+        ]),
+      ]),
+    ]);
+  }
+
   function options() {
     const p = S.prefs;
     const accounts = [{ value: '', label: '跟着正在用的账号', hint: '默认。有任务在跑的工具当前登录的账号；没有任务时用最近用过的' }, ...S.accounts.map(item => ({ value: item.id, label: item.name }))];
     if (p.deskPetAccount && !S.accounts.some(item => item.id === p.deskPetAccount)) accounts.push({ value: p.deskPetAccount, label: '已选的账号（现在没有额度数据）' });
     N.options.replaceChildren(...[
-      row('dps-scale', '大小', '按像素整数倍缩放', p.deskPetScale, [
-        { value: 1, label: '小', hint: '72 × 56' }, { value: 2, label: '中', hint: '默认，144 × 112' }, { value: 3, label: '大', hint: '216 × 168' }], value => save({ deskPetScale: value })),
+      scaleRow(p.deskPetScale),
       row('dps-opacity', '不透明度', '降低存在感，气泡和提示不受影响', p.deskPetOpacity, [
         { value: 100, label: '不透明', hint: '默认' }, { value: 85, label: '85%' }, { value: 70, label: '70%' }, { value: 50, label: '50%' }], value => save({ deskPetOpacity: value })),
       row('dps-ontop', '窗口层级', '控制是否始终置顶显示', p.deskPetOnTop, [
@@ -213,7 +307,7 @@
       p.deskPetSound ? row('dps-volume', '音量', '所有提示音的播放音量', p.deskPetVolume, [
         { value: 100, label: '100%' }, { value: 70, label: '70%', hint: '默认' }, { value: 50, label: '50%' }, { value: 30, label: '30%' }], value => { play('done', value); save({ deskPetVolume: value }); }) : null,
       p.deskPetSound ? soundList() : null,
-      row('dps-badge', '自定义宠物的额度标签', '在自定义宠物右下角叠加剩余额度与任务数', p.deskPetBadge, [
+      row('dps-badge', '自定义宠物的额度标签', '在自定义宠物头顶上方显示剩余额度与任务数', p.deskPetBadge, [
         { value: true, label: '显示', hint: '默认' }, { value: false, label: '不显示' }], value => save({ deskPetBadge: value })),
       live2dCoreRow(),
     ].filter(Boolean));
@@ -542,7 +636,7 @@
     });
     return el('details', { class: 'dps-format', id: 'dps-live2d-guide' }, [
       el('summary', { text: 'Live2D 模型（.model3.json）' }),
-      el('p', { class: 'setting-hint', text: '支持两种方式导入 Live2D Cubism 4/5 模型（单文件不超过 20 MB、整包不超过 60 MB）：① 直接选择含 .model3.json 的文件夹（全状态 Live2D）；② 在 pet.json 中添加 live2d 字段，mode 设为 desk 时仅在键鼠互动时切换 Live2D、其余状态保留全身图片动画，设为 full 时全状态启用 Live2D。首次使用需在上方「Live2D 核心运行时」导入官方 live2dcubismcore.min.js（或随模型放入同一目录）。' }),
+      el('p', { class: 'setting-hint', text: '支持两种方式导入 Live2D Cubism 4/5 模型（单文件不超过 40 MB、整包不超过 250 MB）：① 直接选择含 .model3.json 的文件夹（全状态 Live2D）；② 在 pet.json 中添加 live2d 字段，mode 设为 desk 时仅在键鼠互动时切换 Live2D、其余状态保留全身图片动画，设为 full 时全状态启用 Live2D。首次使用需在上方「Live2D 核心运行时」导入官方 live2dcubismcore.min.js（或随模型放入同一目录）。' }),
       el('p', { class: 'setting-hint', text: '默认兼容标准头眼呼吸（ParamAngleX/Y/Z、ParamEyeBallX/Y、ParamEyeLOpen/ROpen、ParamBodyAngleX/Y/Z、ParamBreath）与 BongoCat 键鼠参数（CatParamLeftHandDown/RightHandDown、ParamMouseX/Y、ParamMouseLeftDown/RightDown），另支持扩展参数（ParamLeftHandX/Y、ParamRightHandX/Y、ParamMouseActive、ParamPrivacy）、.physics3.json 物理、.exp3.json 表情、.motion3.json 动作与 .pose3.json 互斥。自带键鼠的模型可设 hideDesk: true；想让双臂叠在 TokenPulse 内置键鼠前方可填 frontParts。' }),
       el('div', { class: 'dps-code-head' }, [
         el('span', { class: 'setting-hint', text: '混合模式 pet.json 示例（若省略 states 则为纯 Live2D 全态配置）：' }),
@@ -701,6 +795,7 @@
 
   function hide() {
     S.visible = false;
+    flushScale();
     clearInterval(frameTimer); clearInterval(statusTimer);
     frameTimer = statusTimer = 0;
   }

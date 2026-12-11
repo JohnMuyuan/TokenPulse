@@ -401,9 +401,15 @@ app.on('web-contents-created', (_event, wc) => {
     let activeTestEmail = 'fam-alpha@example.com';
     let mockAgyRunning = true;
     const switchedIds = [];
+    const origWcSend = wc.send.bind(wc);
+    // 屏蔽前序单账号阶段主进程实例在 api.refresh()/定时刷新时推回旧 qa-agy 状态，避免覆盖 multiMgr
+    wc.send = (channel, ...args) => {
+      if (channel === 'antigravity-quota-state') return;
+      return origWcSend(channel, ...args);
+    };
     const multiMgr = new quotaMod.AntigravityQuota({
       now: () => NOW,
-      publish: (s) => { if (!wc.isDestroyed()) wc.send('antigravity-quota-state', s); },
+      publish: (s) => { if (!wc.isDestroyed()) origWcSend('antigravity-quota-state', s); },
       localSessionFetcher: async () => {
         if (!mockAgyRunning) return null;
         const isSolo = activeTestEmail === 'work-solo@example.com';
@@ -564,6 +570,7 @@ app.on('web-contents-created', (_event, wc) => {
     assert.equal(await e("document.getElementById('page-quota').scrollWidth <= document.getElementById('page-quota').clientWidth + 1"), true);
     assert.deepEqual(cspErrors, [], '全程无 CSP 样式报错');
     multiMgr.stop();
+    wc.send = origWcSend;
     pass('antigravity UI: local-only single-account quota, top quick-switcher, preserved per-account history, usage attribution, and settings switch work in zh/en/dark/900px');
 
     console.log(`${checks}/${checks} antigravity UI checks passed`);

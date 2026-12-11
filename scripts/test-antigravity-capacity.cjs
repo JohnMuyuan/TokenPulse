@@ -594,10 +594,250 @@ try {
       try { fs.rmSync(aRoot, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
+
+  // 14. 上行体制切换/旧高占比污染防丢最新窗 + Token/费用口径一致 + 低价 Flash 单点与微小噪声防误触
+  {
+    const pt = (usedPct, fullTokens, fullCostUsd, excludedPct) => ({
+      at: now, startAt: now - H, endAt: now, resetAt: now,
+      usedPct,
+      tokens: Math.round(fullTokens * usedPct / 100),
+      costUsd: Math.round(fullCostUsd * usedPct) / 100,
+      fullTokens,
+      fullCostUsd,
+      ...(excludedPct ? { excludedPct } : {}),
+    });
+
+    // 14a. 周额度：旧两周被外部消耗压低（100% -> 938M/$510、84% -> 547M/$305），本周干净使用 3% -> 3.84B/$1614 不得被当离群点丢弃
+    const wkEst = mod.estimateAgyCapacity([
+      pt(100, 938e6, 510),
+      pt(84.1, 547e6, 305),
+      pt(3.0, 3842e6, 1614),
+    ], 'week', true);
+    assert.ok(wkEst.fullTokens >= 3400e6 && wkEst.fullTokens <= 4000e6, `本周干净 3% 窗口不被旧污染周丢弃（实际 ${wkEst.fullTokens}）`);
+    assert.ok(wkEst.fullCostUsd >= 1450 && wkEst.fullCostUsd <= 1700, `本周费用折算同步恢复到 ~$1614（实际 $${wkEst.fullCostUsd}）`);
+
+    // 14b. 5h 窗口：前 4 段旧污染低窗 + 最新 2 段干净高窗（424M/$217 与 910M/$380）不再被拉垮到 126M
+    const fiveEst = mod.estimateAgyCapacity([
+      pt(35.9, 81e6, 47),
+      pt(6.9, 112e6, 178),
+      pt(56.1, 123e6, 79),
+      pt(45.0, 153e6, 104),
+      pt(23.2, 424e6, 217),
+      pt(12.2, 910e6, 380),
+    ], 'five', true);
+    assert.ok(fiveEst.fullTokens >= 550e6, `5h 干净新窗口不被 4 段旧污染窗口钉死在 126M（实际 ${fiveEst.fullTokens}）`);
+    assert.ok(fiveEst.fullCostUsd >= 250, `5h 费用折算不再坍缩到 $110（实际 $${fiveEst.fullCostUsd}）`);
+
+    // 14c. 负向护栏 1：5 个 200M/$120 稳定窗后出现 1 个 2.1% 微小噪声窗（900M/$380），累计不足 5% 不误触体制切换
+    const noisyBlip = mod.estimateAgyCapacity([
+      pt(20, 200e6, 120),
+      pt(20, 200e6, 120),
+      pt(20, 200e6, 120),
+      pt(20, 200e6, 120),
+      pt(20, 200e6, 120),
+      pt(2.1, 900e6, 380),
+    ], 'five', true);
+    assert.ok(noisyBlip.fullTokens <= 260e6, `2.1% 单个小样本波动不误触上行切换（实际 ${noisyBlip.fullTokens}）`);
+
+    // 14d. 负向护栏 2：5 个 Argon 窗（200M/$200）后出现 1 个低价 Flash 窗（3000M/$200，费用不变），不误判成扩容
+    const flashSpike = mod.estimateAgyCapacity([
+      pt(15, 200e6, 200),
+      pt(15, 200e6, 200),
+      pt(15, 200e6, 200),
+      pt(15, 200e6, 200),
+      pt(15, 200e6, 200),
+      pt(8, 3000e6, 200),
+    ], 'five', true);
+    assert.ok(flashSpike.fullTokens <= 260e6, `单次低价 Flash Token 飙升（等值费用不变）不误触上行体制切换（实际 ${flashSpike.fullTokens}）`);
+
+    // 14e. Token/费用口径一致：最新稳健窗口费用已保留（$458 vs $235），仅因 1143/457=2.501 略超 Token 2.5x 时不得被解耦丢弃
+    const coupled = mod.estimateAgyCapacity([
+      pt(2.3, 341e6, 185, 28.6),
+      pt(3.2, 163e6, 281, 2.4),
+      pt(6.3, 251e6, 181, 36.7),
+      pt(14.9, 284e6, 208, 23.9),
+      pt(19.6, 457e6, 235, 2.0),
+      pt(9.8, 1143e6, 458, 1.2),
+    ], 'five', true);
+    assert.ok(coupled.fullTokens >= 600e6, `费用已保留的最新窗口不会因略超 2.5x 阈值而在 Token 口径被单独丢弃（实际 ${coupled.fullTokens}）`);
+    assert.ok(coupled.fullCostUsd >= 280, `费用折算保持一致（实际 $${coupled.fullCostUsd}）`);
+    pass('estimateAgyCapacity guards upward regime shifts, downweights heavily excluded windows, and keeps token/cost retention consistent');
+  }
+
+  // 15. auto 模式多段连续外部消耗自动放宽 30 天干净基线 + solo 模式检测显著无请求外部涨幅提示
+  {
+    const mRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-agy-autowide-'));
+    const prevDir = process.env.TOKENPULSE_DATA_DIR;
+    process.env.TOKENPULSE_DATA_DIR = mRoot;
+    try {
+      const mNow = Date.UTC(2026, 11, 6, 12, 0, 0);
+      const w1Reset = mNow - 7 * 24 * H;
+      const w2Reset = mNow - 24 * H;
+      const w3Reset = mNow + 6 * 24 * H;
+      const mkH = (at, five, fRes, wk, wRes) => ({ at, groups: [{ key: KEY, used: five, resetAt: iso(fRes), weekUsed: wk, weekResetAt: iso(wRes) }] });
+      const mkN = (at, cost) => ({ at, model: 'gemini-4-neon', effort: 'xhigh', tokens: Math.round(cost * 2.2e6), input: Math.round(cost * 2.18e6), output: Math.round(cost * 2e4), cacheRead: Math.round(cost * 1.9e6), cacheWrite: 0, reasoning: 0, costUsd: cost, calls: 10, requests: 10, source: 'Antigravity', kind: 'antigravity' });
+      const mHist = [];
+      const mRows = [];
+      // 早期 8 个干净独享 5h 窗（每 5h ≈ $400 / 880M，周 ≈ $1,600 / 3.52B）
+      for (let i = 0; i < 8; i++) {
+        const s = w1Reset - (10 - i) * 6 * H;
+        const r = s + 5 * H;
+        mHist.push(mkH(s + 5 * 60_000, 0, r, i * 2.5, w1Reset));
+        mHist.push(mkH(s + 2 * H, 10, r, (i + 1) * 2.5, w1Reset));
+        mRows.push(mkN(s + H, 40)); // $40 / 10% = $400 (5h), $40 / 2.5% = $1,600 (week)
+      }
+      // 随后连续 5 个重度外部共享 5h 窗：每窗既有本机空闲 +14% 无请求跳跃，又有并发低成本区间（$10 换 +15%）
+      let wk2 = 0;
+      for (let i = 0; i < 5; i++) {
+        const s = w2Reset - (6 - i) * 6 * H;
+        const r = s + 5 * H;
+        mHist.push(mkH(s + 5 * 60_000, 0, r, wk2, w2Reset));
+        wk2 += 3.5;
+        mHist.push(mkH(s + H, 14, r, wk2, w2Reset)); // 本机 0 请求，外部空闲跳 +14%
+        mRows.push(mkN(s + 2 * H, 10)); // 本机仅花 $10 (约 2.5%)，但同期并发涨 +15%
+        wk2 += 4.0;
+        mHist.push(mkH(s + 3 * H, 29, r, wk2, w2Reset));
+      }
+      // 最新一个干净独享 5h 窗 + 新周（5h 12% = $48 / 105.6M => $400 / 880M；周 3% => $1,600 / 3.52B）
+      const curStart = mNow - 4 * H;
+      const curReset = curStart + 5 * H;
+      mHist.push(mkH(curStart + 5 * 60_000, 0, curReset, 0, w3Reset));
+      mRows.push(mkN(curStart + 2 * H, 48));
+      mHist.push(mkH(curStart + 3 * H, 12, curReset, 3, w3Reset));
+
+      fs.writeFileSync(path.join(mRoot, 'antigravity-quota.json'), JSON.stringify({
+        last: { at: mNow - 60_000, ok: true, plan: 'Ultra', groups: [{ key: KEY, title: 'Gemini Models', models: ['Gemini 4 Neon'], used: 12, resetAt: iso(curReset), week: { used: 3, resetAt: iso(w3Reset) } }] },
+        history: mHist,
+        notified: {},
+      }));
+      const qM = new mod.AntigravityQuota({ now: () => mNow, fetcher: async () => null });
+      qM.recentRows = () => mRows;
+
+      const autoGem = qM.buildInsight(mNow, 'antigravity', undefined, mRows, { mode: 'auto', familyShared: false, familyPeers: [] }).groups[0];
+      assert.ok(autoGem.five.capacity.fullTokens >= 600e6 && autoGem.five.capacity.fullTokens <= 1100e6, `auto 模式连续污染后自动放宽干净基线，5h 容量稳在 ~880M（实际 ${autoGem.five.capacity.fullTokens}）`);
+      assert.ok(autoGem.five.capacity.fullCostUsd >= 280 && autoGem.five.capacity.fullCostUsd <= 480, `auto 5h 费用折算稳在 ~$400（实际 $${autoGem.five.capacity.fullCostUsd}）`);
+      assert.ok(autoGem.week.capacity.fullTokens >= 2800e6 && autoGem.week.capacity.fullTokens <= 4200e6, `auto 周容量稳在 ~3.5B（实际 ${autoGem.week.capacity.fullTokens}）`);
+      assert.equal(autoGem.capacityHistory.five.at(-1).excludedPct || 0, 0, '最新干净 12% 窗口不被误扣');
+
+      const soloGem = qM.buildInsight(mNow, 'antigravity', undefined, mRows, { mode: 'solo', familyShared: false, familyPeers: [] }).groups[0];
+      assert.equal(soloGem.five.shared.externalUsedPct, 0, 'solo 模式保持不做外部扣除');
+      assert.ok(soloGem.five.shared.soloObservedOffPoints >= 50, `solo 模式上报反复外部无请求涨幅提示（soloObservedOffPoints=${soloGem.five.shared.soloObservedOffPoints}）`);
+      assert.ok(soloGem.five.capacity.fullTokens >= 600e6, `solo 模式最新干净窗口也不再被旧污染窗口钉死（实际 ${soloGem.five.capacity.fullTokens}）`);
+      assert.ok(soloGem.week.capacity.fullTokens >= 3000e6, `solo 模式本周干净 3% 窗口不再被旧污染周丢弃（实际 ${soloGem.week.capacity.fullTokens}）`);
+
+      // 纯净独享账号（无外部跳跃）在 solo 模式下不触发 soloObservedOffPoints 提示
+      const cleanSolo = q.buildInsight(now, 'antigravity', undefined, rows, { mode: 'solo', familyShared: false, familyPeers: [] }).groups[0];
+      assert.equal(cleanSolo.five.shared.soloObservedOffPoints, undefined, '真正无外部跳跃的 solo 账号不误报提示');
+      pass('auto mode widens clean baseline after repeated external jumps and solo mode preserves clean regime while surfacing off-machine hint');
+    } finally {
+      process.env.TOKENPULSE_DATA_DIR = prevDir;
+      try { fs.rmSync(mRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  // 16. 稳态底池折算：Neon / Carbon 2× 消耗倍率归一化（换模型不跳水、不误判家庭并发）、单窗低缓存不拉垮 Token、模型表同步体现倍率、小额度账号不虚高
+  {
+    const sRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-agy-steady-'));
+    const prevDir = process.env.TOKENPULSE_DATA_DIR;
+    process.env.TOKENPULSE_DATA_DIR = sRoot;
+    try {
+      const sNow = Date.UTC(2026, 11, 6, 12, 0, 0);
+      const w1Reset = sNow - 3 * 24 * H;
+      const w2Reset = sNow + 4 * 24 * H;
+      const KEY_NC = 'Gemini 4 Neon|Gemini 4 Carbon|Gemini 3.8 Flash';
+      const mkH = (at, five, fRes, wk, wRes) => ({
+        at,
+        groups: [{ key: KEY_NC, used: five, resetAt: iso(fRes), weekUsed: wk, weekResetAt: iso(wRes) }],
+      });
+      const mkRow = (at, model, tok, usd, calls = 10) => ({
+        at,
+        model,
+        effort: 'high',
+        tokens: tok,
+        input: Math.round(tok * 0.98),
+        output: Math.round(tok * 0.02),
+        cacheRead: Math.round(tok * 0.92),
+        cacheWrite: 0,
+        reasoning: 0,
+        costUsd: usd,
+        calls,
+        requests: calls,
+        source: 'Antigravity',
+        kind: 'antigravity',
+      });
+      const sHist = [];
+      const sRows = [];
+      // 4 个干净 Neon 5h 窗（每 10% = $40 / 100M -> 满 5h = $400 / 1.0B，周 2.5% -> 满周 = $1,600 / 4.0B）
+      for (let i = 0; i < 4; i++) {
+        const s = w1Reset - (6 - i) * 8 * H;
+        const r = s + 5 * H;
+        sHist.push(mkH(s + 5 * 60_000, 0, r, i * 2.5, w1Reset));
+        sHist.push(mkH(s + 2 * H, 10, r, (i + 1) * 2.5, w1Reset));
+        sRows.push(mkRow(s + H, 'gemini-4-neon', 100e6, 40));
+      }
+      // 2 个干净 Carbon 5h 窗（后端配额消耗是标价的 2×：每 20% 仅花 $40 / 45M -> 原始满 5h 仅 $200 / 225M）
+      let wk2 = 0;
+      for (let i = 0; i < 2; i++) {
+        const s = sNow - (3 - i) * 12 * H;
+        const r = s + 5 * H;
+        sHist.push(mkH(s + 5 * 60_000, 0, r, wk2, w2Reset));
+        wk2 += 5;
+        sHist.push(mkH(s + 2 * H, 20, r, wk2, w2Reset));
+        sRows.push(mkRow(s + H, 'gemini-4-carbon', 45e6, 40));
+      }
+      // 当前窗口：先跑一个低缓存 Neon 窗（同样 $40 / 10%，但缓存低仅 35M Token -> 原始 Token 仅 350M）
+      const curS = sNow - 3 * H;
+      const curR = curS + 5 * H;
+      sHist.push(mkH(curS + 5 * 60_000, 0, curR, wk2, w2Reset));
+      sRows.push(mkRow(curS + H, 'gemini-4-neon', 35e6, 40, 10));
+      wk2 += 2.5;
+      sHist.push(mkH(curS + 2 * H, 10, curR, wk2, w2Reset));
+
+      fs.writeFileSync(path.join(sRoot, 'antigravity-quota.json'), JSON.stringify({
+        last: {
+          at: sNow - 60_000, ok: true, plan: 'Ultra',
+          groups: [{ key: KEY_NC, title: 'Gemini Models', models: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 3.8 Flash'], used: 10, resetAt: iso(curR), week: { used: wk2, resetAt: iso(w2Reset) } }],
+          models: [
+            { label: 'Gemini 4 Neon (High)', family: 'Gemini 4 Neon', model: 'gemini-4-neon', effort: 'high', used: 10, resetAt: iso(curR) },
+            { label: 'Gemini 4 Carbon (High)', family: 'Gemini 4 Carbon', model: 'gemini-4-carbon', effort: 'high', used: 10, resetAt: iso(curR) },
+          ],
+        },
+        history: sHist,
+        notified: {},
+      }));
+      const qS = new mod.AntigravityQuota({ now: () => sNow, fetcher: async () => null });
+      qS.recentRows = () => sRows;
+      const insS = qS.buildInsight(sNow);
+      const gemS = insS.groups[0];
+      assert.equal(gemS.five.capacity.basisModel, 'Gemini 4 Neon', '标注稳态底池折算锚定的主力模型');
+      assert.ok(gemS.five.capacity.fullCostUsd >= 370 && gemS.five.capacity.fullCostUsd <= 430, `切到 Carbon 后 5h 底池仍稳在 ~$400（实际 $${gemS.five.capacity.fullCostUsd}）`);
+      assert.ok(gemS.week.capacity.fullCostUsd >= 1480 && gemS.week.capacity.fullCostUsd <= 1720, `周底池稳在 ~$1,600（实际 $${gemS.week.capacity.fullCostUsd}）`);
+      const wkFiveRatio = gemS.week.capacity.fullCostUsd / gemS.five.capacity.fullCostUsd;
+      assert.ok(wkFiveRatio >= 3.9 && wkFiveRatio <= 4.1, `5h 与周容量严格对齐实测 4× 倍率（实际 ${wkFiveRatio.toFixed(2)}×）`);
+      assert.ok(gemS.five.capacity.fullTokens >= 750e6 && gemS.five.capacity.fullTokens <= 1050e6, `低缓存单窗不再把 5h Token 拉垮到 350M（实际 ${gemS.five.capacity.fullTokens}）`);
+      assert.equal(gemS.capacityHistory.five.slice(-3, -1).every((p) => (p.excludedPct || 0) === 0), true, '纯 Carbon 2× 消耗窗口不被误判成家庭组并发');
+      const neonRow = insS.modelCapacities.find((m) => m.model === 'gemini-4-neon' && m.effort === 'high');
+      const carbonRow = insS.modelCapacities.find((m) => m.model === 'gemini-4-carbon' && m.effort === 'high');
+      assert.ok(neonRow && carbonRow && carbonRow.fiveTokens < neonRow.fiveTokens * 0.5, `模型换算表体现 Carbon 更高后端配额消耗（neon=${neonRow?.fiveTokens}, carbon=${carbonRow?.fiveTokens}）`);
+
+      // 验证 observeWeekToFiveRatio 负向护栏：1:1 模拟数据不误触发跨窗口联动
+      const oneToOne = [1, 2, 3, 4].flatMap((i) => [
+        { at: sNow - (5 - i) * 6 * H, groups: [{ key: KEY_NC, used: 0, resetAt: iso(sNow - (5 - i) * 6 * H + 5 * H), weekUsed: i * 10, weekResetAt: iso(w2Reset) }] },
+        { at: sNow - (5 - i) * 6 * H + 2 * H, groups: [{ key: KEY_NC, used: 10, resetAt: iso(sNow - (5 - i) * 6 * H + 5 * H), weekUsed: (i + 1) * 10, weekResetAt: iso(w2Reset) }] },
+      ]);
+      assert.equal(mod.observeWeekToFiveRatio(oneToOne, KEY_NC, 'Gemini Models', sNow), null, '1:1 非周池倍率不触发 5h↔周联动');
+      const fourToOne = mod.observeWeekToFiveRatio(sHist, KEY_NC, 'Gemini Models', sNow);
+      assert.ok(fourToOne && Math.abs(fourToOne.ratio - 4) < 0.05, `实测 4:1 历史准确识别（ratio=${fourToOne?.ratio}）`);
+      pass('steady-pool basis normalizes Neon/Carbon burn weights, shields tokens from cache dips, aligns 5h/week ratio, and respects 1:1 guardrail');
+    } finally {
+      process.env.TOKENPULSE_DATA_DIR = prevDir;
+      try { fs.rmSync(sRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
 } finally {
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ }
 }
-console.log(`\n${checks}/13 antigravity capacity & family-group checks`);
+console.log(`\n${checks}/16 antigravity capacity & family-group checks`);

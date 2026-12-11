@@ -677,7 +677,7 @@
   const BODY = { squirrel: [23, 7, 64, 54], hamster: [18, 22, 53, 54], octopus: [15, 8, 54, 46] };
 
   const rand = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
-  const LABELS = { nibble: '啃橡果', groom: '洗脸', look: '张望', tail: '理尾巴', scratch: '挠耳朵', wash: '洗脸', stuff: '塞腮帮', stretch: '伸懒腰', bubbles: '吐泡泡', shimmer: '变色', wave: '打招呼', startle: '吓一跳', drag: '被拎起来', land: '落地', celebrate: '庆祝', yawn: '打哈欠', wake: '揉眼睛', restock: '补满额度', poke: '被戳了一下', lookaround: '东张西望', flop: '倒头就睡', dizzy: '转晕了' };
+  const LABELS = { nibble: '啃橡果', groom: '洗脸', look: '张望', tail: '理尾巴', scratch: '挠耳朵', wash: '洗脸', stuff: '塞腮帮', stretch: '伸懒腰', bubbles: '吐泡泡', shimmer: '变色', wave: '打招呼', startle: '吓一跳', drag: '被拎起来', land: '落地', celebrate: '庆祝', yawn: '打哈欠', wake: '揉眼睛', restock: '补满额度', poke: '被戳了一下', lookaround: '东张西望', flop: '倒头就睡', dizzy: '转晕了', chestGuard: '护胸折服', chestGuardToEndure: '折服隐忍过渡', chestEndure: '隐忍承受', warmup: '活动筋骨', armsCrossedPeek: '抱胸偷瞄', sneakPhone: '摸鱼看手机', flexBicep: '秀肱二头肌', headPat: '摸摸头', shoulderL: '左肩被推', shoulderR: '右肩被推', groinGuard: '护裆拒绝', kneeDropL: '左膝跪地', kneeDropR: '右膝跪地', kneeDropLToApologize: '双膝认错过渡', kneeDropRToApologize: '双膝认错过渡', kneelApologize: '双膝跪地认错', kneelForgive: '松气起身', zipperResist: '护住拉链', zipperResistToReveal: '拉开拉链过渡', zipperReveal: '拉开拉链', workIn: '掏出电脑', workOut: '收起电脑', workToThink: '托腮思考', thinkToWork: '回到打字', thinkOut: '结束思考', workError: '出错提醒', workWait: '等你确认', sleepIn: '犯困趴下', sleepOut: '揉眼起身' };
 
   /*
    * 睡眠序列：电脑 DOZE_AFTER 秒没人动（键盘鼠标都算，主进程每秒报一次）→ 打哈欠 → 打盹点头 DOZE_MS → 一头栽倒 → 睡觉。

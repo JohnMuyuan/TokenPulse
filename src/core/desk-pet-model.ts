@@ -12,6 +12,9 @@ type Rect = { x: number; y: number; width: number; height: number };
 
 export const PET_KINDS = ["squirrel", "hamster", "octopus"] as const;
 export const PET_SCALES = [1, 2, 3] as const;
+export const PET_SCALE_MIN = 1;
+export const PET_SCALE_MAX = 8;
+export const PET_SCALE_STEP = 0.25;
 export const PET_EDGES = ["left", "right", "top", "bottom"] as const;
 export const DESK_STYLES = ["white", "obsidian", "esports", "apple", "cyber"] as const;
 export type DeskStyle = typeof DESK_STYLES[number];
@@ -21,7 +24,7 @@ export type DeskPetPrefs = {
   deskPet: boolean;
   /** squirrel / hamster / octopus，或导入的自定义宠物 id（pet-xxxxxxxx）。 */
   deskPetKind: string;
-  /** 像素放大倍数：1 小、2 中、3 大。 */
+  /** 显示放大倍数：1 到 8（步进 0.25，默认 2，对应 144 × 112）。 */
   deskPetScale: number;
   /** 不透明度，30 到 100。 */
   deskPetOpacity: number;
@@ -70,7 +73,12 @@ export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPe
   const out: Partial<DeskPetPrefs> = {};
   if ("deskPet" in patch) out.deskPet = patch.deskPet === true;
   if ("deskPetKind" in patch) { const kind = patch.deskPetKind; out.deskPetKind = typeof kind === "string" && ((PET_KINDS as readonly string[]).includes(kind) || PACK_ID.test(kind)) ? kind : DESK_PET_DEFAULTS.deskPetKind; }
-  if ("deskPetScale" in patch) { const scale = Number(patch.deskPetScale); out.deskPetScale = (PET_SCALES as readonly number[]).includes(scale) ? scale : DESK_PET_DEFAULTS.deskPetScale; }
+  if ("deskPetScale" in patch) {
+    const raw = typeof patch.deskPetScale === "boolean" || patch.deskPetScale === null || patch.deskPetScale === "" ? NaN : Number(patch.deskPetScale);
+    out.deskPetScale = Number.isFinite(raw) && raw >= PET_SCALE_MIN && raw <= PET_SCALE_MAX
+      ? Math.round(raw / PET_SCALE_STEP) * PET_SCALE_STEP
+      : DESK_PET_DEFAULTS.deskPetScale;
+  }
   if ("deskPetOpacity" in patch) { const value = Math.round(Number(patch.deskPetOpacity)); out.deskPetOpacity = Number.isFinite(value) ? clamp(value, 30, 100) : 100; }
   if ("deskPetOnTop" in patch) out.deskPetOnTop = patch.deskPetOnTop !== false;
   if ("deskPetAccount" in patch) out.deskPetAccount = typeof patch.deskPetAccount === "string" && patch.deskPetAccount.length <= 400 ? patch.deskPetAccount : "";
@@ -201,7 +209,23 @@ export const GRID = { width: 72, height: 56 };
 /** 宠物上方留给悬停提示的高度。 */
 const HINT_SPACE = 30;
 export function petWindowSize(scale: number) {
-  return { width: Math.max(GRID.width * scale + 24, 240), height: GRID.height * scale + HINT_SPACE };
+  return { width: Math.max(Math.round(GRID.width * scale) + 24, 240), height: Math.round(GRID.height * scale) + HINT_SPACE };
+}
+/** 拖动时想被拎着的地方：舞台（宠物画在窗口底边中间，sprite 大小）里的比例坐标，允许略超出舞台（-0.5..1.5）。 */
+export type PetGrip = { x: number; y: number };
+export function parseGrip(raw: unknown): PetGrip | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { x, y } = raw as Record<string, unknown>;
+  if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (x < -0.5 || x > 1.5 || y < -0.5 || y > 1.5) return null;
+  return { x, y };
+}
+/** grip 在窗口里的位置（光标相对窗口左上角的偏移）：舞台贴着窗口底边、水平居中。 */
+export function gripOffset(size: { width: number; height: number }, sprite: { width: number; height: number }, grip: PetGrip) {
+  return {
+    dx: Math.round((size.width - sprite.width) / 2 + grip.x * sprite.width),
+    dy: Math.round(size.height - sprite.height + grip.y * sprite.height),
+  };
 }
 /** anchor 是宠物脚下的中点；返回窗口的位置，整个窗口留在这块屏幕的可用区域里。没有 anchor 放在右下角。 */
 export function petBounds(anchor: { x: number; y: number } | null, size: { width: number; height: number }, work: Rect): Rect {
@@ -222,8 +246,8 @@ export const anchorOf = (bounds: Rect) => ({ x: Math.round(bounds.x + bounds.wid
  * - 上边：倒挂金钩，脚勾在屏幕顶边外、头朝下，露出身高的 show 倍，轻轻荡来荡去。
  * 窗口本身一直完整地在这块屏幕里：旁边如果还接着一块屏幕，也不会露到那块屏幕上去。
  */
-export const MINI_POSE = { tuck: { tilt: 30, show: 0.55 }, peek: { tilt: 20, show: 0.75 } } as const;
-const MINI_POSE_UPDOWN = { top: { tuck: { tilt: 0, show: 0.6 }, peek: { tilt: 0, show: 0.85 } }, bottom: { tuck: { tilt: 0, show: 0.5 }, peek: { tilt: 0, show: 0.8 } } } as const;
+export const MINI_POSE = { tuck: { tilt: 18, show: 0.62 }, peek: { tilt: 10, show: 0.85 } } as const;
+const MINI_POSE_UPDOWN = { top: { tuck: { tilt: 0, show: 0.6 }, peek: { tilt: 0, show: 0.85 } }, bottom: { tuck: { tilt: 0, show: 0.55 }, peek: { tilt: 0, show: 0.8 } } } as const;
 /** 贴 edge 这条边时的姿势（发给宠物窗口的 view.mini）。 */
 export function miniPose(edge: PetEdge) {
   return { edge, ...(edge === "top" || edge === "bottom" ? MINI_POSE_UPDOWN[edge] : MINI_POSE) };
