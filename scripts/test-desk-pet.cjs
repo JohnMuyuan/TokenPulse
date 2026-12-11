@@ -456,9 +456,12 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     const prefs = readPrefs();
     assert.equal(prefs.deskPet, false, '默认关闭');
     assert.deepEqual([prefs.deskPetKind, prefs.deskPetScale, prefs.deskPetOpacity, prefs.deskPetOnTop, prefs.deskPetAccount, prefs.deskPetFidget, prefs.deskPetBadge, prefs.deskPetPos], ['squirrel', 2, 100, true, '', true, true, null]);
-    assert.deepEqual(model.normalizeDeskPet({ deskPet: 'yes', deskPetKind: '../evil', deskPetScale: 7, deskPetOpacity: 5, deskPetOnTop: 0, deskPetAccount: 42, deskPetFidget: false, deskPetBadge: undefined, deskPetPos: { x: 'a', y: 1 } }),
+    assert.deepEqual(model.normalizeDeskPet({ deskPet: 'yes', deskPetKind: '../evil', deskPetScale: 9, deskPetOpacity: 5, deskPetOnTop: 0, deskPetAccount: 42, deskPetFidget: false, deskPetBadge: undefined, deskPetPos: { x: 'a', y: 1 } }),
       { deskPet: false, deskPetKind: 'squirrel', deskPetScale: 2, deskPetOpacity: 30, deskPetOnTop: true, deskPetAccount: '', deskPetFidget: false, deskPetBadge: true, deskPetPos: null });
     assert.deepEqual(model.normalizeDeskPet({ deskPetKind: 'pet-0a1b2c3d', deskPetScale: '3', deskPetOpacity: 85.4, deskPetPos: { x: 100.6, y: -200.2 } }), { deskPetKind: 'pet-0a1b2c3d', deskPetScale: 3, deskPetOpacity: 85, deskPetPos: { x: 101, y: -200 } });
+    // 连续滑块缩放：1～8，按 0.25 步进对齐；越界或非法值回退默认 2
+    assert.deepEqual([1, 1.25, 3.5, 3.6, '4.75', 6, 8, 8.25, 0.5, -1, true, '', null, 'big'].map(v => model.normalizeDeskPet({ deskPetScale: v }).deskPetScale),
+      [1, 1.25, 3.5, 3.5, 4.75, 6, 8, 2, 2, 2, 2, 2, 2, 2]);
     assert.deepEqual(model.normalizeDeskPet({ theme: 'dark' }), {}, '不认识的字段不动');
     // 动画帧率：默认 30，只认 30 / 60 / 120
     assert.equal(prefs.deskPetFps, 30, '帧率默认 30');
@@ -699,12 +702,19 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.deepEqual(model.petWindowSize(2), { width: 240, height: 142 });
     assert.deepEqual(model.petWindowSize(3), { width: 240, height: 198 });
     assert.deepEqual(model.petWindowSize(1), { width: 240, height: 86 });
+    assert.deepEqual(model.petWindowSize(3.5), { width: 276, height: 226 });
+    assert.deepEqual(model.petWindowSize(4), { width: 312, height: 254 });
+    assert.deepEqual(model.petWindowSize(8), { width: 600, height: 478 });
     const work = { x: 0, y: 0, width: 1920, height: 1040 }, size = model.petWindowSize(2);
     const home = model.petBounds(null, size, work);
     assert.deepEqual(home, { x: 1920 - 240 - 12, y: 1040 - 142 - 4, width: 240, height: 142 }, '默认右下角');
     assert.deepEqual(model.anchorOf(model.petBounds({ x: 500, y: 600 }, size, work)), { x: 500, y: 600 }, '脚下中点放回原处');
     assert.deepEqual(model.petBounds({ x: 99999, y: -50 }, size, work), { x: 1680, y: 0, width: 240, height: 142 }, '拖出屏幕外的拉回来');
     assert.deepEqual(model.petBounds({ x: -1000, y: 500 }, size, { x: -1920, y: 0, width: 1920, height: 1080 }), { x: -1120, y: 358, width: 240, height: 142 }, '左边的副屏是负坐标');
+    // dragging: where the cursor sits in the window when the pet asks to be held by a grip point (stage fractions)
+    assert.deepEqual(model.gripOffset(size, { width: 144, height: 112 }, { x: 0.5, y: 7 / 224 }), { dx: 120, dy: 34 }, '拎着后领：光标在窗口里的位置');
+    assert.deepEqual(model.parseGrip({ x: 0.5, y: 0.03 }), { x: 0.5, y: 0.03 });
+    for (const bad of [null, 1, [0.5, 0.1], { x: '0.5', y: 0 }, { x: NaN, y: 0 }, { x: 0.5, y: 9 }]) assert.equal(model.parseGrip(bad), null, `不合法的 grip：${JSON.stringify(bad)}`);
     const sprite = { width: 144, height: 112 }, box = { width: 236, height: 130 };
     // 气泡外沿每边 6 像素（描边和投影），尾巴那一边再加 12
     assert.deepEqual(model.bubbleBounds(home, sprite, box, work), { x: 1664, y: 787, width: 248, height: 154, side: 'down', at: 124 }, '默认在宠物头顶，尾巴朝下指着宠物中间');
@@ -1850,6 +1860,28 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.ok(rightPos.x >= leftPos.x + 10 && rightPos.y > leftPos.y, `鼠标右移/下移在加宽鼠标垫内大幅同向移动：${JSON.stringify([leftPos, rightPos])}`);
     assert.equal(st.isUserActive(t0 + 100), true);
     assert.equal(st.bodyTransform(2, t0 + 350).deg, 0, '移动鼠标时保持脑袋端正不歪斜');
+    // 鼠标在左侧（desk.mouseSide = 'left'）：鼠标以键盘中线镜像到画面左边，由画面左手握；用鼠标时另一只手打全键盘
+    {
+      const sl = new Desk.DeskState();
+      sl.mouseSide = 'left';
+      const sr = new Desk.DeskState();
+      const pl = sl.mousePos(), pr = sr.mousePos();
+      assert.equal(pl.x, 120 * 2 - pr.x, '左侧鼠标与右侧鼠标关于键盘中线对称');
+      assert.equal(pl.y, pr.y);
+      sl.onMouseMove(0.2, 0.5, t0); sl.onMouseMove(0.8, 0.5, t0 + 30);
+      for (let i = 1; i <= 15; i++) sl.step(t0 + 30 + i * 16);
+      assert.ok(sl.mousePos().x > pl.x + 5, '左侧鼠标仍然是右移 = 右移');
+      assert.ok(Math.abs(sl.leftPaw.tx - (sl.mousePos().x + 1)) < 1e-9, '画面左手搭在鼠标上');
+      assert.ok(Math.abs(sl.rightPaw.tx - (186 + sl.bodyShiftX * 1.6)) < 1e-9, '画面右手回到静止位');
+      assert.ok(sl.bodyShiftTarget < 0, '用鼠标时身体朝左侧鼠标那边侧移');
+      sl.onKey({ key: 'P', row: 0, col: 8, hand: 'right' }, t0 + 300);
+      assert.ok(sl.rightTap && !sl.leftTap, '握着鼠标时画面左边的键改由画面右手代敲');
+      assert.ok(sl.rightTap.x < 122, '画面右手可以伸到键盘左半边');
+      sl.onMouseButton(true, false, t0 + 320);
+      const badge = sl.mouseBadges[sl.mouseBadges.length - 1];
+      assert.ok(badge.label === 'LMB' && badge.side === 'left' && badge.x > sl.mousePos().x, '镜像鼠标的左键在画面右半边');
+      assert.ok(Number.isFinite(badge.mx) && Number.isFinite(badge.my), '鼠标点击微标记录点击时刻鼠标中心');
+    }
     // 180° 面向宠物反转键盘：空格排(row=3)最靠近宠物在最上方，数字排(row=0)在最下方，Enter(col=8) 在宠物右手/观众左侧
     assert.ok(Desk.keyRect(3, 4).cy < Desk.keyRect(0, 0).cy, '反转键盘后空格键排在最靠近宠物的上方');
     assert.ok(Desk.keyRect(1, 8).cx < Desk.keyRect(1, 0).cx, '反转键盘后 Enter 落在观众左侧（宠物右手侧）');
@@ -1877,6 +1909,45 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.ok(st.coverT > 0.9, '双爪抬起捂眼动画到位');
     st.setPassword(false, t0 + 1800);
     assert.equal(st.covering, false);
+
+    // resetInput() 完整清零键盘/鼠标活跃时间戳、身体侧移/倾角与捂眼进度，退出贴边不再误弹键盘
+    {
+      const sr = new Desk.DeskState();
+      sr.onMouseMove(0.2, 0.2, 400); sr.onMouseMove(0.9, 0.6, 420);
+      sr.onMouseButton(true, false, 430);
+      sr.onKey({ key: 'F', row: 1, col: 3, hand: 'left' }, 440);
+      sr.setPassword(true, 450);
+      for (let i = 1; i <= 8; i++) sr.step(450 + i * 25);
+      sr.bodyShiftX = 3.5; sr.bodyShiftTarget = 4; sr.bodyTilt = 0.2; sr.bodyTiltTarget = 0.2; sr.bodyBob = 1; sr.kbBounce = 0.5;
+      assert.ok(sr.lastKeyAt > 0 && sr.lastMouseActiveAt > 0 && sr.coverT > 0.5, '前提：输入与捂眼状态非零');
+      sr.resetInput(500);
+      assert.deepEqual([
+        sr.lastKeyAt, sr.lastMouseActiveAt, sr.mouseClickAt,
+        sr.bodyShiftX, sr.bodyShiftTarget, sr.bodyTilt, sr.bodyTiltTarget, sr.bodyBob, sr.kbBounce, sr.coverT,
+      ], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'resetInput 彻底清零活跃时间戳、倾身偏移与捂眼进度');
+      assert.equal(sr.covering, false);
+      assert.equal(sr.isUserActive(500), false, 'resetInput 后即使小时间戳下 isUserActive 也为 false');
+    }
+    // resolveDeskSlide 连续退场曲线与 NaN 防护
+    assert.deepEqual(Desk.resolveDeskSlide(0), { t: 0, alpha: 0, dropY: 34 });
+    assert.deepEqual(Desk.resolveDeskSlide(1), { t: 1, alpha: 1, dropY: 0 });
+    assert.deepEqual(Desk.resolveDeskSlide(NaN), { t: 1, alpha: 1, dropY: 0 });
+    const midSlide = Desk.resolveDeskSlide(0.5);
+    assert.ok(midSlide.alpha > 0.55 && midSlide.alpha < 0.65 && Math.abs(midSlide.dropY - 8.5) < 0.1, `deskSlide=0.5 连续渐隐下落：${JSON.stringify(midSlide)}`);
+    // selectCustomHands 尊重 mouseSide='left'：左手握鼠/点击、右手留在键盘
+    {
+      const slh = new Desk.DeskState();
+      slh.mouseSide = 'left';
+      slh.onMouseMove(0.2, 0.5, 6000); slh.onMouseMove(0.8, 0.5, 6030);
+      slh.onMouseButton(true, false, 6040);
+      const handsCfg = {
+        leftIdle: 'li.png', leftTap: 'lt.png', leftMouse: 'lm.png', leftClick: 'lc.png',
+        rightIdle: 'ri.png', rightTap: 'rt.png', rightMouse: 'rm.png', rightClick: 'rc.png',
+      };
+      const picked = Desk.selectCustomHands(slh, { images: handsCfg, mouseSide: 'left' }, 6060, false, 0.75);
+      assert.equal(picked.left.slot, 'leftClick', 'mouseSide=left 握鼠点击时左手选用 leftClick');
+      assert.equal(picked.right.slot, 'rightIdle', 'mouseSide=left 握鼠时右手保持在键盘静止位');
+    }
 
     // 预设原生手部配色校验：Clawd 珊瑚橙、仓鼠粉爪、章鱼珊瑚粉触手
     const clawdPal = Desk.pawPalette('pet-f62c2c82', 'ok', '#de886d', true);
@@ -2022,6 +2093,7 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
       states: { idle: 'idle.png' },
       desk: {
         hands: 'auto',
+        offsetX: 120,
         offsetY: -4,
         scale: 0.9,
         track: 0.4,
@@ -2040,10 +2112,12 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
       },
     }));
     const layeredPack = packs.importPetPack(layeredDir);
+    assert.equal(layeredPack.desk.offsetX, 64, 'desk.offsetX 越界时裁剪到 64');
     assert.equal(layeredPack.desk.offsetY, -4);
     assert.equal(layeredPack.desk.scale, 0.9);
     assert.equal(layeredPack.desk.track, 0.4);
     assert.equal(layeredPack.desk.pawColor, '#1f1d23');
+    assert.equal(layeredPack.desk.mouseSide, undefined, '没写 desk.mouseSide 时不带这个字段（默认右侧）');
     assert.deepEqual(layeredPack.desk.eyeBox, { cx: 143, cy: 55.5, halfSpan: 17 });
     assert.equal(layeredPack.desk.images.body, 'desk-body.png');
     assert.equal(layeredPack.desk.images.rightMouse, 'desk-rightMouse.png');
@@ -2070,12 +2144,39 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     fs.writeFileSync(path.join(badPetDesk, 'pet.json'), JSON.stringify({ name: '假图', states: { idle: 'idle.png' }, desk: { images: { body: 'bad.png' } } }));
     assert.throws(() => packs.readPetFolder(badPetDesk), /不是 PNG、GIF、WebP 或 JPEG 图片/);
 
+    // desk.mouseSide：只接受 left / right
+    const sideDir = path.join(root, 'pet-mouse-left');
+    fs.mkdirSync(sideDir, { recursive: true });
+    fs.writeFileSync(path.join(sideDir, 'idle.png'), tinyPng);
+    fs.writeFileSync(path.join(sideDir, 'pet.json'), JSON.stringify({ name: '左手鼠标', states: { idle: 'idle.png' }, desk: { mouseSide: 'left' } }));
+    assert.equal(packs.readPetFolder(sideDir).desk.mouseSide, 'left', 'desk.mouseSide = left 被保留');
+    fs.writeFileSync(path.join(sideDir, 'pet.json'), JSON.stringify({ name: '左手鼠标', states: { idle: 'idle.png' }, desk: { mouseSide: 'middle' } }));
+    assert.throws(() => packs.readPetFolder(sideDir), /desk\.mouseSide 只能是 left \/ right/);
+
     // deskLayoutTransform / deskHitBox 裁剪与坐标变换
-    assert.deepEqual(Desk.deskLayoutTransform({ offsetY: -200, scale: 5 }), { offsetY: -96, scale: 1.25 });
+    assert.deepEqual(Desk.deskLayoutTransform({ offsetY: -200, scale: 5 }), { offsetX: 0, offsetY: -96, scale: 1.25 });
+    assert.deepEqual(Desk.deskLayoutTransform({ offsetX: 300, offsetY: 3, scale: 0.82 }), { offsetX: 64, offsetY: 3, scale: 0.82 });
+    assert.deepEqual(Desk.deskLayoutTransform({ offsetX: -300 }), { offsetX: -64, offsetY: 0, scale: 1 });
     assert.deepEqual(Desk.deskHitBox(null), Desk.DESK_HIT_BOX);
     const shiftedHit = Desk.deskHitBox({ offsetY: -40, scale: 1 });
     assert.equal(shiftedHit[1], Desk.DESK_HIT_BOX[1] - 10);
     assert.equal(shiftedHit[3], Desk.DESK_HIT_BOX[3] - 10);
+    // offsetX：键鼠整体右移（键盘中心对准躯干中线），命中框与键帽映射同步平移
+    const sideHit = Desk.deskHitBox({ offsetX: 16, scale: 1 });
+    assert.equal(sideHit[0], Desk.DESK_HIT_BOX[0] + 4);
+    assert.equal(sideHit[2], Desk.DESK_HIT_BOX[2] + 4);
+    assert.equal(sideHit[1], Desk.DESK_HIT_BOX[1]);
+    // 鼠标在左侧：命中框以键盘中线（120 / 4 = 30 格）为轴镜像
+    const mirHit = Desk.deskHitBox({ mouseSide: 'left' });
+    assert.deepEqual(mirHit, [60 - Desk.DESK_HIT_BOX[2], Desk.DESK_HIT_BOX[1], 60 - Desk.DESK_HIT_BOX[0], Desk.DESK_HIT_BOX[3]]);
+    assert.deepEqual(Desk.deskHitBox({ mouseSide: 'right' }), Desk.DESK_HIT_BOX);
+    assert.equal(Desk.normMouseSide('left'), 'left');
+    assert.equal(Desk.normMouseSide('???'), 'right');
+    assert.deepEqual(Desk.mapDeskPoint(null, 53.1, 206), { x: 53.1, y: 206 });
+    const kbMid = Desk.mapDeskPoint({ offsetX: 16, offsetY: 3, scale: 0.82 }, 120, 194);
+    assert.ok(Math.abs(kbMid.x - (144 + 16 - 24 * 0.82)) < 1e-9 && Math.abs(kbMid.y - 197) < 1e-9, '键盘中心按 offsetX/offsetY/scale 映射');
+    const qStage = Desk.mapDeskPoint({ offsetX: 16, offsetY: 3, scale: 0.82 }, Desk.keyRect(0, 8).cx, Desk.keyRect(0, 8).cy);
+    assert.ok(Math.abs(qStage.x - (160 + (Desk.keyRect(0, 8).cx - 144) * 0.82)) < 1e-9, 'Q 键帽中心随 offsetX 平移');
 
     // selectCustomHands：静止偏移严格为 0、左手拍键 + 右手滑鼠/点击独立组合、track=0 零偏移、隐私态清空
     const hs = new Desk.DeskState();
@@ -2230,6 +2331,49 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.equal(packs.removeLive2dCore(), true);
     assert.equal(packs.live2dCoreStatus().installed, false);
 
+    // 1b. Live2D 文件/整包体积上限（40 MB 单文件 / 2048 MB 整包 / 1024 动作与过渡片段 / 1200 文件）：支持 506+ 过渡大模型包并拦截超限
+    {
+      const live2dCore = require('../build/core/pet-live2d.js');
+      assert.equal(live2dCore.LIVE2D_FILE_MAX, 40 * 1024 * 1024, 'Live2D 单文件上限为 40 MB');
+      assert.equal(live2dCore.LIVE2D_PACK_MAX, 2048 * 1024 * 1024, 'Live2D 整包上限为 2048 MB');
+      assert.equal(live2dCore.LIVE2D_ACTION_CLIPS_MAX, 1024, 'Live2D actionClips 上限为 1024 条');
+      assert.equal(live2dCore.LIVE2D_ACTION_TRANSITIONS_MAX, 1024, 'Live2D actionTransitions 上限为 1024 条');
+      assert.equal(live2dCore.LIVE2D_FILES_MAX, 1200, 'Live2D 单包文件数上限为 1200 个');
+      const limDir = path.join(root, 'l2d-limit');
+      fs.mkdirSync(limDir, { recursive: true });
+      const texNames = [];
+      for (let i = 0; i < 8; i++) {
+        const tn = `tex${i}.png`;
+        texNames.push(tn);
+        fs.writeFileSync(path.join(limDir, tn), tinyPng);
+      }
+      fs.writeFileSync(path.join(limDir, 'big.model3.json'), JSON.stringify({
+        Version: 3,
+        FileReferences: { Moc: 'big.moc3', Textures: ['tex0.png'] },
+      }));
+      const mocPath = path.join(limDir, 'big.moc3');
+      fs.writeFileSync(mocPath, fakeMoc3);
+      fs.truncateSync(mocPath, 22 * 1024 * 1024);
+      const ok22 = live2dCore.readLive2dModel(limDir, 'big.model3.json');
+      assert.equal(ok22.totalBytes, 22 * 1024 * 1024 + tinyPng.length + fs.statSync(path.join(limDir, 'big.model3.json')).size, '22 MB .moc3 可正常读取');
+      fs.truncateSync(mocPath, 40 * 1024 * 1024 + 1);
+      assert.throws(() => live2dCore.readLive2dModel(limDir, 'big.model3.json'), /超过 40 MB/, '单文件超 40 MB 明确拦截');
+      fs.truncateSync(mocPath, 38 * 1024 * 1024);
+      for (const tn of texNames) fs.truncateSync(path.join(limDir, tn), 38 * 1024 * 1024);
+      fs.writeFileSync(path.join(limDir, 'big.model3.json'), JSON.stringify({
+        Version: 3,
+        FileReferences: { Moc: 'big.moc3', Textures: texNames },
+      }));
+      const ok342 = live2dCore.readLive2dModel(limDir, 'big.model3.json');
+      assert.ok(ok342.totalBytes > 300 * 1024 * 1024 && ok342.totalBytes < live2dCore.LIVE2D_PACK_MAX, '超过旧 250 MB 的 342 MB 大包在 2048 MB 上限内正常放行');
+      assert.throws(
+        () => live2dCore.readLive2dModel(limDir, 'big.model3.json', undefined, { baseBytes: live2dCore.LIVE2D_PACK_MAX - 1024 }),
+        /超过 2048 MB/,
+        '整包超 2048 MB 明确拦截',
+      );
+      fs.rmSync(limDir, { recursive: true, force: true });
+    }
+
     // 2. 独立 .model3.json 文件夹导入（嵌套 1 层子目录 + 缺可选动作仅告警 + 未装核心告警）
     const soloDir = path.join(root, 'l2d-solo');
     const sub = path.join(soloDir, 'nested');
@@ -2335,12 +2479,14 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
       live2d: {
         model: 'm.model3.json',
         frontParts: ['PartArm*'],
+        groundParts: ['DrawShadow', 'bad id!', 7],
         paramMap: { leftHandDown: 'CustomLeftTap' },
       },
     }));
     const hybPack = packs.importPetPack(hybDir);
     assert.equal(hybPack.kind, undefined);
     assert.equal(hybPack.live2d.mode, 'desk');
+    assert.deepEqual(hybPack.live2d.groundParts, ['DrawShadow'], 'groundParts 只保留合法的字符串 ID');
     assert.equal(hybPack.live2d.hasLocalCore, true);
     assert.match(hybPack.warning || '', /官方 SDK/);
     assert.equal(packs.petLive2dCoreScript(hybPack.id).source, 'pack');
@@ -2427,9 +2573,3578 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     ctrl.step(tPriv + 600, { desk: ds, look: { x: 2, y: 0 }, state: 'idle', reducedMotion: true });
     assert.equal(valOf('ParamEyeLOpen'), 0);
 
+    // 6. BongoCat 伴生 resources/（background.png、cover.png 自动封面、left-keys/right-keys 叠图与瞬切爪子）
+    const bcOuter = path.join(root, 'bc-wrap');
+    const bcDir = path.join(bcOuter, 'MiniPad Standard');
+    fs.mkdirSync(path.join(bcDir, 'demomodel.1024'), { recursive: true });
+    fs.mkdirSync(path.join(bcDir, 'resources', 'left-keys'), { recursive: true });
+    fs.mkdirSync(path.join(bcDir, 'resources', 'right-keys'), { recursive: true });
+    fs.writeFileSync(path.join(bcDir, 'cat.model3.json'), JSON.stringify({
+      Version: 3,
+      FileReferences: { Moc: 'demomodel.moc3', Textures: ['demomodel.1024/texture_00.png'] },
+    }));
+    fs.writeFileSync(path.join(bcDir, 'demomodel.moc3'), Buffer.from('MOC3\x00\x00\x00\x04test'));
+    fs.writeFileSync(path.join(bcDir, 'demomodel.1024', 'texture_00.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'background.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'cover.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'left-keys', 'KeyA.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'left-keys', 'Control.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'left-keys', 'Return.png'), tinyPng);
+    fs.writeFileSync(path.join(bcDir, 'resources', 'right-keys', 'UpArrow.png'), tinyPng);
+    const bcPack = packs.importPetPack(bcOuter);
+    assert.equal(bcPack.name, 'MiniPad Standard', 'cat.model3.json 应回退使用所在模型文件夹名');
+    assert.ok(bcPack.live2d.preview && packs.petPackImages(bcPack.id).images.idle.startsWith('data:image/png;base64,'), '自动识别 resources/cover.png 为预览图');
+    const bcBundle = packs.petLive2dData(bcPack.id);
+    assert.ok(bcBundle.resources?.background?.data instanceof Uint8Array, '读取 resources/background.png');
+    assert.deepEqual(Object.keys(bcBundle.resources.leftKeys).sort(), ['Control', 'KeyA', 'Return']);
+    assert.deepEqual(Object.keys(bcBundle.resources.rightKeys), ['UpArrow']);
+    assert.equal(Live2d.shouldHideBuiltInDesk({ hideDesk: 'auto' }, ['ParamAngleX'], null, true), true, '自带 background.png 时自动隐藏内置键鼠');
+
+    assert.deepEqual(Live2d.bongoKeyCandidates('Alt', 'right'), ['AltRight', 'AltGr', 'Alt']);
+    assert.ok(Live2d.bongoKeyCandidates('↵', 'right').includes('Return'));
+    assert.ok(Live2d.bongoKeyCandidates('F5', 'left').includes('Fn'));
+    const tallBounds = Live2d.legacyKeyOverlayBounds({ minX: -1, maxX: 1, minY: -2, maxY: 2 }, 100, 200);
+    assert.ok(Math.abs(tallBounds.minX - (-2)) < 1e-6 && Math.abs(tallBounds.maxX - 0) < 1e-6, '竖版旧按键图向左对齐边距');
+    const wideBounds = Live2d.legacyKeyOverlayBounds({ minX: -1, maxX: 1, minY: -0.5, maxY: 0.5 }, 612, 354);
+    assert.equal(wideBounds.minX, -1, '宽版按键图与模型画布完全重合');
+
+    const bcIds = ['CatParamLeftHandDown', 'CatParamRightHandDown'];
+    const bcVals = new Float32Array([0, 0]);
+    const bcModel = {
+      parameters: { count: 2, ids: bcIds, minimumValues: new Float32Array([0, 0]), maximumValues: new Float32Array([1, 1]), defaultValues: new Float32Array([0, 0]), values: bcVals },
+      parts: { count: 0, ids: [], parentIndices: new Int32Array(), opacities: new Float32Array() },
+      drawables: { count: 0, ids: [], parentPartIndices: new Int32Array() },
+      update() {},
+    };
+    const bcCtrl = new Live2d.Live2dController(bcModel, bcBundle);
+    const bcDesk = new Desk.DeskState();
+    assert.equal(bcCtrl.hasBackgroundAsset(), true);
+    assert.equal(bcCtrl.hasKeyOverlays(), true);
+    // 按下无贴图键 J：绝不把爪子隐藏成空手
+    bcDesk.onKey({ key: 'J', row: 1, col: 6, hand: 'right', hold: true }, 1000);
+    bcCtrl.step(1016, { desk: bcDesk, state: 'idle' });
+    assert.equal(bcCtrl.activeLeftKey, null);
+    assert.equal(bcCtrl.activeRightKey, null);
+    assert.equal(bcVals[0], 0);
+    assert.equal(bcVals[1], 0);
+    // 按下 Enter（右手区标签 ↵），自动回落命中 left-keys/Return.png 且瞬切为 1（无渐变重影）
+    bcDesk.onKey({ key: '↵', row: 1, col: 8, hand: 'right', hold: true }, 1020);
+    bcCtrl.step(1024, { desk: bcDesk, state: 'idle' });
+    assert.equal(bcCtrl.activeLeftKey, 'Return');
+    assert.equal(bcVals[0], 1, '带按键叠图时 CatParamLeftHandDown 应瞬切为 1');
+    // 同时按下 Ctrl（共享族名 Control.png）与方向键上（right-keys/UpArrow.png）：左手切最新键、右手独立亮起
+    bcDesk.onKey({ key: 'Ctrl', row: 3, col: 0, hand: 'left', hold: true }, 1030);
+    bcDesk.onKey({ key: '↑', row: 3, col: 8, hand: 'right', hold: true }, 1030);
+    bcCtrl.step(1034, { desk: bcDesk, state: 'idle' });
+    assert.equal(bcCtrl.activeLeftKey, 'Control');
+    assert.equal(bcCtrl.activeRightKey, 'UpArrow');
+    assert.equal(bcVals[0], 1);
+    assert.equal(bcVals[1], 1);
+    // 隐私态立即清空按键叠图与落爪
+    bcDesk.setPassword(true, 1050);
+    bcCtrl.step(1060, { desk: bcDesk, state: 'idle' });
+    assert.equal(bcCtrl.activeLeftKey, null);
+    assert.equal(bcCtrl.activeRightKey, null);
+    assert.equal(bcVals[0], 0);
+    assert.equal(bcVals[1], 0);
+    packs.removePetPack(bcPack.id);
+
+    // 2-Bone 刚性 IK、逐键精准坐标、idleDeskMs 自动收起与多任务雷达/打击器状态验证
+    const { normalizeLive2dConfig } = require(path.join(__dirname, '..', 'build', 'core', 'pet-live2d.js'));
+    const normIk = normalizeLive2dConfig({
+      mode: 'full',
+      idleDeskMs: 3500,
+      armIk: {
+        left: { shoulder: [98, 116], elbow: [52, 152], tip: [84, 190], bend: -1, sign: 1, wristFollow: 0.65 },
+        right: { shoulder: [190, 116], elbow: [236, 152], tip: [164, 190], bend: 1, sign: 1, wristFollow: 0.65 },
+      },
+    }, 'character.model3.json');
+    assert.equal(normIk.idleDeskMs, 3500);
+    assert.deepEqual(normIk.armIk.left.shoulder, [98, 116]);
+
+    // 验证静止位 0° 误差，以及键盘四角与鼠标点全部 0 拉伸刚性命中（骨骼长度恒定不变形）
+    const armCfgL = normIk.armIk.left;
+    const L1 = Math.hypot(52 - 98, 152 - 116);
+    const L2 = Math.hypot(84 - 52, 190 - 152);
+    const restSol = Live2d.solveLive2dArmIK(armCfgL, { x: 84, y: 190 }, 0);
+    assert.ok(Math.abs(restSol.shoulderDeg) < 1e-6 && Math.abs(restSol.elbowDeg) < 1e-6, '静止位关节转角严格为 0');
+    for (const [r, c] of [[0, 8], [1, 7], [2, 5], [3, 1]]) {
+      const kr = Desk.keyRect(r, c);
+      const sol = Live2d.solveLive2dArmIK(armCfgL, { x: kr.cx, y: kr.cy }, 8);
+      const len1 = Math.hypot(sol.elbow.x - 98, sol.elbow.y - 116);
+      const len2 = Math.hypot(sol.end.x - sol.elbow.x, sol.end.y - sol.elbow.y);
+      assert.ok(Math.abs(len1 - L1) < 1e-5 && Math.abs(len2 - L2) < 1e-5, '大臂与小臂长度恒定，零史莱姆拉伸');
+      assert.ok(Math.hypot(sol.end.x - kr.cx, sol.end.y - kr.cy) < 0.5, `指尖应精准命中键帽 (${r},${c})`);
+    }
+
+    const ikIds = [
+      'ParamDeskMode', 'ParamSleepMode', 'ParamWorkMode', 'ParamWorkBeat', 'ParamRadarSweep',
+      'ParamMouseActive', 'ParamMouseX',
+      'ParamArmLShoulder', 'ParamArmLElbow', 'ParamArmLWrist',
+      'ParamArmRShoulder', 'ParamArmRElbow', 'ParamArmRWrist',
+    ];
+    const ikMins = new Float32Array([0, 0, 0, 0, 0, 0, -30, -90, -90, -60, -90, -90, -60]);
+    const ikMaxs = new Float32Array([1, 1, 2, 1, 1, 1, 30, 90, 90, 60, 90, 90, 60]);
+    const ikDefs = new Float32Array(ikIds.length);
+    const ikVals = new Float32Array(ikIds.length);
+    const ikModel = {
+      parameters: { count: ikIds.length, ids: ikIds, minimumValues: ikMins, maximumValues: ikMaxs, defaultValues: ikDefs, values: ikVals },
+      parts: { count: 0, ids: [], parentIndices: new Int32Array(), opacities: new Float32Array() },
+      drawables: { count: 0, ids: [], parentPartIndices: new Int32Array() },
+      update() {},
+    };
+    const ikCtrl = new Live2d.Live2dController(ikModel, { ...soloBundle, config: normIk });
+    const ikDesk = new Desk.DeskState();
+    ikDesk.mx = ikDesk.smx = 0.9; // 光标停在右侧但未激活鼠标
+    ikDesk.onKey({ key: 'Q', row: 0, col: 8, hand: 'left', hold: true }, 2000);
+    assert.equal(ikDesk.isUserActive(5200, 3500), true, '3.5s 内保持键鼠桌面活跃');
+    assert.equal(ikDesk.isUserActive(5600, 3500), true, '长按未松开时保持活跃');
+    ikDesk.onKeyUp({ key: 'Q', row: 0, col: 8 }, 2100);
+    assert.equal(ikDesk.isUserActive(5200, 3500), true, '松键后 3.5s 内仍保持桌面');
+    assert.equal(ikDesk.isUserActive(5600, 3500), false, '超过 3.5s 自动退出活跃回到常态全身');
+
+    // 打字态（桌面显示）：ParamDeskMode=1，未动鼠标时 ParamMouseX 被门控为 0 不拉扯右臂，左臂精准解算到 Q 键
+    ikDesk.onKey({ key: 'Q', row: 0, col: 8, hand: 'left', hold: true }, 6000);
+    ikCtrl.step(6030, { desk: ikDesk, state: 'idle', reducedMotion: true });
+    assert.equal(ikVals[0], 1, '桌面显示时 ParamDeskMode=1');
+    assert.equal(ikVals[5], 0, '打字未碰鼠标时 ParamMouseActive=0');
+    assert.equal(ikVals[6], 0, '未握鼠时 ParamMouseX 严格归零防漂移');
+    const qRect = Desk.keyRect(0, 8);
+    const qExpected = Live2d.solveLive2dArmIK(armCfgL, { x: qRect.cx, y: qRect.cy + 1.2 }, 8);
+    assert.ok(Math.abs(ikVals[7] - qExpected.shoulderDeg) < 0.05 && Math.abs(ikVals[8] - qExpected.elbowDeg) < 0.05, 'Live2dController 精确写入左臂双骨骼 IK 转角');
+
+    // 常态全身单任务干活（desk=null, tasks=1）→ ParamDeskMode=0, ParamWorkMode=1（打击器）
+    ikCtrl.step(6100, { desk: null, state: 'work', phase: 'tool', tasks: 1, subagents: 0 });
+    assert.equal(ikVals[0], 0, '收起键盘后切回全身 ParamDeskMode=0');
+    assert.equal(ikVals[2], 1, '单任务工作启用打击器 ParamWorkMode=1');
+
+    // 常态全身多任务/子代理干活（desk=null, tasks=1, subagents=2）→ ParamWorkMode=2（左手雷达屏+右手打击器）
+    ikCtrl.step(6200, { desk: null, state: 'work', phase: 'tool', tasks: 1, subagents: 2 });
+    assert.equal(ikVals[2], 2, '多任务/子代理启用雷达+打击器 ParamWorkMode=2');
+    assert.ok(ikVals[4] > 0, '雷达扫描参数连续推进');
+
+    // 常态深度趴睡（desk=null, state='sleep'）→ ParamSleepMode=1
+    ikCtrl.step(6300, { desk: null, state: 'sleep' });
+    assert.equal(ikVals[1], 1, '深度睡眠切入蜷身趴睡姿态 ParamSleepMode=1');
+
+    // ---- v3.2：机位缓动、姿态交叉淡化、offsetX 键位映射、透视缩短前臂、捂眼偷看 ----
+    const mkModel = (spec) => {
+      const ids = spec.map((x) => x[0]);
+      const vals = new Float32Array(ids.length);
+      return {
+        vals,
+        idx: (id) => ids.indexOf(id),
+        model: {
+          parameters: {
+            count: ids.length, ids,
+            minimumValues: new Float32Array(spec.map((x) => x[1])),
+            maximumValues: new Float32Array(spec.map((x) => x[2])),
+            defaultValues: new Float32Array(ids.length),
+            values: vals,
+          },
+          parts: { count: 0, ids: [], parentIndices: new Int32Array(), opacities: new Float32Array() },
+          drawables: { count: 0, ids: [], parentPartIndices: new Int32Array() },
+          update() {},
+        },
+      };
+    };
+    const v32Spec = [
+      ['ParamDeskMode', 0, 1], ['ParamDeskBlend', 0, 1], ['ParamSleepMode', 0, 1], ['ParamWorkMode', 0, 2],
+      ['ParamPrivacy', 0, 1], ['ParamPrivacyPeek', 0, 1], ['ParamEyeLOpen', 0, 2], ['ParamEyeROpen', 0, 2],
+      ['ParamMouseActive', 0, 1], ['ParamArmLForm', 0, 2], ['ParamArmRForm', 0, 2],
+      ['ParamArmLShoulder', -180, 180], ['ParamArmLElbow', -180, 180], ['ParamArmLWrist', -90, 90],
+      ['ParamArmRShoulder', -180, 180], ['ParamArmRElbow', -180, 180], ['ParamArmRWrist', -90, 90],
+    ];
+    const v32Arm = {
+      left: { shoulder: [96, 110], elbow: [82, 152], tip: [92, 206], bend: -1, sign: 1, wristFollow: 0.6, short: { tip: [97, 190], reach: 88 } },
+      right: { shoulder: [192, 110], elbow: [206, 152], tip: [196, 206], bend: 1, sign: 1, wristFollow: 0.6, short: { tip: [191, 190], reach: 88 } },
+    };
+    const v32Cfg = normalizeLive2dConfig({ mode: 'full', idleDeskMs: 3500, armIk: v32Arm }, 'character.model3.json');
+    // live2d.hang: grip height + hanging scale, clamped; a missing / bad gripY is refused
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: -5, scale: 0.93 } }, 'a.model3.json').hang, { gripY: -5, scale: 0.93 });
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: -99, scale: 0.2 } }, 'a.model3.json').hang, { gripY: -40, scale: 0.8 }, 'hang 超范围的夹回来');
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: 42, scale: 0.88, topY: 24 } }, 'a.model3.json').hang, { gripY: 42, scale: 0.88, topY: 24 }, '横趴拎起支持正 gripY 与自定义 topY');
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: 999, scale: 1, topY: 150, gripX: 999 } }, 'a.model3.json').hang, { gripY: 120, scale: 1, topY: 80, gripX: 216 }, 'hang 上限夹回');
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: 39.5, scale: 1, topY: 39.5, gripX: 143.77 } }, 'a.model3.json').hang, { gripY: 39.5, scale: 1, topY: 39.5, gripX: 143.77 }, 'hang 支持自定义 gripX');
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: 10, gripX: 10 } }, 'a.model3.json').hang, { gripY: 10, scale: 1, gripX: 72 }, 'hang.gripX 下限夹回');
+    assert.throws(() => normalizeLive2dConfig({ hang: { gripY: 10, topY: 'bad' } }, 'a.model3.json'), /hang\.topY/);
+    assert.throws(() => normalizeLive2dConfig({ hang: { gripY: 10, gripX: 'bad' } }, 'a.model3.json'), /hang\.gripX/);
+    assert.deepEqual(normalizeLive2dConfig({ hang: { gripY: 3 } }, 'a.model3.json').hang, { gripY: 3, scale: 1 }, '没写 scale 就不缩');
+    assert.throws(() => normalizeLive2dConfig({ hang: { scale: 0.9 } }, 'a.model3.json'), /hang\.gripY/);
+    assert.throws(() => normalizeLive2dConfig({ hang: [1, 2] }, 'a.model3.json'), /live2d\.hang/);
+    assert.equal(normalizeLive2dConfig({}, 'a.model3.json').hang, undefined);
+    assert.deepEqual(v32Cfg.armIk.left.short, { tip: [97, 190], reach: 88 }, 'armIk.short 规范化保留');
+    assert.throws(() => normalizeLive2dConfig({ mode: 'full', armIk: { left: { ...v32Arm.left, short: { tip: [1, 2], reach: -3 } } } }, 'a.model3.json'), /short\.reach/);
+    const petDeskV32 = { offsetX: 16, offsetY: 3, scale: 0.82 };
+
+    // 1) 机位缓动：浮现 220ms 到位、收起 280ms 到位，ParamDeskBlend 在中点干脆切换避免四臂半透明重影
+    {
+      const m = mkModel(v32Spec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: v32Cfg });
+      const d = new Desk.DeskState();
+      c.step(10000, { desk: null, state: 'idle', petDesk: petDeskV32 });
+      assert.equal(c.deskBlend, 0, '首帧直达全身机位');
+      d.onKey({ key: 'Q', row: 0, col: 8, hand: 'left' }, 10010);
+      c.step(10016, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      c.step(10120, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      assert.ok(c.deskBlend > 0.2 && c.deskBlend < 0.95, `浮现过程中机位渐进（${c.deskBlend.toFixed(3)}）`);
+      c.step(10260, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      assert.equal(c.deskBlend, 1, '220ms 后桌前近景到位');
+      assert.equal(m.vals[m.idx('ParamDeskMode')], 1);
+      assert.equal(m.vals[m.idx('ParamDeskBlend')], 1, '桌前姿态完全显现');
+      // 收起：ParamDeskMode 立即为 0，机位 280ms 单调回落，ParamDeskBlend 在缩放中点干脆切 1->0 杜绝四臂叠影
+      let prev = 1;
+      const seen = [];
+      for (let t = 10280; t <= 10620; t += 20) {
+        c.step(t, { desk: null, state: 'idle', petDesk: petDeskV32 });
+        assert.equal(m.vals[m.idx('ParamDeskMode')], 0, '收起后 ParamDeskMode 立即为 0');
+        assert.ok(c.deskBlend <= prev + 1e-9, '收起机位单调回落');
+        prev = c.deskBlend;
+        seen.push(m.vals[m.idx('ParamDeskBlend')]);
+      }
+      assert.ok(seen.every((v) => v === 0 || v === 1) && seen.includes(1) && seen.includes(0), `收起过程中 ParamDeskBlend 干脆切换无半透明四臂重影：${seen.join(',')}`);
+      assert.equal(c.deskBlend, 0, '280ms 后回到全身机位');
+      assert.equal(m.vals[m.idx('ParamDeskBlend')], 0);
+    }
+
+    // 2) 切到全身工作整绘姿态时首帧同步归零 deskBlend 与 ParamDeskBlend（零镜头滞后、零四臂重影）
+    {
+      const m = mkModel(v32Spec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: v32Cfg });
+      const d = new Desk.DeskState();
+      d.onKey({ key: 'Q', row: 0, col: 8, hand: 'left' }, 20000);
+      c.step(20010, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      c.step(20060, { desk: null, state: 'work', phase: 'tool', tasks: 1 });
+      assert.equal(m.vals[m.idx('ParamWorkMode')], 1);
+      assert.equal(m.vals[m.idx('ParamDeskBlend')], 0, '工作整绘态立即隐藏桌前身体');
+      assert.equal(c.deskBlend, 0, 'desk->work1 首帧同步归零 deskBlend，无 520ms 镜头缩放滞后');
+      c.step(20200, { desk: null, state: 'work', phase: 'tool', tasks: 1 });
+      assert.equal(m.vals[m.idx('ParamDeskBlend')], 0);
+      assert.equal(c.deskBlend, 0);
+    }
+
+    // 3) desk.offsetX 进入 IK 键位映射；近排键切透视缩短前臂、远排键用伸展前臂；捂眼/握鼠时隐藏打字臂
+    {
+      const m = mkModel(v32Spec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: v32Cfg });
+      const d = new Desk.DeskState();
+      d.onKey({ key: 'Q', row: 0, col: 8, hand: 'left', hold: true }, 30000);
+      c.step(30030, { desk: d, state: 'idle', petDesk: petDeskV32, reducedMotion: true });
+      const q = Desk.keyRect(0, 8);
+      const qPt = Desk.mapDeskPoint(petDeskV32, q.cx, q.cy);
+      const solQ = Live2d.solveLive2dArmIK(v32Cfg.armIk.left, { x: qPt.x, y: qPt.y + 1.2 }, 8);
+      assert.ok(Math.abs(m.vals[m.idx('ParamArmLShoulder')] - solQ.shoulderDeg) < 0.05, 'IK 目标使用 offsetX 平移后的 Q 键帽');
+      assert.equal(m.vals[m.idx('ParamArmLForm')], 0, '远排 Q 键使用伸展前臂');
+      d.onKeyUp({ key: 'Q', row: 0, col: 8 }, 30040);
+      d.onKey({ key: 'Alt', row: 3, col: 7, hand: 'left', hold: true }, 30100);
+      c.step(30130, { desk: d, state: 'idle', petDesk: petDeskV32, reducedMotion: true });
+      const held = [...d.heldKeys.values()].find((it) => it.key === 'Alt');
+      const armSide = held.hand === 'left' ? v32Cfg.armIk.left : v32Cfg.armIk.right;
+      const kPt = Desk.mapDeskPoint(petDeskV32, held.kx, held.ky);
+      assert.equal(Live2d.pickArmForm(armSide, { x: kPt.x, y: kPt.y + 1.2 }), 1, '测试前提：近排键在 short.reach 内');
+      assert.equal(m.vals[m.idx(held.hand === 'left' ? 'ParamArmLForm' : 'ParamArmRForm')], 1, '近排键切换透视缩短前臂');
+      d.setPassword(true, 30200);
+      d.coverT = 1;
+      c.step(30230, { desk: d, state: 'idle', petDesk: petDeskV32, reducedMotion: true });
+      assert.equal(m.vals[m.idx('ParamArmLForm')], 2, '捂眼时隐藏打字臂（左）');
+      assert.equal(m.vals[m.idx('ParamArmRForm')], 2, '捂眼时隐藏打字臂（右）');
+    }
+    // pickArmForm 滞回：边界附近不来回闪切
+    assert.equal(Live2d.pickArmForm(v32Arm.left, { x: 96, y: 110 + 88 }, 0), 0, '刚好等于 reach 时保持伸展（需越过 -2.5 滞回）');
+    assert.equal(Live2d.pickArmForm(v32Arm.left, { x: 96, y: 110 + 88 }, 1), 1, '已是缩短形态时在 +2.5 滞回内保持');
+    assert.equal(Live2d.pickArmForm(v32Arm.left, { x: 96, y: 110 + 80 }, 0), 1);
+    assert.equal(Live2d.pickArmForm({ shoulder: [0, 0], elbow: [0, 1], tip: [0, 2] }, { x: 0, y: 1 }, 0), 0, '未配置 short 时恒为伸展前臂');
+    assert.equal(Live2d.shortArmChain(v32Arm.left).tip, v32Arm.left.short.tip);
+
+    // 带腕关节转轴时：迭代补偿腕部旋转，最终指尖（腕转之后）精准命中键帽
+    {
+      const armW = { ...v32Cfg.armIk.left, wrist: [99.5, 176.7], tip: [114, 203.4], elbow: [75.9, 148.6], shoulder: [91.4, 115.3], wristFollow: 0.62 };
+      for (const [r, c] of [[0, 8], [1, 6], [2, 5], [3, 7]]) {
+        const kr = Desk.keyRect(r, c);
+        const kp = Desk.mapDeskPoint(petDeskV32, kr.cx, kr.cy);
+        const sol = Live2d.solveLive2dArmIK(armW, kp, 8);
+        assert.ok(Math.hypot(sol.end.x - kp.x, sol.end.y - kp.y) < 0.3, `腕转补偿后指尖命中 (${r},${c})：误差 ${Math.hypot(sol.end.x - kp.x, sol.end.y - kp.y).toFixed(2)}`);
+      }
+      const rest = Live2d.solveLive2dArmIK(armW, { x: 114, y: 203.4 }, 0);
+      assert.ok(Math.abs(rest.shoulderDeg) < 1e-6 && Math.abs(rest.elbowDeg) < 1e-6 && Math.abs(rest.wristDeg) < 1e-6, '静止位仍为零转角');
+    }
+
+    // Cubism Core 6 blendModes 平面布局：颜色混合取 [i]，不能按 [i * 2] 交错读取
+    {
+      const drw = { count: 3, blendModes: new Int32Array([0, 1, 0, 0, 0, 0]) };
+      assert.equal(Live2d.colorBlendOf(drw, 0), 0);
+      assert.equal(Live2d.colorBlendOf(drw, 1), 1, '第 1 个图层的颜色混合在 blendModes[1]');
+      assert.equal(Live2d.colorBlendOf(drw, 2), 0, '第 2 个图层不会误读到 blendModes[4]/别层的叠加模式');
+      assert.equal(Live2d.colorBlendOf({ count: 2 }, 0), -1, 'Core 5 无 blendModes 时回退 -1');
+      assert.equal(Live2d.colorBlendOf(drw, 3), -1, '越界返回 -1');
+    }
+
+    // 4) 捂眼偷看：固定节奏悄悄挪开一只手，同侧（角色左眼）睁开
+    assert.equal(Live2d.privacyPeekAt(0), 0);
+    assert.equal(Live2d.privacyPeekAt(1000), 0);
+    assert.ok(Live2d.privacyPeekAt(2300 + 600) > 0.99, '偷看保持段完全挪开');
+    assert.ok(Live2d.privacyPeekAt(2300 + 100) > 0 && Live2d.privacyPeekAt(2300 + 100) < 1, '偷看缓入');
+    assert.equal(Live2d.privacyPeekAt(4200 + 1000), 0, '周期循环');
+    {
+      const m = mkModel(v32Spec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: v32Cfg });
+      const d = new Desk.DeskState();
+      d.setPassword(true, 40000);
+      d.coverT = 1;
+      for (let t = 40000; t <= 41000; t += 20) c.step(t, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      assert.equal(m.vals[m.idx('ParamPrivacyPeek')], 0, '刚捂眼时不偷看');
+      assert.ok(m.vals[m.idx('ParamEyeLOpen')] < 0.2, '捂眼时双眼闭合');
+      for (let t = 41020; t <= 42950; t += 20) c.step(t, { desk: d, state: 'idle', petDesk: petDeskV32 });
+      assert.ok(m.vals[m.idx('ParamPrivacyPeek')] > 0.95, '约 2.3s 后悄悄挪手偷看');
+      assert.ok(m.vals[m.idx('ParamEyeLOpen')] > 0.95 && m.vals[m.idx('ParamEyeLOpen')] <= 1.0001, '偷看时同侧眼睛正常睁开（不瞪成 2.0 惊讶大眼）');
+      assert.ok(m.vals[m.idx('ParamEyeROpen')] < 0.2, '另一只眼仍闭着');
+      c.step(42970, { desk: d, state: 'idle', petDesk: petDeskV32, reducedMotion: true });
+      assert.equal(m.vals[m.idx('ParamPrivacyPeek')], 0, '减少动态效果时不偷看');
+    }
+
+    // 5) 连续满宽曲线袖（ParamHandLX/Y & ParamHandRX/Y）：直接输出含偏移/缩放的精确舞台坐标，鼠标态掌心自然下移
+    {
+      const splineSpec = [
+        ['ParamHandLX', 52, 176, 78], ['ParamHandLY', 172, 218, 201],
+        ['ParamHandRX', 126, 256, 198], ['ParamHandRY', 172, 218, 201],
+        ['ParamDeskMode', 0, 1, 0], ['ParamDeskBlend', 0, 1, 0], ['ParamMouseActive', 0, 1, 0],
+      ];
+      const spCfg = {
+        ...v32Cfg,
+        armIk: {
+          left: { shoulder: [96, 108], elbow: [72, 154], wrist: [78, 180], tip: [78, 201], bend: -1, sign: 1, wristFollow: 0.8 },
+          right: { shoulder: [192, 108], elbow: [216, 154], wrist: [198, 180], tip: [198, 201], bend: 1, sign: 1, wristFollow: 0.8 },
+        },
+      };
+      const spDesk = { offsetX: 12, offsetY: 5, scale: 0.9 };
+      const m = mkModel(splineSpec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: spCfg });
+      const d = new Desk.DeskState();
+      c.step(50000, { desk: d, state: 'idle', petDesk: spDesk, reducedMotion: true });
+      assert.equal(m.vals[m.idx('ParamHandLX')], 78, '静止态左手 X 停在 rest tip');
+      assert.equal(m.vals[m.idx('ParamHandRX')], 198, '静止态右手 X 停在 rest tip');
+      d.onKey({ key: 'F', row: 1, col: 6, hand: 'left', hold: true }, 50050);
+      c.step(50080, { desk: d, state: 'idle', petDesk: spDesk, reducedMotion: true });
+      const fKr = Desk.keyRect(1, 6);
+      const fPt = Desk.mapDeskPoint(spDesk, fKr.cx, fKr.cy);
+      assert.ok(Math.abs(m.vals[m.idx('ParamHandLX')] - fPt.x) < 0.05, '左手 ParamHandLX 精确命中映射后键帽 X');
+      assert.ok(Math.abs(m.vals[m.idx('ParamHandLY')] - (fPt.y + 1.2)) < 0.05, '左手 ParamHandLY 精确命中映射后按压 Y');
+      d.onMouseMove(0.2, 0.2, 50120);
+      d.onMouseMove(0.5, 0.5, 50200);
+      d.smx = 0.5; d.smy = 0.5;
+      c.step(50220, { desk: d, state: 'idle', petDesk: spDesk, reducedMotion: true });
+      const mp = d.mousePos();
+      const mPt = Desk.mapDeskPoint(spDesk, mp.x, mp.y + 7);
+      assert.ok(Math.abs(m.vals[m.idx('ParamHandRX')] - mPt.x) < 0.05, '右手握鼠沿同一坐标轴平滑滑到鼠标 X');
+      assert.ok(Math.abs(m.vals[m.idx('ParamHandRY')] - mPt.y) < 0.05, '无 armRShoulder 时鼠标 Y 自然下移覆盖按键');
+
+      // 5c) 可选 deskLean：按中区 B 键时身体向左倾身侧移，同时经逆变换保持指尖精确落在真实 B 键帽上；按 H 键向右倾身；reducedMotion 归零
+      const lCfg = {
+        ...spCfg,
+        deskLean: { shiftX: 14, tiltDeg: 6.5, bounceY: 2.2, follow: 0.42, mouseShiftX: 9, anchorRest: 0.72, pivotY: 236 },
+      };
+      const ml = mkModel(splineSpec);
+      const cl = new Live2d.Live2dController(ml.model, { ...soloBundle, config: lCfg });
+      const dl = new Desk.DeskState();
+      dl.onKey({ key: 'B', row: 2, col: 4, hand: 'left', hold: true }, 54000);
+      for (let i = 1; i <= 40; i++) cl.step(54000 + i * 16, { desk: dl, state: 'idle', petDesk: spDesk });
+      assert.ok(cl.deskLeanX < -10 && cl.deskLeanRad < -0.07, `按 B 键应明显向左倾身侧移，实得 x=${cl.deskLeanX}, rad=${cl.deskLeanRad}`);
+      const bLocalX = ml.vals[ml.idx('ParamHandRX')];
+      const bLocalY = ml.vals[ml.idx('ParamHandRY')];
+      assert.ok(bLocalX > 150, `倾身补偿后右手局部 X 应显著收回减少拉扯，实得 ${bLocalX}`);
+      const cL = Math.cos(cl.deskLeanRad), sL = Math.sin(cl.deskLeanRad);
+      const wxB = 144 + cl.deskLeanX + (bLocalX - 144) * cL - (bLocalY - 236) * sL;
+      const wyB = 236 + cl.deskLeanY + (bLocalX - 144) * sL + (bLocalY - 236) * cL;
+      const bKr = Desk.keyRect(2, 4);
+      const bWorld = Desk.mapDeskPoint(spDesk, bKr.cx, bKr.cy);
+      assert.ok(Math.abs(wxB - bWorld.x) < 0.35 && Math.abs(wyB - (bWorld.y + 1.2)) < 0.35, `正变换回世界坐标应精准落在 B 键帽 (${bWorld.x.toFixed(1)},${(bWorld.y+1.2).toFixed(1)})，实得 (${wxB.toFixed(1)},${wyB.toFixed(1)})`);
+      dl.onKeyUp({ key: 'B', row: 2, col: 4 }, 55000);
+      dl.onKey({ key: 'H', row: 1, col: 5, hand: 'right', hold: true }, 55020);
+      for (let i = 1; i <= 45; i++) cl.step(55020 + i * 16, { desk: dl, state: 'idle', petDesk: spDesk });
+      assert.ok(cl.deskLeanX > 8 && cl.deskLeanRad > 0.05, `按 H 键左手右探应向右倾身，实得 x=${cl.deskLeanX}, rad=${cl.deskLeanRad}`);
+      cl.step(56000, { desk: dl, state: 'idle', petDesk: spDesk, reducedMotion: true });
+      assert.equal(cl.deskLeanX, 0, 'reducedMotion 下 deskLeanX 归零');
+      assert.equal(cl.deskLeanRad, 0, 'reducedMotion 下 deskLeanRad 归零');
+
+      // 双手交替往中间够（G 区 ↔ H 区，每秒 4 键）：两手贡献相互抵消，身体不随每个键左右来回摇
+      {
+        const ma = mkModel(splineSpec);
+        const ca = new Live2d.Live2dController(ma.model, { ...soloBundle, config: lCfg });
+        const da = new Desk.DeskState();
+        let t = 60000, next = t, k = 0, lo = Infinity, hi = -Infinity;
+        for (let i = 0; i < 300; i++) {
+          t += 8;
+          if (t >= next) { da.onKey({ key: `K${k}`, row: 1, col: k % 2 ? 5 : 3, hand: k % 2 ? 'right' : 'left' }, t); k++; next += 250; }
+          ca.step(t, { desk: da, state: 'idle', petDesk: spDesk });
+          if (i > 150) { lo = Math.min(lo, ca.deskLeanX); hi = Math.max(hi, ca.deskLeanX); }
+        }
+        assert.ok(hi - lo < 6, `双手交替跨中区敲击时侧移峰峰值应 < 6px，实得 ${(hi - lo).toFixed(2)}`);
+      }
+      // 握鼠时画面左手代敲最右侧 Esc：局部目标超出 ParamHandLX 上限时身体多侧移一点，指尖仍落在键帽上
+      {
+        const mm = mkModel(splineSpec);
+        const cm = new Live2d.Live2dController(mm.model, { ...soloBundle, config: lCfg });
+        const dm = new Desk.DeskState();
+        const t = 70000;
+        dm.onMouseMove(0.2, 0.5, t); dm.onMouseMove(0.8, 0.5, t + 30); dm.smx = 0.8; dm.smy = 0.5;
+        cm.step(t + 40, { desk: dm, state: 'idle', petDesk: spDesk });
+        dm.onKey({ key: 'Esc', row: 0, col: 0, hand: 'left', hold: true }, t + 60);
+        for (let i = 1; i <= 60; i++) cm.step(t + 60 + i * 16, { desk: dm, state: 'idle', petDesk: spDesk });
+        const ex = mm.vals[mm.idx('ParamHandLX')], ey = mm.vals[mm.idx('ParamHandLY')];
+        assert.ok(ex < 175.9, `Esc 局部目标应被倾身送回 ParamHandLX 范围内，实得 ${ex}`);
+        const r = cm.deskLeanRad * cm.deskBlend, cE = Math.cos(r), sE = Math.sin(r);
+        const wx = 144 + cm.deskLeanX * cm.deskBlend + (ex - 144) * cE - (ey - 236) * sE;
+        const eKr = Desk.keyRect(0, 0);
+        const eWorld = Desk.mapDeskPoint(spDesk, eKr.cx, eKr.cy);
+        assert.ok(Math.abs(wx - eWorld.x) < 0.8, `握鼠代敲 Esc 指尖应落在键帽上 (${eWorld.x.toFixed(1)})，实得 ${wx.toFixed(1)}`);
+      }
+
+      // 5d) 可选五指盲打 armIk.*.fingers：按指法选手指（ParamFingerL/R），手部锚点 + 手指偏移精确落在键帽上；
+      //     静止时手停在 home 基准键排；握鼠/捂眼回到 0；单指敲击贴图（CatParam*HandDown）保持隐藏
+      {
+        const fSpec = [...splineSpec, ['ParamFingerL', 0, 6, 0], ['ParamFingerR', 0, 6, 0], ['CatParamLeftHandDown', 0, 1, 0], ['CatParamRightHandDown', 0, 1, 0], ['ParamPrivacy', 0, 1, 0]];
+        const fL = { index: [8.69, 9.52], middle: [-2.52, 11.84], ring: [-3.9, 12.1], pinky: [-11.32, 11.93], thumb: [16.02, 9.43], bounce: 0.3, home: [93.7, 194.3] };
+        const fR = { index: [-8.69, 9.52], middle: [2.52, 11.84], ring: [3.9, 12.1], pinky: [11.32, 11.93], thumb: [-16.02, 9.43], bounce: 0.3, home: [174.1, 194.3] };
+        const norm = normalizeLive2dConfig({
+          mode: 'full', idleDeskMs: 3500,
+          armIk: { left: { ...spCfg.armIk.left, fingers: fL }, right: { ...spCfg.armIk.right, fingers: fR } },
+        }, 'character.model3.json');
+        assert.deepEqual(norm.armIk.right.fingers.home, [174.1, 194.3], 'fingers.home 通过配置校验');
+        assert.deepEqual(norm.armIk.left.fingers.index, [8.69, 9.52], 'fingers.index 通过配置校验');
+        const fCfg = { ...spCfg, armIk: norm.armIk };
+        const press = (ev, extra = {}) => {
+          const mf = mkModel(fSpec);
+          const cf = new Live2d.Live2dController(mf.model, { ...soloBundle, config: fCfg });
+          const df = new Desk.DeskState();
+          const t0 = 80000;
+          if (extra.mouse) { df.onMouseMove(0.2, 0.5, t0); df.onMouseMove(0.8, 0.5, t0 + 30); df.smx = 0.8; df.smy = 0.5; }
+          if (ev) df.onKey({ ...ev, hold: true }, t0 + 40);
+          for (let i = 1; i <= 40; i++) cf.step(t0 + 40 + i * 16, { desk: df, state: 'idle', petDesk: spDesk, reducedMotion: true });
+          const v = (id) => mf.vals[mf.idx(id)];
+          return { v, cf };
+        };
+        const rest = press(null);
+        assert.ok(Math.abs(rest.v('ParamHandRX') - 174.1) < 1e-3, '五指模式静止时右手停在 home 基准键排');
+        assert.equal(rest.v('ParamFingerR'), 1, '静止为悬停手势');
+        const cases = [
+          [{ key: 'A', row: 1, col: 0, hand: 'left' }, 'R', 5, fR.pinky],
+          [{ key: 'S', row: 1, col: 1, hand: 'left' }, 'R', 4, fR.ring],
+          [{ key: 'D', row: 1, col: 2, hand: 'left' }, 'R', 3, fR.middle],
+          [{ key: 'F', row: 1, col: 3, hand: 'left' }, 'R', 2, fR.index],
+          [{ key: 'J', row: 1, col: 6, hand: 'right' }, 'L', 2, fL.index],
+          [{ key: 'K', row: 1, col: 7, hand: 'right' }, 'L', 3, fL.middle],
+          [{ key: 'L', row: 1, col: 8, hand: 'right' }, 'L', 4, fL.ring],
+          [{ key: '↵', row: 1, col: 8, hand: 'right' }, 'L', 5, fL.pinky],
+        ];
+        for (const [ev, side, code, off] of cases) {
+          const { v } = press(ev);
+          assert.equal(v(`ParamFinger${side}`), code, `${ev.key} 应用手指编码 ${code}`);
+          const kr = Desk.keyRect(ev.row, ev.col);
+          const kw = Desk.mapDeskPoint(spDesk, kr.cx, kr.cy);
+          const tipX = v(`ParamHand${side}X`) + off[0];
+          const tipY = v(`ParamHand${side}Y`) + off[1];
+          assert.ok(Math.abs(tipX - kw.x) < 0.05 && Math.abs(tipY - (kw.y + 1.2 * 0.3)) < 0.05,
+            `${ev.key} 指尖应落在键帽上 (${kw.x.toFixed(1)},${kw.y.toFixed(1)})，实得 (${tipX.toFixed(1)},${tipY.toFixed(1)})`);
+          assert.equal(v('CatParamLeftHandDown'), 0, '五指模式下旧单指敲击贴图保持隐藏（左）');
+          assert.equal(v('CatParamRightHandDown'), 0, '五指模式下旧单指敲击贴图保持隐藏（右）');
+        }
+        const sp = press({ key: '␣', row: 3, col: 4, hand: 'left' });
+        assert.ok(sp.v('ParamFingerL') === 6 || sp.v('ParamFingerR') === 6, '空格用拇指');
+        const mb = press({ key: 'A', row: 1, col: 0, hand: 'left' }, { mouse: true });
+        assert.equal(mb.v('ParamFingerR'), 1, '握鼠时右手五指悬停在鼠标上');
+        assert.equal(mb.v('ParamFingerL'), 2, '握鼠时左手单手代敲另一半区用食指');
+
+        // 鼠标点击：左键食指、右键中指，指尖落在桌面鼠标对应按键上；旧握鼠贴图的按键反光参数保持 0
+        const fSpecM = [...fSpec, ['ParamMouseLeftDown', 0, 1, 0], ['ParamMouseRightDown', 0, 1, 0]];
+        const click = (left, right) => {
+          const mf = mkModel(fSpecM);
+          const cf = new Live2d.Live2dController(mf.model, { ...soloBundle, config: fCfg });
+          const df = new Desk.DeskState();
+          const t0 = 90000;
+          df.onMouseMove(0.2, 0.5, t0); df.onMouseMove(0.7, 0.5, t0 + 30); df.smx = 0.7; df.smy = 0.5;
+          df.onMouseButton(left, right, t0 + 40);
+          for (let i = 1; i <= 40; i++) cf.step(t0 + 40 + i * 16, { desk: df, state: 'idle', petDesk: spDesk, reducedMotion: true });
+          const v = (id) => mf.vals[mf.idx(id)];
+          const mp = df.mousePos();
+          return { v, mp };
+        };
+        for (const [left, right, code, off, dx] of [[true, false, 2, fR.index, -6.8], [false, true, 3, fR.middle, 6.8]]) {
+          const { v, mp } = click(left, right);
+          assert.equal(v('ParamFingerR'), code, `鼠标${left ? '左' : '右'}键用${left ? '食' : '中'}指`);
+          const bw = Desk.mapDeskPoint(spDesk, mp.x + dx, mp.y + 4.5);
+          const tipX = v('ParamHandRX') + off[0];
+          const tipY = v('ParamHandRY') + off[1];
+          assert.ok(Math.abs(tipX - bw.x) < 0.05 && Math.abs(tipY - (bw.y + 0.4)) < 0.05,
+            `鼠标按键指尖应落在按键上 (${bw.x.toFixed(1)},${bw.y.toFixed(1)})，实得 (${tipX.toFixed(1)},${tipY.toFixed(1)})`);
+          assert.equal(v('ParamMouseLeftDown') + v('ParamMouseRightDown'), 0, '五指模式不叠旧握鼠按键反光');
+        }
+
+        // 鼠标在画面左侧：画面左手握鼠标（左键食指在画面右半边、右键中指在左半边），画面右手留在静止位
+        const spDeskL = { ...spDesk, offsetX: 40, mouseSide: 'left' }; // 键盘右移，鼠标落在画面左手可达范围内
+        const clickL = (left, right) => {
+          const mf = mkModel(fSpecM);
+          const cf = new Live2d.Live2dController(mf.model, { ...soloBundle, config: fCfg });
+          const df = new Desk.DeskState();
+          df.mouseSide = 'left';
+          const t0 = 92000;
+          df.onMouseMove(0.2, 0.5, t0); df.onMouseMove(0.7, 0.5, t0 + 30); df.smx = 0.7; df.smy = 0.5;
+          df.onMouseButton(left, right, t0 + 40);
+          for (let i = 1; i <= 40; i++) cf.step(t0 + 40 + i * 16, { desk: df, state: 'idle', petDesk: spDeskL, reducedMotion: true });
+          return { v: (id) => mf.vals[mf.idx(id)], mp: df.mousePos() };
+        };
+        for (const [left, right, code, off, dx] of [[true, false, 2, fL.index, 6.8], [false, true, 3, fL.middle, -6.8]]) {
+          const { v, mp } = clickL(left, right);
+          assert.equal(v('ParamFingerL'), code, `左侧鼠标${left ? '左' : '右'}键用画面左手${left ? '食' : '中'}指`);
+          const bw = Desk.mapDeskPoint(spDeskL, mp.x + dx, mp.y + 4.5);
+          const tipX = v('ParamHandLX') + off[0];
+          const tipY = v('ParamHandLY') + off[1];
+          assert.ok(Math.abs(tipX - bw.x) < 0.05 && Math.abs(tipY - (bw.y + 0.4)) < 0.05,
+            `左侧鼠标按键指尖应落在按键上 (${bw.x.toFixed(1)},${bw.y.toFixed(1)})，实得 (${tipX.toFixed(1)},${tipY.toFixed(1)})`);
+          assert.equal(v('ParamFingerR'), 1, '画面右手不去握鼠标，保持悬停');
+          assert.ok(Math.abs(v('ParamHandRX') - fR.home[0]) < 0.05, '画面右手停在自己的基准键位');
+        }
+
+        // 组合键：同一只手小指按住 Shift/Ctrl，再用食指/中指/无名指按键 → 7/8/9，按键手指仍精确落在键帽上
+        const fC = { ...fR, pinkyIndex: [-9.73, 11.67], pinkyMiddle: [1.14, 10.72], pinkyRing: [3.56, 11.15] };
+        const normC = normalizeLive2dConfig({ mode: 'full', armIk: { left: { ...spCfg.armIk.left, fingers: fL }, right: { ...spCfg.armIk.right, fingers: fC } } }, 'character.model3.json');
+        assert.deepEqual(normC.armIk.right.fingers.pinkyMiddle, [1.14, 10.72], '组合手势偏移通过配置校验');
+        const comboCfg = { ...spCfg, armIk: normC.armIk };
+        const fSpec9 = fSpec.map((x) => (x[0] === 'ParamFingerL' || x[0] === 'ParamFingerR' ? [x[0], 0, 9, 0] : x));
+        const combo = (mod, ev) => {
+          const mf = mkModel(fSpec9);
+          const cf = new Live2d.Live2dController(mf.model, { ...soloBundle, config: comboCfg });
+          const df = new Desk.DeskState();
+          const t0 = 95000;
+          df.onKey({ ...mod, hold: true }, t0);
+          df.onKey({ ...ev, hold: true }, t0 + 120);
+          for (let i = 1; i <= 40; i++) cf.step(t0 + 120 + i * 16, { desk: df, state: 'idle', petDesk: spDesk, reducedMotion: true });
+          return (id) => mf.vals[mf.idx(id)];
+        };
+        const shift = { key: '⇧', row: 2, col: 0, hand: 'left' };
+        for (const [ev, code, off] of [
+          [{ key: 'F', row: 1, col: 3, hand: 'left' }, 7, fC.pinkyIndex],
+          [{ key: 'C', row: 2, col: 2, hand: 'left' }, 8, fC.pinkyMiddle],
+          [{ key: 'X', row: 2, col: 1, hand: 'left' }, 9, fC.pinkyRing],
+        ]) {
+          const v = combo(shift, ev);
+          assert.equal(v('ParamFingerR'), code, `Shift+${ev.key} 用组合手势 ${code}`);
+          const kr = Desk.keyRect(ev.row, ev.col);
+          const kw = Desk.mapDeskPoint(spDesk, kr.cx, kr.cy);
+          assert.ok(Math.abs(v('ParamHandRX') + off[0] - kw.x) < 0.05, `Shift+${ev.key} 按键手指落在键帽上`);
+        }
+        assert.equal(combo({ key: 'Ctrl', row: 3, col: 0, hand: 'left' }, { key: 'C', row: 2, col: 2, hand: 'left' })('ParamFingerR'), 8, 'Ctrl+C 同样用组合手势');
+        assert.equal(combo(shift, { key: 'A', row: 1, col: 0, hand: 'left' })('ParamFingerR'), 5, 'Shift+A（同为小指）保持单小指');
+        assert.equal(combo(shift, { key: 'J', row: 1, col: 6, hand: 'right' })('ParamFingerL'), 2, '另一只手按 J 不受这只手的 Shift 影响');
+      }
+
+      // 5e) 桌前小生活（非减弱动效）：连续退格皱眉、回车点头、视线跟手、打字节奏、停手后的待机小动作；减弱动效时全部关闭
+      {
+        const fSpecL = [...splineSpec, ['ParamFingerL', 0, 9, 0], ['ParamFingerR', 0, 9, 0], ['ParamAngleY', -30, 30, 0], ['ParamEyeBallX', -1, 1, 0]];
+        const fL = { index: [8.69, 9.52], middle: [-0.32, 13.05], ring: [-2.69, 13.22], pinky: [-11.32, 11.93], thumb: [16.02, 9.43], home: [93.7, 194.3] };
+        const fR = { index: [-8.69, 9.52], middle: [0.32, 13.05], ring: [2.69, 13.22], pinky: [11.32, 11.93], thumb: [-16.02, 9.43], home: [174.1, 194.3] };
+        const lifeCfg = { ...spCfg, armIk: normalizeLive2dConfig({ mode: 'full', armIk: { left: { ...spCfg.armIk.left, fingers: fL }, right: { ...spCfg.armIk.right, fingers: fR } } }, 'character.model3.json').armIk };
+        const mkLife = (reducedMotion = false) => {
+          const mf = mkModel(fSpecL);
+          const cf = new Live2d.Live2dController(mf.model, { ...soloBundle, config: lifeCfg });
+          const df = new Desk.DeskState();
+          let t = 200000;
+          const run = (ms, fn) => { const end = t + ms; while (t < end) { t += 16; if (fn) fn(t); cf.step(t, { desk: df, state: 'idle', petDesk: spDesk, reducedMotion }); } };
+          const key = (ev) => { df.onKey(ev, t); };
+          run(100);
+          return { mf, cf, df, run, key, v: (id) => mf.vals[mf.idx(id)] };
+        };
+        const bs = { key: '⌫', row: 0, col: 8, hand: 'right' };
+        {
+          const s = mkLife();
+          for (let i = 0; i < 3; i++) { s.key(bs); s.run(150); }
+          s.run(300);
+          assert.ok(s.cf.life.frown > 0.5, `连续退格三次应皱眉（frown=${s.cf.life.frown.toFixed(2)}）`);
+          s.run(2500);
+          assert.ok(s.cf.life.frown < 0.1, '停止退格后眉头舒展');
+        }
+        {
+          const s = mkLife();
+          s.run(200);
+          const base = s.v('ParamAngleY');
+          s.key({ key: '↵', row: 1, col: 8, hand: 'right' });
+          s.run(260);
+          assert.ok(s.cf.life.nod > 0.5 && s.v('ParamAngleY') < base - 2, `回车时点头（nod=${s.cf.life.nod.toFixed(2)}, angleY ${base.toFixed(1)}→${s.v('ParamAngleY').toFixed(1)}）`);
+          s.run(700);
+          assert.equal(s.cf.life.nod, 0, '点头 0.5 秒内收回');
+        }
+        {
+          // 眼睛先扫到键位、头随后慢慢跟过去（双手交替快打时头停在中间）
+          const s = mkLife();
+          for (let i = 0; i < 6; i++) { s.key({ key: 'A', row: 1, col: 0, hand: 'left' }); s.run(300); }
+          const headRight = s.cf.lookX;
+          s.key({ key: 'L', row: 1, col: 8, hand: 'right' });
+          s.run(200);
+          const eyeLeft = s.v('ParamEyeBallX');
+          const headStill = s.cf.lookX;
+          for (let i = 0; i < 6; i++) { s.key({ key: 'L', row: 1, col: 8, hand: 'right' }); s.run(300); }
+          const headLeft = s.cf.lookX;
+          assert.ok(headRight > 0.2 && headLeft < -0.2, `头随按键区域转向（A 区 ${headRight.toFixed(2)}，L 区 ${headLeft.toFixed(2)}）`);
+          assert.ok(eyeLeft < headStill - 0.2, `眼睛比头先扫到新键位（眼 ${eyeLeft.toFixed(2)}，头 ${headStill.toFixed(2)}）`);
+        }
+        {
+          const s = mkLife();
+          for (let i = 0; i < 12; i++) { s.key({ key: i % 2 ? 'J' : 'F', row: 1, col: i % 2 ? 6 : 3, hand: i % 2 ? 'right' : 'left' }); s.run(80); }
+          assert.ok(s.cf.life.liftScale < 0.8, `快打抬手幅度变小（${s.cf.life.liftScale.toFixed(2)}）`);
+          s.run(1500);
+          for (let i = 0; i < 6; i++) { s.key({ key: 'F', row: 1, col: 3, hand: 'left' }); s.run(450); }
+          assert.ok(s.cf.life.liftScale > 1.3, `慢打抬手幅度变大（${s.cf.life.liftScale.toFixed(2)}）`);
+        }
+        {
+          const rnd = Math.random;
+          Math.random = () => 0.01; // 固定选到“手指轮流轻点”
+          try {
+            const s = mkLife();
+            s.key({ key: 'F', row: 1, col: 3, hand: 'left' });
+            s.run(1000);
+            assert.equal(s.cf.life.fidget, null, '刚停手时不做小动作');
+            const seen = new Set();
+            s.run(2600, () => { seen.add(s.v('ParamFingerL')); seen.add(s.v('ParamFingerR')); });
+            assert.ok(seen.has(5) && seen.has(4) && seen.has(3) && seen.has(2), `停手后手指轮流轻点（出现过 ${[...seen].sort().join(',')}）`);
+            s.key({ key: 'J', row: 1, col: 6, hand: 'right' });
+            s.run(32);
+            assert.equal(s.cf.life.fidget, null, '一按键立刻打断小动作');
+          } finally {
+            Math.random = rnd;
+          }
+        }
+        {
+          const s = mkLife(true);
+          for (let i = 0; i < 3; i++) { s.key(bs); s.run(150); }
+          s.key({ key: '↵', row: 1, col: 8, hand: 'right' });
+          s.run(3500);
+          assert.ok(!s.cf.life.live && s.cf.life.frown === 0 && s.cf.life.nod === 0 && s.cf.life.fidget === null, '减弱动效时桌前小生活全部关闭');
+        }
+      }
+    }
+
+    // 6) 深睡循环参数 ParamSleepCycle：深睡推进 [0,1)、减少动态效果固定展示 0.52、清醒归零
+    {
+      const slpSpec = [['ParamSleepMode', 0, 1, 0], ['ParamSleepCycle', 0, 1, 0], ['ParamBreath', 0, 1, 0]];
+      const m = mkModel(slpSpec);
+      const c = new Live2d.Live2dController(m.model, { ...soloBundle, config: v32Cfg });
+      c.step(60000, { desk: null, state: 'idle' });
+      assert.equal(m.vals[m.idx('ParamSleepMode')], 0);
+      assert.equal(m.vals[m.idx('ParamSleepCycle')], 0, '清醒态 ParamSleepCycle 为 0');
+      for (let i = 1; i <= 20; i++) c.step(60000 + i * 50, { desk: null, state: 'sleep' });
+      assert.equal(m.vals[m.idx('ParamSleepMode')], 1);
+      const c1 = m.vals[m.idx('ParamSleepCycle')];
+      assert.ok(c1 > 0.1 && c1 < 0.9, `深睡态 ParamSleepCycle 应随时间推进，实得 ${c1}`);
+      c.step(61500, { desk: null, state: 'sleep', reducedMotion: true });
+      assert.ok(Math.abs(m.vals[m.idx('ParamSleepCycle')] - 0.52) < 0.001, '减少动态效果时定格展示完整 z z Z');
+      c.step(61600, { desk: null, state: 'idle' });
+      assert.equal(m.vals[m.idx('ParamSleepCycle')], 0, '醒来后 ParamSleepCycle 归零');
+    }
+
+    // 7) 纯 Live2D 包支持可选按状态图片覆盖（无 idle 仍保持 kind="live2d"，preview 兜底 idle）
+    {
+      const ovDir = path.join(root, 'l2d-state-override');
+      fs.mkdirSync(ovDir, { recursive: true });
+      fs.writeFileSync(path.join(ovDir, 'm.moc3'), fakeMoc3);
+      fs.writeFileSync(path.join(ovDir, 't.png'), tinyPng);
+      fs.writeFileSync(path.join(ovDir, 'preview.png'), tinyPng);
+      fs.writeFileSync(path.join(ovDir, 'think.png'), tinyPng);
+      fs.writeFileSync(path.join(ovDir, 'wave.png'), tinyPng);
+      fs.writeFileSync(path.join(ovDir, 'm.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['t.png'] } }));
+      fs.writeFileSync(path.join(ovDir, 'pet.json'), JSON.stringify({
+        name: 'OverrideLive2D',
+        states: { think: 'think.png', wave: 'wave.png' },
+        live2d: { model: 'm.model3.json', mode: 'full', preview: 'preview.png' },
+      }));
+      const ovPack = packs.importPetPack(ovDir);
+      assert.equal(ovPack.kind, 'live2d', '无 states.idle 时保持 kind=live2d');
+      assert.deepEqual(ovPack.states, { think: 'think.png', wave: 'wave.png' });
+      const listed = packs.listPetPacks().find((x) => x.id === ovPack.id);
+      assert.deepEqual(listed.states, { think: 'think.png', wave: 'wave.png' }, 'listPetPacks 保留按状态覆盖表');
+      const imgs = packs.petPackImages(ovPack.id);
+      assert.equal(imgs.kind, 'live2d');
+      assert.ok(imgs.images.idle?.startsWith('data:image/png;base64,'), 'preview.png 继续兜底 images.idle');
+      assert.ok(imgs.images.think?.startsWith('data:image/png;base64,'), 'petPackImages 返回 think 覆盖图');
+      assert.ok(imgs.images.wave?.startsWith('data:image/png;base64,'), 'petPackImages 返回 wave 覆盖图');
+      assert.equal(imgs.images.work, undefined, '未配置的状态不注入图片，交给 Live2D 渲染');
+      packs.removePetPack(ovPack.id);
+    }
+
+    // 8) Live2D actionClips（透明 WebM VP9+Alpha / 动图片段）：魔数校验、安全路径与体积上限、懒加载与损坏拦截
+    {
+      const live2dCore = require('../build/core/pet-live2d.js');
+      const fakeWebm = Buffer.concat([
+        Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84]),
+        Buffer.from('webm', 'ascii'),
+        Buffer.alloc(32),
+      ]);
+      const fakeMkv = Buffer.concat([
+        Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x88]),
+        Buffer.from('matroska', 'ascii'),
+        Buffer.alloc(16),
+      ]);
+      assert.equal(live2dCore.detectClipMime(fakeWebm), 'video/webm', 'EBML+webm 识别为 video/webm');
+      assert.equal(live2dCore.detectClipMime(fakeMkv), null, '非 webm DocType 的 EBML 容器被拦截');
+      assert.equal(live2dCore.detectClipMime(tinyPng), 'image/png', 'PNG 动图支持作为 actionClip');
+      assert.equal(live2dCore.detectClipMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), null, '无透明通道的 JPEG 不作为透明动作片段接收');
+      assert.equal(live2dCore.detectClipMime(Buffer.from('<script>alert(1)</script>')), null, '脚本/HTML 内容被拦截');
+      assert.equal(live2dCore.LIVE2D_CLIP_MAX, 20 * 1024 * 1024, '单动作片段上限为 20 MB');
+
+      const clipDir = path.join(root, 'l2d-action-clips');
+      fs.mkdirSync(path.join(clipDir, 'clips'), { recursive: true });
+      fs.mkdirSync(path.join(clipDir, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(clipDir, 'm.moc3'), fakeMoc3);
+      fs.writeFileSync(path.join(clipDir, 't.png'), tinyPng);
+      fs.writeFileSync(path.join(clipDir, 'preview.png'), tinyPng);
+      fs.writeFileSync(path.join(clipDir, 'assets', 'work_laptop_overlay.png'), tinyPng);
+      fs.writeFileSync(path.join(clipDir, 'clips', 'celebrate.webm'), fakeWebm);
+      fs.writeFileSync(path.join(clipDir, 'clips', 'restock.webm'), fakeWebm);
+      fs.writeFileSync(path.join(clipDir, 'clips', 'work1.webm'), fakeWebm);
+      fs.writeFileSync(path.join(clipDir, 'm.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['t.png'] } }));
+      fs.writeFileSync(path.join(clipDir, 'pet.json'), JSON.stringify({
+        name: 'ClipLive2D',
+        kind: 'live2d',
+        live2d: {
+          model: 'm.model3.json',
+          mode: 'full',
+          preview: 'preview.png',
+          workLaptopOverlay: 'assets/work_laptop_overlay.png',
+          actionClips: {
+            celebrate: { file: 'clips/celebrate.webm', durationMs: 8833, stillMs: 4500 },
+            restock: 'clips/restock.webm',
+            work1: { file: 'clips/work1.webm', durationMs: 6000, stillMs: 2375, loop: true, bottomShow: 0.615 },
+          },
+          actionTransitions: {
+            'work1->celebrate': { file: 'clips/celebrate.webm', durationMs: 1393, stillMs: 0, endsAt: 'peak', bottomShow: 0.587, keepsWorkLaptop: true },
+            'celebrate->restock': { file: 'clips/restock.webm', durationMs: 1393, stillMs: 0, endsAt: 'peak', softExit: true },
+          },
+        },
+      }));
+      const clipPack = packs.importPetPack(clipDir);
+      assert.equal(clipPack.kind, 'live2d');
+      assert.equal(clipPack.live2d.workLaptopOverlay, 'assets/work_laptop_overlay.png', 'workLaptopOverlay 路径规范化并保留');
+      assert.equal(clipPack.live2d.actionTransitions['work1->celebrate'].keepsWorkLaptop, true, '保留 keepsWorkLaptop 标记');
+      assert.equal(clipPack.live2d.actionTransitions['celebrate->restock'].softExit, true, '保留 softExit 标记');
+      assert.deepEqual(clipPack.live2d.actionClips, {
+        celebrate: { file: 'clips/celebrate.webm', durationMs: 8833, stillMs: 4500 },
+        restock: { file: 'clips/restock.webm' },
+        work1: { file: 'clips/work1.webm', durationMs: 6000, stillMs: 2375, loop: true, bottomShow: 0.615 },
+      });
+      const clipMeta = packs.petPackImages(clipPack.id);
+      assert.equal(clipMeta.live2d.actionClips.celebrate.durationMs, 8833, 'petPackImages 保留轻量 actionClips 元数据');
+      assert.equal(clipMeta.live2d.actionClips.work1.loop, true, 'petPackImages 保留 loop 标记');
+      assert.equal(clipMeta.live2d.actionClips.work1.bottomShow, 0.615, 'petPackImages 保留 bottomShow 对齐系数');
+      assert.equal(clipMeta.actionClips, undefined, 'petPackImages 不携带二进制视频数据');
+      const clipBundle = packs.petLive2dData(clipPack.id);
+      assert.ok(clipBundle && clipBundle.actionClips && clipBundle.actionClips.celebrate && clipBundle.actionClips.restock && clipBundle.actionClips.work1, 'petLive2dData 按需返回 actionClips 资产');
+      assert.ok(clipBundle.workLaptopOverlay && clipBundle.workLaptopOverlay.mime === 'image/png' && Buffer.from(clipBundle.workLaptopOverlay.data).equals(tinyPng), 'petLive2dData 返回 workLaptopOverlay 透明叠图资产');
+      assert.equal(clipBundle.actionTransitions['work1->celebrate'].keepsWorkLaptop, true, 'bundle 保留 keepsWorkLaptop');
+      assert.equal(clipBundle.actionTransitions['celebrate->restock'].softExit, true, 'bundle 保留 softExit');
+      assert.equal(clipBundle.actionClips.celebrate.mime, 'video/webm');
+      assert.equal(clipBundle.actionClips.celebrate.durationMs, 8833);
+      assert.equal(clipBundle.actionClips.celebrate.stillMs, 4500);
+      assert.equal(clipBundle.actionClips.work1.loop, true);
+      assert.equal(clipBundle.actionClips.work1.bottomShow, 0.615);
+      assert.ok(clipBundle.actionClips.celebrate.data instanceof Uint8Array && Buffer.from(clipBundle.actionClips.celebrate.data).equals(fakeWebm));
+      assert.equal(clipBundle.actionClips.restock.mime, 'video/webm');
+      assert.ok(packs.listPetPacks().some((p) => p.id === clipPack.id && p.live2d?.actionClips?.celebrate?.file === 'clips/celebrate.webm'), 'listPetPacks 校验并保留 actionClips');
+
+      // 篡改已存储片段魔数 → verifyStoredLive2d / listPetPacks / petLive2dData 全部安全拦截
+      const storedClip = path.join(packs.petsDir(), clipPack.id, 'live2d', 'clips', 'celebrate.webm');
+      fs.writeFileSync(storedClip, Buffer.from('CORRUPTED_CLIP_DATA'));
+      assert.equal(packs.petLive2dData(clipPack.id), null, '已存储动作片段被破坏时 petLive2dData 返回 null');
+      assert.equal(packs.listPetPacks().some((p) => p.id === clipPack.id), false, '已存储动作片段被破坏时 listPetPacks 自动跳过');
+      packs.removePetPack(clipPack.id);
+
+      // 安全拦截：路径穿越、非法魔数、单片段超 20 MB
+      const badClipDir = path.join(root, 'l2d-bad-clip');
+      fs.mkdirSync(badClipDir, { recursive: true });
+      fs.writeFileSync(path.join(badClipDir, 'm.moc3'), fakeMoc3);
+      fs.writeFileSync(path.join(badClipDir, 't.png'), tinyPng);
+      fs.writeFileSync(path.join(badClipDir, 'bad.webm'), Buffer.from('NOT_A_WEBM'));
+      fs.writeFileSync(path.join(badClipDir, 'm.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['t.png'] } }));
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadClip', live2d: { model: 'm.model3.json', actionClips: { celebrate: '../escape.webm' } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /上级目录/, 'actionClips 禁止路径穿越');
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadClip', live2d: { model: 'm.model3.json', actionClips: { celebrate: 'bad.webm' } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /WebM/, 'actionClips 拦截非法文件头');
+      fs.writeFileSync(path.join(badClipDir, 'huge.webm'), fakeWebm);
+      fs.truncateSync(path.join(badClipDir, 'huge.webm'), 20 * 1024 * 1024 + 1);
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'HugeClip', live2d: { model: 'm.model3.json', actionClips: { celebrate: 'huge.webm' } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /超过 20 MB/, 'actionClips 拦截超过 20 MB 的单片段');
+      fs.writeFileSync(path.join(badClipDir, 'ok.webm'), fakeWebm);
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadBottomShow', live2d: { model: 'm.model3.json', actionClips: { work1: { file: 'ok.webm', loop: true, bottomShow: 0.2 } } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /bottomShow 必须是 0\.3 到 1/, 'actionClips 拦截越界 bottomShow');
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadBottomShow2', live2d: { model: 'm.model3.json', actionClips: { work1: { file: 'ok.webm', loop: true, bottomShow: 1.5 } } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /bottomShow 必须是 0\.3 到 1/, 'actionClips 拦截大于 1 的 bottomShow');
+      // 支持 506+ 过渡大包（>64 KB pet.json + 506 条独立 actionTransitions 文件 + petLive2dClip 白名单按需读取 + 1024 上限）；clipBreathAnchor 合法往返与越界拦截
+      const manyMap = {};
+      for (let i = 1; i <= 66; i++) manyMap[`act${i}`] = { file: 'ok.webm', durationMs: 1200 };
+      const transDir = path.join(badClipDir, 'clips', 'transitions');
+      fs.mkdirSync(transDir, { recursive: true });
+      const transMap = {};
+      const nodes23 = Array.from({ length: 23 }, (_, i) => `node${String(i + 1).padStart(2, '0')}`);
+      for (const a of nodes23) {
+        for (const b of nodes23) {
+          if (a === b) continue;
+          const rel = `clips/transitions/${a}__to__${b}.webm`;
+          fs.writeFileSync(path.join(badClipDir, rel), fakeWebm);
+          const key = (a === 'node01' && b === 'node02') ? `${a}__to__${b}` : `${a}->${b}`;
+          transMap[key] = { file: rel, durationMs: 2600, stillMs: 1300, ...(a === 'node01' && b === 'node03' ? { endsAt: 'idle' } : {}) };
+        }
+      }
+      transMap['node01->node01'] = 'ok.webm'; // 同节点自环自动忽略
+      const manifestJson = JSON.stringify({
+        name: 'Full506Pack',
+        live2d: { model: 'm.model3.json', clipBreathAnchor: 0.3, actionClips: manyMap, actionTransitions: transMap },
+      }, null, 2);
+      assert.ok(Buffer.byteLength(manifestJson, 'utf8') > 64 * 1024, '506 条过渡清单超过旧 64 KB pet.json 上限');
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), manifestJson);
+      const manyImp = packs.importPetPack(badClipDir);
+      assert.equal(Object.keys(manyImp.live2d.actionClips || {}).length, 66, 'actionClips 支持超过旧 64 条上限完整导入');
+      assert.equal(Object.keys(manyImp.live2d.actionTransitions || {}).length, 506, '506 条有向 A→B 过渡全部校验并复制导入');
+      assert.equal(manyImp.live2d.actionTransitions['node01->node02'].file, 'clips/transitions/node01__to__node02.webm', '__to__ 键名规范化为 ->');
+      assert.equal(manyImp.live2d.actionTransitions['node01->node03'].endsAt, 'idle', '保留 endsAt=idle 标记');
+      assert.equal(manyImp.live2d.actionTransitions['node01->node01'], undefined, '自环过渡自动忽略');
+      const manyBnd = packs.petLive2dData(manyImp.id);
+      assert.equal(Object.keys(manyBnd.actionClips || {}).length, 66);
+      assert.equal(Object.keys(manyBnd.actionTransitions || {}).length, 506);
+      const fetchedTr = packs.petLive2dClip(manyImp.id, 'clips/transitions/node01__to__node02.webm');
+      assert.ok(fetchedTr && fetchedTr.mime === 'video/webm' && Buffer.from(fetchedTr.data).equals(fakeWebm), 'petLive2dClip 按需读取已声明过渡片段');
+      assert.equal(packs.petLive2dClip(manyImp.id, '../pet.json'), null, 'petLive2dClip 拦截路径穿越');
+      assert.equal(packs.petLive2dClip(manyImp.id, 'm.moc3'), null, 'petLive2dClip 拦截未在 actionClips/actionTransitions 声明的文件');
+      assert.equal(manyImp.live2d.clipBreathAnchor, 0.3, 'clipBreathAnchor 合法值往返保留');
+      packs.removePetPack(manyImp.id);
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadEndsAt', live2d: { model: 'm.model3.json', actionTransitions: { 'a->b': { file: 'ok.webm', endsAt: 'invalid' } } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /endsAt/, 'actionTransitions 拦截非法 endsAt');
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadTrEscape', live2d: { model: 'm.model3.json', actionTransitions: { 'a->b': '../escape.webm' } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /上级目录/, 'actionTransitions 禁止路径穿越');
+      fs.writeFileSync(path.join(badClipDir, 'pet.json'), JSON.stringify({ name: 'BadBreathAnchor', live2d: { model: 'm.model3.json', clipBreathAnchor: 1.5, actionClips: { act1: 'ok.webm' } } }));
+      assert.throws(() => packs.importPetPack(badClipDir), /clipBreathAnchor/, 'clipBreathAnchor 拦截越界值');
+      fs.rmSync(clipDir, { recursive: true, force: true });
+      fs.rmSync(badClipDir, { recursive: true, force: true });
+    }
+
+    // 9) 任意播中 A → B 直达过渡路由（actionTransitions 与 tr_A_to_B 均支持；peak 直切 B 峰值收尾、idle 完结不重播 B、缺失平滑回落）
+    {
+      assert.deepEqual(Live2d.parseDirectTransitionKey('warmup->headPat'), { from: 'warmup', to: 'headPat' });
+      assert.deepEqual(Live2d.parseDirectTransitionKey('warmup__to__headPat'), { from: 'warmup', to: 'headPat' });
+      assert.deepEqual(Live2d.parseDirectTransitionKey('tr_warmup_to_headPat'), { from: 'warmup', to: 'headPat' });
+      assert.equal(Live2d.parseDirectTransitionKey('warmup->warmup'), null);
+
+      const makeMockClip = (key, durationMs, stillMs, extra = {}) => ({
+        key,
+        path: `clips/${key}.webm`,
+        relUrl: '',
+        mime: 'video/webm',
+        url: '',
+        video: { readyState: 4, videoWidth: 1152, videoHeight: 896, seeking: false, paused: false, ended: false, currentTime: 0, duration: durationMs / 1000, playbackRate: 1, loop: Boolean(extra.loop), play() { this.paused = false; }, pause() { this.paused = true; } },
+        img: null,
+        tex: {},
+        durationMs,
+        stillMs,
+        naturalDurationMs: durationMs,
+        loop: Boolean(extra.loop),
+        bottomShow: 0,
+        endsAt: extra.endsAt || 'peak',
+        isTransition: Boolean(extra.isTransition),
+        lazy: false,
+        loading: false,
+        ready: true,
+        failed: false,
+        lastFrameTime: 0,
+        uploaded: true,
+        hasFrame: true,
+        lastW: 1152,
+        lastH: 896,
+      });
+
+      const view = new Live2d.Live2dView(null);
+      view.status = 'ready';
+      view.model = {};
+      view.gl = {};
+      view.ctrl = { deskBlend: 0, deskPose: 0, lookX: 0, lookY: 0, lastAt: 0, step() {} };
+      const clipA = makeMockClip('warmup', 3600, 1600);
+      const clipB = makeMockClip('headPat', 3200, 1200);
+      const clipC = makeMockClip('shoulderR', 3000, 1400);
+      const clipTrAB = makeMockClip('tr:warmup->headPat', 2000, 1000, { isTransition: true, endsAt: 'peak' });
+      const clipTrBC = makeMockClip('tr_headPat_to_shoulderR', 1800, 900, { isTransition: false, endsAt: 'idle' });
+      view.actionClips.set('warmup', clipA);
+      view.actionClips.set('headPat', clipB);
+      view.actionClips.set('shoulderR', clipC);
+      view.actionClips.set('tr_headPat_to_shoulderR', clipTrBC);
+      view._transitionClipsByKey.set('tr:warmup->headPat', clipTrAB);
+      view.actionTransitions.set('warmup->headPat', clipTrAB);
+      view.actionTransitions.set('headPat->shoulderR', clipTrBC);
+
+      assert.equal(view.hasDirectTransition('warmup', 'headPat'), true);
+      assert.equal(view.hasDirectTransition('headPat', 'shoulderR'), true);
+      assert.equal(view.hasDirectTransition('warmup', 'shoulderR'), false);
+
+      // (a) warmup 播至 1500ms（峰值附近）时触发 headPat → 零 windDown 直接播 tr:warmup->headPat
+      let t = 10000;
+      view.step(t, { state: 'idle', action: 'warmup', actionSerial: 1 });
+      t += 1500;
+      view.step(t, { state: 'idle', action: 'warmup', actionSerial: 1 });
+      assert.equal(view.activeClipInfo().action, 'warmup');
+      t += 16;
+      view.step(t, { state: 'idle', action: 'headPat', actionSerial: 2 });
+      const mid = view.activeClipInfo();
+      assert.equal(mid.action, 'tr:warmup->headPat', '播中触发 headPat 直接切入 warmup->headPat 过渡桥');
+      assert.equal(mid.bridge, true);
+      assert.equal(mid.directTransition, true);
+      assert.equal(mid.windDown, false, '不触发退回待机的 windDown');
+      assert.equal(view.isClipPending(), true, '直达过渡桥期间挂起控制器倒计时');
+
+      // (b) 过渡桥播完 → 无缝接续 headPat 并直接从峰值 stillMs (1200ms) 起播恢复段，不回待机从 0ms 重播
+      t += 2000;
+      view.step(t, { state: 'idle', action: 'headPat', actionSerial: 2 });
+      const after = view.activeClipInfo();
+      assert.equal(after.action, 'headPat', '过渡桥结束后接续目标动作 headPat');
+      assert.equal(after.bridge, false);
+      assert.equal(after.seekStartMs, 1200, '目标动作从峰值 stillMs (1200ms) 无缝续播恢复段');
+      assert.equal(view._clipPlay.directSwap, true, '直达无缝切换保持满不透明度不闪待机');
+
+      // (c) endsAt='idle' 的过渡（headPat->shoulderR via tr_headPat_to_shoulderR）：播完直接回待机不重播 shoulderR
+      t += 400;
+      view.step(t, { state: 'idle', action: 'headPat', actionSerial: 2 });
+      t += 16;
+      view.step(t, { state: 'idle', action: 'shoulderR', actionSerial: 3 });
+      assert.equal(view.activeClipInfo().action, 'tr_headPat_to_shoulderR');
+      t += 1820;
+      view.step(t, { state: 'idle', action: 'shoulderR', actionSerial: 3 });
+      assert.equal(view.activeClipInfo(), null, 'endsAt=idle 过渡播完直接回待机，不重播 shoulderR');
+
+      // (d) 缺失直达过渡（warmup -> shoulderR）：优雅回落到原有 windDown 逻辑，不崩溃不卡死
+      t += 100;
+      view.step(t, { state: 'idle', action: 'warmup', actionSerial: 4 });
+      t += 800;
+      view.step(t, { state: 'idle', action: 'warmup', actionSerial: 4 });
+      t += 16;
+      view.step(t, { state: 'idle', action: 'shoulderR', actionSerial: 5 });
+      assert.equal(view.activeClipInfo().windDown, true, '无直达过渡时回落原有 windDown');
+
+      // (e) 工作态常驻悬空笔记本信号（keepsWorkLaptop）+ 状态保留软叠化（softExit）
+      const wView = new Live2d.Live2dView(null);
+      wView.status = 'ready';
+      wView.model = {};
+      wView.gl = {};
+      wView.workLaptopTex = { tex: {}, w: 1152, h: 896 };
+      wView.ctrl = { deskBlend: 0, deskPose: 0, lookX: 0, lookY: 0, lastAt: 0, step() {} };
+      const cWork1 = makeMockClip('work1', 6000, 2375, { loop: true });
+      cWork1.bottomShow = 0.587;
+      const cWorkIn = makeMockClip('workIn', 1500, 750);
+      const cWorkOut = makeMockClip('workOut', 1500, 750);
+      const cHeadPat = makeMockClip('headPat', 3200, 1200);
+      const cShoulderL = makeMockClip('shoulderL', 2800, 1100);
+      const cFlex = makeMockClip('flexBicep', 3000, 1400);
+      const cKneeL = makeMockClip('kneeDropL', 3000, 1300);
+      const cTrWorkPat = makeMockClip('tr:work1->headPat', 1393, 0, { isTransition: true, endsAt: 'peak' });
+      cTrWorkPat.keepsWorkLaptop = true;
+      cTrWorkPat.bottomShow = 0.587;
+      const cTrFlexKnee = makeMockClip('tr:flexBicep->kneeDropL', 1393, 0, { isTransition: true, endsAt: 'peak' });
+      cTrFlexKnee.softExit = true;
+      for (const c of [cWork1, cWorkIn, cWorkOut, cHeadPat, cShoulderL, cFlex, cKneeL]) wView.actionClips.set(c.key, c);
+      wView._transitionClipsByKey.set(cTrWorkPat.key, cTrWorkPat);
+      wView.actionTransitions.set('work1->headPat', cTrWorkPat);
+      wView._transitionClipsByKey.set(cTrFlexKnee.key, cTrFlexKnee);
+      wView.actionTransitions.set('flexBicep->kneeDropL', cTrFlexKnee);
+
+      // e1) work1 中触发 headPat → 播 work1->headPat(keepsWorkLaptop) → 接续 headPat 恢复段（前景笔电常驻，bottomShow=0.587）→ 工作仍在进行时直接回 work1 不插 workIn
+      let wt = 20000;
+      wView._poseAnchor = '07';
+      wView.step(wt, { state: 'work', action: '', actionSerial: 0 });
+      assert.equal(wView.activeClipInfo().action, 'work1');
+      wt += 400;
+      wView.step(wt, { state: 'work', action: 'headPat', actionSerial: 10 });
+      assert.equal(wView.activeClipInfo().action, 'tr:work1->headPat', 'work1 触发 headPat 走 keepsWorkLaptop 直达过渡');
+      assert.equal(wView.isWorkLaptopActive(), true, '过渡期间保持工作态笔记本激活标记');
+      assert.equal(wView.workClipBottomShow({ state: 'work', action: 'headPat' }), 0.587, '贴底边锁定笔电齐平任务栏高度');
+      wt += 1400;
+      wView.step(wt, { state: 'work', action: 'headPat', actionSerial: 10 });
+      assert.equal(wView.activeClipInfo().action, 'headPat', '过渡完无缝续播 headPat 恢复段');
+      assert.equal(wView.activeClipInfo().workLaptopOverlay, true, '恢复段期间开启前景悬空笔电叠图');
+      assert.equal(wView.isWorkLaptopActive(), true);
+      wt += 2100;
+      wView.step(wt, { state: 'work', action: 'headPat', actionSerial: 10 });
+      wt += 20;
+      wView.step(wt, { state: 'work', action: '', actionSerial: 10 });
+      assert.equal(wView.activeClipInfo().action, 'work1', '工作仍在进行时直接无缝回 work1，绝不插播 workIn 重复召出笔电');
+      assert.equal(wView.activeClipInfo().workLaptopOverlay, false, '回到 work1 原生视频后自动关闭前景叠图避免重影');
+
+      // e2) work1 中触发无直达过渡的 shoulderL（依赖 workLaptopTex 回落）→ 互动期间跳过 workOut 保持笔电常驻；随后工作结束(state=idle)时自然走 workOut 收起笔电
+      wt += 300;
+      wView.step(wt, { state: 'work', action: 'shoulderL', actionSerial: 11 });
+      assert.equal(wView.activeClipInfo().action, 'shoulderL', '缺省 work1->shoulderL 时直接切入 shoulderL 并保持笔电叠图，不先走 workOut');
+      assert.equal(wView.activeClipInfo().workLaptopOverlay, true);
+      wt += 2900;
+      wView.step(wt, { state: 'idle', action: 'shoulderL', actionSerial: 11 });
+      wt += 20;
+      wView.step(wt, { state: 'idle', action: '', actionSerial: 11 });
+      assert.equal(wView.activeClipInfo().action, 'workOut', '互动结束后若工作已结束，自然走 workOut 将笔电收起回待机');
+
+      // e3) softExit=true 的状态保留受击过渡（flexBicep -> kneeDropL）在进入 kneeDropL 恢复段时启用 120ms 柔和叠化
+      wView.resetTransitions();
+      wt += 500;
+      wView.step(wt, { state: 'idle', action: 'flexBicep', actionSerial: 12 });
+      wt += 1400;
+      wView.step(wt, { state: 'idle', action: 'flexBicep', actionSerial: 12 });
+      wt += 16;
+      wView.step(wt, { state: 'idle', action: 'kneeDropL', actionSerial: 13 });
+      assert.equal(wView.activeClipInfo().action, 'tr:flexBicep->kneeDropL');
+      cTrFlexKnee.hasFrame = true; // 模拟 WebGL 已绘制过渡桥帧到纹理
+      wt += 1400;
+      wView.step(wt, { state: 'idle', action: 'kneeDropL', actionSerial: 13 });
+      assert.equal(wView.activeClipInfo().action, 'kneeDropL');
+      assert.equal(wView.activeClipInfo().softBlendMs, 120, 'softExit=true 启用 120ms 柔和峰值交接叠化');
+      assert.equal(wView._clipPlay.holdAction, 'tr:flexBicep->kneeDropL', '叠化窗口内保持尾帧纹理防硬切');
+
+      // e4) 无缝衔接防跳帧回归：早点点击自动 2.0-3.2x 追峰、重播异步 seek 锁 holdAction 防闪旧帧、就绪后 85ms 叠化、晚段回站不拉回峰值
+      {
+        const sView = new Live2d.Live2dView(null);
+        sView.status = 'ready';
+        sView.model = {};
+        sView.gl = {};
+        sView.ctrl = { deskBlend: 0, deskPose: 0, lookX: 0, lookY: 0, lastAt: 0, step() {} };
+        const makeAsyncSeekClip = (key, durationMs, stillMs, extra = {}) => {
+          const c = makeMockClip(key, durationMs, stillMs, extra);
+          let curT = extra.initialTime || 0;
+          Object.defineProperty(c.video, 'currentTime', {
+            get() { return curT; },
+            set(v) { curT = v; if (extra.asyncSeek) this.seeking = true; },
+          });
+          if (extra.initialEnded) c.video.ended = true;
+          return c;
+        };
+        const cKL = makeAsyncSeekClip('kneeDropL', 5536, 2250);
+        const cKR = makeAsyncSeekClip('kneeDropR', 5071, 2107);
+        const cKLA = makeAsyncSeekClip('kneeDropLToApologize', 2607, 1786, { initialTime: 2.6, initialEnded: true, asyncSeek: true });
+        const cKA = makeAsyncSeekClip('kneelApologize', 4979, 1950, { loop: true, initialTime: 3.1, asyncSeek: true });
+        const cTrLR = makeAsyncSeekClip('tr:kneeDropL->kneeDropR', 1179, 590, { isTransition: true, endsAt: 'peak' });
+        for (const c of [cKL, cKR, cKLA, cKA]) sView.actionClips.set(c.key, c);
+        sView._transitionClipsByKey.set(cTrLR.key, cTrLR);
+        sView.actionTransitions.set('kneeDropL->kneeDropR', cTrLR);
+
+        // 1) 早点点击（200ms 尚未跪稳）不硬切瞬移，先顺滑追峰至 peakEntryMs (675ms) 再切入 kneeDropLToApologize
+        let st = 40000;
+        sView.step(st, { state: 'idle', action: 'kneeDropL', actionSerial: 30 });
+        st += 200;
+        sView.step(st, { state: 'idle', action: 'kneeDropL', actionSerial: 30 });
+        cKL.hasFrame = true;
+        st += 16;
+        sView.step(st, { state: 'idle', action: 'kneelApologize', actionSerial: 31 });
+        assert.equal(sView.activeClipInfo().action, 'kneeDropL', '早点追击不半途硬切，先顺滑追峰');
+        assert.ok(sView._peakCatchup && cKL.video.playbackRate >= 2.0 && cKL.video.playbackRate <= 3.2, '追峰阶段以 2.0x-3.2x 顺滑加速入跪');
+        assert.equal(sView.isClipPending(), true, '追峰期间挂起控制器倒计时');
+        st += 200;
+        sView.step(st, { state: 'idle', action: 'kneelApologize', actionSerial: 31 });
+        assert.equal(sView.activeClipInfo().action, 'kneeDropLToApologize', '追到跪地峰值后无缝切入 kneeDropLToApologize 桥梁');
+        // 2) 重播异步 seek 期间锁死 holdAction & 冻结 mediaMs，绝不先释放 holdAction 闪出 2.6s 旧末帧
+        assert.equal(cKLA.video.seeking, true, '重播旧末帧片段先发出 currentTime=0 异步 seek');
+        assert.equal(cKLA.ready, false, '异步 seek 完成前禁止标记 ready');
+        assert.equal(sView._clipPlay.holdAction, 'kneeDropL', 'seek 期间死锁上一段纹理防闪旧帧');
+        assert.equal(sView._clipPlay.readyAt, -1);
+        st += 60;
+        sView.step(st, { state: 'idle', action: 'kneelApologize', actionSerial: 31 });
+        assert.equal(sView._clipPlay.mediaMs, 0, 'seek 等待期间冻结 mediaMs=0 防二次跳帧');
+        // 模拟 seek 完成：解锁 ready，从 readyAt 起算 85ms 预乘微叠化
+        cKLA.video.seeking = false;
+        cKLA.video.ended = false;
+        st += 20;
+        sView.step(st, { state: 'idle', action: 'kneelApologize', actionSerial: 31 });
+        assert.equal(cKLA.ready, true, 'seek 落地后立即标记 ready');
+        assert.equal(sView._clipPlay.readyAt, st, '微叠化计时锚定于真实就绪时刻 readyAt');
+        assert.equal(sView.activeClipInfo().softBlendMs, 85, '桥梁交接启用 85ms 预乘平滑微叠化');
+        assert.equal(sView._clipPlay.holdAction, 'kneeDropL', '85ms 叠化窗内保持前段纹理');
+        st += 100;
+        sView.step(st, { state: 'idle', action: 'kneelApologize', actionSerial: 31 });
+        assert.equal(sView._clipPlay.holdAction, '', '超过 85ms 叠化窗后干净释放 holdAction');
+
+        // 3) 晚段已起身回站（4200ms = 76% > maxDirectRatio 65.6%）触发 kneeDropR：走平滑 accel 收束回 01，不反向瞬移回跪姿峰值
+        sView.resetTransitions();
+        st += 100;
+        sView.step(st, { state: 'idle', action: 'kneeDropL', actionSerial: 32 });
+        st += 4200;
+        sView.step(st, { state: 'idle', action: 'kneeDropL', actionSerial: 32 });
+        st += 16;
+        sView.step(st, { state: 'idle', action: 'kneeDropR', actionSerial: 33 });
+        assert.equal(sView.activeClipInfo().action, 'kneeDropL', '晚段已在起身时不反向拉回峰值');
+        assert.equal(sView.activeClipInfo().windDown, true, '晚段切新动作优雅走 accel windDown 落稳 01');
+      }
+
+      // (f) 左右屏边贴边完整工作态：左右边均启用 work1/work2/think/workError/workWait + 前景笔电常驻，切回 idle 自动 workOut 归还贴边探头
+      const cWork2 = makeMockClip('work2', 4058, 1096, { loop: true });
+      const cThink = makeMockClip('think', 4324, 971, { loop: true });
+      const cWorkToThink = makeMockClip('workToThink', 1200, 600);
+      const cThinkToWork = makeMockClip('thinkToWork', 1200, 600);
+      const cWorkErr = makeMockClip('workError', 2400, 1000);
+      const cWorkWait = makeMockClip('workWait', 2400, 1000);
+      for (const c of [cWork2, cThink, cWorkToThink, cThinkToWork, cWorkErr, cWorkWait]) wView.actionClips.set(c.key, c);
+      for (const edge of ['left', 'right']) {
+        wView.resetTransitions();
+        wt += 100;
+        wView.step(wt, { state: 'idle', miniEdge: edge });
+        assert.equal(wView.activeClipInfo(), null, `贴${edge}边空闲不播视频，保持原生探头`);
+        wt += 100;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'workIn', `贴${edge}边进入工作先播 workIn 展开笔电`);
+        wt += 1600;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'work1', `贴${edge}边单任务工作态播放 work1`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 2, subagents: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'work2', `贴${edge}边多任务/子代理并发切换 work2`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'thinking', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'workToThink', `贴${edge}边工作切思考先走 workToThink 桥梁`);
+        wt += 1250;
+        wView.step(wt, { state: 'work', phase: 'thinking', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'think', `贴${edge}边思考态切换 think`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'thinkToWork', `贴${edge}边思考回工作先走 thinkToWork 桥梁`);
+        wt += 1250;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'work1', `贴${edge}边 thinkToWork 完成后恢复 work1`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: 'workError', actionSerial: 20 + (edge === 'right' ? 10 : 0), miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'workError', `贴${edge}边出错告警切换 workError 红叉牌`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: 'workWait', actionSerial: 21 + (edge === 'right' ? 10 : 0), miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'workWait', `贴${edge}边等待确认切换 workWait 黄问号牌`);
+        wt += 200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'work1', `贴${edge}边告警后回到 work1`);
+        wt += 300;
+        const patSerial = 22 + (edge === 'right' ? 10 : 0);
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: 'headPat', actionSerial: patSerial, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'tr:work1->headPat', `贴${edge}边工作态摸头直走 keepsWorkLaptop 过渡桥`);
+        assert.equal(wView.isWorkLaptopActive(), true, `贴${edge}边工作态过渡期间保持笔电常驻`);
+        wt += 1450;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: 'headPat', actionSerial: patSerial, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'headPat', `贴${edge}边过渡桥后接续 headPat 恢复段`);
+        assert.equal(wView.activeClipInfo()?.workLaptopOverlay, true, `贴${edge}边恢复段持续叠放前景悬空笔电`);
+        wt += 2200;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: 'headPat', actionSerial: patSerial, miniEdge: edge });
+        wt += 20;
+        wView.step(wt, { state: 'work', phase: 'tool', tasks: 1, action: '', actionSerial: patSerial, miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'work1', `贴${edge}边摸头结束且仍在工作时直接回 work1`);
+        wt += 200;
+        wView.step(wt, { state: 'idle', action: '', miniEdge: edge });
+        assert.equal(wView.activeClipInfo()?.action, 'workOut', `贴${edge}边退出工作态自动播 workOut 收笔电`);
+        wt += 1600;
+        wView.step(wt, { state: 'idle', action: '', miniEdge: edge });
+        assert.equal(wView.activeClipInfo(), null, `贴${edge}边 workOut 收完笔电后干净归还门框探头`);
+      }
+    }
+
     packs.removePetPack(soloPack.id);
     packs.removePetPack(hybPack.id);
     packs.removeLive2dCore();
+  });
+
+  check('#5f pet-frames: animated action images — native frame timing, in-place crossfade only for subtle changes, big moves cut', () => {
+    require('../renderer/pet-frames.js');
+    const Frames = globalThis.PulsePetFrames;
+    assert.ok(Frames && typeof Frames.decode === 'function', 'PulsePetFrames 挂到全局');
+    assert.equal(Frames.estimateShift, undefined, '不再估算 / 补位移（补出来的弹跳像果冻）');
+    // 帧时长：和 Chromium 一致，缺省 / ≤10ms 按 100ms
+    assert.equal(Frames.frameMs(95000), 95);
+    assert.equal(Frames.frameMs(0), 100);
+    assert.equal(Frames.frameMs(10000), 100);
+    assert.equal(Frames.frameMs(undefined), 100);
+    // 轮廓差：完全相同为 0，一块“身体”多伸出一只“手”就有差
+    const W = 40, H = 40;
+    const blob = (arm = false) => {
+      const m = new Float32Array(W * H);
+      for (let y = 14; y < 24; y++) for (let x = 17; x < 23; x++) m[y * W + x] = 1;
+      if (arm) for (let y = 12; y < 15; y++) for (let x = 23; x < 27; x++) m[y * W + x] = 1;
+      return m;
+    };
+    assert.equal(Frames.maskDiff(blob(), blob(), W, H, 0, 0), 0);
+    assert.ok(Frames.maskDiff(blob(), blob(true), W, H, 0, 0) > 0.1);
+    // 时间轴：三帧 100/100/200ms；0→1 几乎一样（淡化），1→2 大动作（直接切），2→0 轮廓差刚过门槛（直接切）
+    const track = Frames.buildTrack([100, 100, 200], [0.01, 0.3, Frames.BLEND_MAX_DIFF + 0.001]);
+    assert.equal(track.total, 400);
+    assert.deepEqual(track.start, [0, 100, 200]);
+    assert.ok(track.xf[0] > 0.4 && track.xf[0] <= 0.5, '轮廓差小：帧尾淡化');
+    assert.deepEqual([track.xf[1], track.xf[2]], [0, 0], '大动作不淡化');
+    assert.equal(track.pos, undefined, '没有位置轨迹');
+    // 帧开头 / 中间：原帧；帧尾：原地淡入下一帧
+    assert.deepEqual(Frames.sampleTrack(track, 0), { i: 0, j: 1, mix: 0 });
+    assert.equal(Frames.sampleTrack(track, 30).mix, 0);
+    const tail = Frames.sampleTrack(track, 95);
+    assert.ok(tail.j === 1 && tail.mix > 0.5 && tail.mix < 1, '帧尾淡入：' + tail.mix);
+    // 大动作帧：整帧都是原图，到点直接换下一帧
+    assert.deepEqual(Frames.sampleTrack(track, 199), { i: 1, j: 1, mix: 0 });
+    assert.deepEqual(Frames.sampleTrack(track, 200), { i: 2, j: 2, mix: 0 });
+    // 循环取样
+    assert.equal(Frames.sampleTrack(track, 400).i, 0);
+    assert.equal(Frames.sampleTrack(track, -100).i, 2);
+    // 减弱动效：只按原帧切
+    assert.deepEqual(Frames.sampleTrack(track, 95, false), { i: 0, j: 0, mix: 0 });
+    // 轮廓差缺失按大动作处理
+    assert.deepEqual(Frames.buildTrack([100, 100], []).xf, [0, 0]);
+  });
+
+  check('#5g Live2D native full-body actions (ParamActPose/Cycle/Phase + 60fps whole-body transform)', () => {
+    const L2D = require('../renderer/pet-live2d.js');
+    assert.ok(L2D.ACT_POSE && L2D.ACT_POSE.startle === 6 && L2D.ACT_POSE.celebrate === 8 && L2D.ACT_POSE.drag === 9 && L2D.ACT_POSE.peek === 11);
+    const makeModel = (withAct = true, poseMax = 11, extra = []) => {
+      const specs = [
+        ['ParamAngleX', -30, 30, 0], ['ParamAngleY', -30, 30, 0], ['ParamAngleZ', -30, 30, 0],
+        ['ParamBodyAngleX', -10, 10, 0], ['ParamBodyAngleY', -10, 10, 0], ['ParamBodyAngleZ', -10, 10, 0],
+        ['ParamEyeBallX', -1, 1, 0], ['ParamEyeBallY', -1, 1, 0],
+        ['ParamEyeLOpen', 0, 1, 1], ['ParamEyeROpen', 0, 1, 1],
+        ['ParamBreath', 0, 1, 0], ['ParamDeskMode', 0, 1, 0], ['ParamDeskBlend', 0, 1, 0],
+        ['ParamSleepMode', 0, 1, 0], ['ParamWorkMode', 0, 2, 0], ['ParamWorkGaze', 0, 1, 0],
+      ];
+      if (withAct) specs.push(['ParamActPose', 0, poseMax, 0], ['ParamActCycle', 0, 1, 0], ['ParamActPhase', 0, 1, 0]);
+      specs.push(...extra);
+      const vals = new Float32Array(specs.map((s) => s[3]));
+      const ids = specs.map((s) => s[0]);
+      const idx = (id) => ids.indexOf(id);
+      return {
+        idx, vals,
+        parameters: {
+          count: specs.length, ids,
+          minimumValues: new Float32Array(specs.map((s) => s[1])),
+          maximumValues: new Float32Array(specs.map((s) => s[2])),
+          defaultValues: new Float32Array(specs.map((s) => s[3])),
+          values: vals,
+        },
+        parts: { count: 0, ids: [], opacities: new Float32Array(0) },
+        drawables: { count: 0, ids: [], opacities: new Float32Array(0) },
+        update() {},
+      };
+    };
+
+    const m = makeModel(true);
+    const ctrl = new L2D.Live2dController(m, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    assert.equal(ctrl.hasNativeActions(), true);
+    // 1) startle: ParamActPose=6, boots stay grounded (actTy=0, actSy=1), recoil comes from upper body (ParamBodyAngleY / ParamAngleY)
+    ctrl.step(1000, { state: 'idle', action: 'startle', actionSerial: 1 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 6, '惊吓切到 ParamActPose=6');
+    ctrl.step(1170, { state: 'idle', action: 'startle', actionSerial: 1 });
+    assert.ok(Math.abs(ctrl.actTy) < 1e-6 && Math.abs(ctrl.actSy - 1) < 1e-6 && Math.abs(ctrl.actRad) < 1e-6, `惊吓双脚稳贴地面不飘起，实得 ty=${ctrl.actTy} sy=${ctrl.actSy} rad=${ctrl.actRad}`);
+    assert.ok(m.vals[m.idx('ParamBodyAngleY')] > 4 && m.vals[m.idx('ParamAngleY')] > 12, `惊吓由上半身抽气耸肩与抬头表现，实得 bodyY=${m.vals[m.idx('ParamBodyAngleY')]} angleY=${m.vals[m.idx('ParamAngleY')]}`);
+    ctrl.step(1600, { state: 'idle', action: 'startle', actionSerial: 1 });
+    assert.ok(Math.abs(ctrl.actTy) < 1e-6 && Math.abs(ctrl.actSy - 1) < 1e-6, '惊吓结束后稳停且靴子零浮动');
+
+    // 2) wave / celebrate: smile closed-eye arc (eyeOpen=0), pose=1 / 8
+    ctrl.step(2000, { state: 'idle', action: 'wave', actionSerial: 2 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 1, '挥手切到 ParamActPose=1');
+    assert.equal(m.vals[m.idx('ParamEyeLOpen')], 0, '挥手闭眼笑弧');
+    ctrl.step(2500, { state: 'idle', action: 'celebrate', actionSerial: 3 });
+    ctrl.step(2860, { state: 'idle', action: 'celebrate', actionSerial: 3 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 8, '庆祝切到 ParamActPose=8');
+    assert.ok(ctrl.actTy <= -5 && ctrl.actTy >= -9, `庆祝应有 60fps 起跳高度且不裁耳，实得 ty=${ctrl.actTy}`);
+
+    // 3) drag: pose=9, hood pivot near top, pendulum rotation
+    ctrl.step(4000, { state: 'idle', action: 'drag', actionSerial: 4 });
+    ctrl.step(4230, { state: 'idle', action: 'drag', actionSerial: 4 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 9, '拎起切到 ParamActPose=9');
+    assert.ok(ctrl.actPivotY <= 30 && Math.abs(ctrl.actRad) > 0.05, '拎起绕头顶支点摆动');
+
+    // 4) mood tight only activates tight pose when nervous=true; empty=4; think=2; doze=10; dizzy=7
+    ctrl.step(5000, { state: 'idle', mood: 'tight', nervous: false });
+    assert.equal(m.vals[m.idx('ParamActPose')], 0, '非紧张间隔时保持站姿');
+    ctrl.step(5100, { state: 'idle', mood: 'tight', nervous: true });
+    assert.equal(m.vals[m.idx('ParamActPose')], 3, '紧张间隔切到 ParamActPose=3');
+    ctrl.step(5200, { state: 'idle', mood: 'empty' });
+    assert.equal(m.vals[m.idx('ParamActPose')], 4, '额度见底切到 ParamActPose=4');
+    ctrl.step(5300, { state: 'work', phase: 'thinking', tasks: 1 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 2, '思考阶段切到 ParamActPose=2');
+    ctrl.step(5400, { state: 'doze' });
+    assert.equal(m.vals[m.idx('ParamActPose')], 10, '打盹切到 ParamActPose=10');
+    ctrl.step(5500, { state: 'idle', action: 'dizzy', actionSerial: 5 });
+    assert.equal(m.vals[m.idx('ParamActPose')], 7, '眩晕切到 ParamActPose=7');
+
+    // 4b) mini mode on a side edge: native peek pose 11; a model whose ParamActPose stops at 10 stays in the idle pose
+    ctrl.step(5700, { state: 'idle', miniEdge: 'left' });
+    assert.equal(m.vals[m.idx('ParamActPose')], 11, '极简贴边探头切到 ParamActPose=11');
+    const m10 = makeModel(true, 10);
+    const c10 = new L2D.Live2dController(m10, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    c10.step(1000, { state: 'idle', miniEdge: 'right' });
+    assert.equal(m10.vals[m10.idx('ParamActPose')], 0, '没有探头姿势的模型贴边时保持站姿（不被 clamp 成打盹）');
+    ctrl.step(5800, { state: 'idle', miniEdge: 'right' });
+    assert.equal(m.vals[m.idx('ParamActPose')], 11, '只有一个探头姿势（上限 11）的模型贴右边也用 11');
+    const m12 = makeModel(true, 12);
+    const c12 = new L2D.Live2dController(m12, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    c12.step(1000, { state: 'idle', miniEdge: 'right' });
+    assert.equal(m12.vals[m12.idx('ParamActPose')], 12, '有镜像探头姿势的模型贴右边切到 ParamActPose=12');
+    c12.step(1100, { state: 'idle', miniEdge: 'left' });
+    assert.equal(m12.vals[m12.idx('ParamActPose')], 11, '贴左边仍是 11');
+
+    // 4c) dizzy + standing grounded states: boots stay planted (actTy=0, actRad=0); dizzy sways upper body via ParamBodyAngleZ while head keeps hand glued; tight shivers horizontally only
+    const md = makeModel(true, 12);
+    const cd = new L2D.Live2dController(md, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    let maxAx = 0, maxRad = 0, maxTy = 0, maxBz = 0;
+    for (let k = 0; k <= 120; k++) {
+      cd.step(1000 + k * 16, { state: 'idle', action: 'dizzy', actionSerial: 1 });
+      maxAx = Math.max(maxAx, Math.abs(md.vals[md.idx('ParamAngleX')]));
+      maxRad = Math.max(maxRad, Math.abs(cd.actRad));
+      maxTy = Math.max(maxTy, Math.abs(cd.actTy));
+      maxBz = Math.max(maxBz, Math.abs(md.vals[md.idx('ParamBodyAngleZ')]));
+    }
+    assert.ok(maxAx < 4, `眩晕时头自己只轻晃不离手（ParamAngleX 最大 ${maxAx.toFixed(2)}）`);
+    assert.ok(maxRad < 1e-6 && maxTy < 1e-6 && maxBz >= 4.0 && maxBz <= 5.8, `眩晕双脚钉地、仅上半身收敛摇晃（rad=${maxRad} ty=${maxTy} bz=${maxBz.toFixed(2)}）`);
+    for (const [label, opts] of [
+      ['think', { state: 'work', phase: 'thinking', tasks: 1 }],
+      ['doze', { state: 'doze' }],
+      ['wave', { state: 'idle', action: 'wave', actionSerial: 10 }],
+      ['poke', { state: 'idle', action: 'poke', actionSerial: 11 }],
+      ['yawn', { state: 'idle', action: 'yawn', actionSerial: 12 }],
+      ['wake', { state: 'idle', action: 'wake', actionSerial: 13 }],
+    ]) {
+      const mg = makeModel(true, 12);
+      const cg = new L2D.Live2dController(mg, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+      let gMaxTx = 0, gMaxTy = 0, gMaxRad = 0, gMaxBody = 0;
+      for (let k = 0; k <= 90; k++) {
+        cg.step(1000 + k * 16, opts);
+        gMaxTx = Math.max(gMaxTx, Math.abs(cg.actTx));
+        gMaxTy = Math.max(gMaxTy, Math.abs(cg.actTy));
+        gMaxRad = Math.max(gMaxRad, Math.abs(cg.actRad));
+        gMaxBody = Math.max(gMaxBody, Math.abs(mg.vals[mg.idx('ParamBodyAngleZ')]), Math.abs(mg.vals[mg.idx('ParamBodyAngleY')]));
+      }
+      assert.ok(gMaxTx < 1e-6 && gMaxTy < 1e-6 && gMaxRad < 1e-6, `${label} 靴子严禁漂浮或板状摇摆（tx=${gMaxTx} ty=${gMaxTy} rad=${gMaxRad}）`);
+      assert.ok(gMaxBody > 1.2, `${label} 应由上半身躯干驱动动态（maxBody=${gMaxBody.toFixed(2)}）`);
+    }
+    const mt = makeModel(true, 12);
+    const ct = new L2D.Live2dController(mt, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    let tMaxTx = 0, tMaxTy = 0, tMaxRad = 0;
+    for (let k = 0; k <= 60; k++) {
+      ct.step(1000 + k * 16, { state: 'idle', mood: 'tight', nervous: true });
+      tMaxTx = Math.max(tMaxTx, Math.abs(ct.actTx));
+      tMaxTy = Math.max(tMaxTy, Math.abs(ct.actTy));
+      tMaxRad = Math.max(tMaxRad, Math.abs(ct.actRad));
+    }
+    assert.ok(tMaxTx > 0.2 && tMaxTy < 1e-6 && tMaxRad < 1e-6, `tight 仅轻微左右抖动、零上下漂浮（tx=${tMaxTx.toFixed(2)} ty=${tMaxTy} rad=${tMaxRad}）`);
+
+    // 4d) hanging from the pinched hood (live2d.hang + leg / pull params): the pinch goes to the top of the stage, the body
+    //     is a pendulum driven by the window's movement (trails behind, then swings back and settles) and kicks now and then
+    const HANG_PARAMS = [['ParamLegL', -1, 1, 0], ['ParamLegR', -1, 1, 0], ['ParamKickL', 0, 1, 0], ['ParamKickR', 0, 1, 0], ['ParamDragPull', 0, 1, 0]];
+    const hangCfg = { model: '', mode: 'full', eyeBlink: false, hang: { gripY: -5, scale: 0.93 } };
+    const mh = makeModel(true, 12, HANG_PARAMS);
+    const ch = new L2D.Live2dController(mh, { config: hangCfg });
+    assert.equal(ch._hangs(), true, '写了 hang 且有腿和帽兜参数的模型能被拎着悬空');
+    const hv = (id) => mh.vals[mh.idx(id)];
+    let at = 1000, wx = 0;
+    const dragStep = (ms, dx = 0) => { for (let k = 0; k < ms / 16; k++) { wx += dx; at += 16; ch.step(at, { state: 'idle', action: 'drag', actionSerial: 7, dragAt: { x: wx, y: 0 } }); } };
+    dragStep(320);
+    assert.equal(hv('ParamActPose'), 9);
+    assert.equal(ch.actPivotY, -5, '绕捏住的帽兜（gripY）摆');
+    assert.ok(Math.abs(ch.actTy - 12) < 1e-6 && Math.abs(ch.actSx - 0.93) < 1e-6, `捏住处挪到舞台顶上、悬空时缩小一点，实得 ty=${ch.actTy} sx=${ch.actSx}`);
+    assert.equal(hv('ParamDragPull'), 1, '帽兜被扯长');
+    assert.ok(Math.abs(ch.actRad) < 0.02, '拎着不动时基本垂直');
+    dragStep(240, 14); // 窗口往右拖
+    assert.ok(ch.actRad > 0.12, `往右拖时身体落在后面往左甩（rad > 0），实得 ${ch.actRad}`);
+    let minRad = 0, maxAbs = 0, kicked = 0;
+    for (let k = 0; k < 150; k++) {
+      dragStep(16);
+      minRad = Math.min(minRad, ch.actRad);
+      maxAbs = Math.max(maxAbs, Math.abs(ch.actRad));
+      kicked = Math.max(kicked, hv('ParamKickL'), hv('ParamKickR'));
+    }
+    assert.ok(minRad < -0.08, `停下来后往回荡过头（rad < 0），实得最小 ${minRad}`);
+    assert.ok(maxAbs <= 0.43, `摆角有上限，实得 ${maxAbs}`);
+    assert.ok(kicked > 0.5, '拎着一会儿就蹬两下腿');
+    dragStep(3000);
+    assert.ok(Math.abs(ch.actRad) < 0.1, `不动了慢慢停住，实得 ${ch.actRad}`);
+    // let go: keeps the hanging look for a moment while dropping, then lands in the standing pose at full size
+    at += 16; ch.step(at, { state: 'idle', action: 'land', actionSerial: 8 });
+    assert.equal(hv('ParamActPose'), 9, '松手先保持悬空的样子往下掉');
+    assert.equal(ch.actPivotY, -5);
+    for (let k = 0; k < 40; k++) { at += 16; ch.step(at, { state: 'idle', action: 'land', actionSerial: 8 }); }
+    assert.equal(hv('ParamActPose'), 0, '落地后回到站姿');
+    assert.ok(Math.abs(ch.actSx - 1) < 0.01 && Math.abs(ch.actRad) < 0.01, '落地后恢复原大小、不再歪');
+    // reduced motion: hangs still, no swing, no kicks
+    const mr = makeModel(true, 12, HANG_PARAMS);
+    const cr = new L2D.Live2dController(mr, { config: hangCfg });
+    let rmMax = 0;
+    for (let k = 0; k < 200; k++) {
+      cr.step(1000 + k * 16, { state: 'idle', action: 'drag', actionSerial: 1, reducedMotion: true, dragAt: { x: k * 10, y: 0 } });
+      rmMax = Math.max(rmMax, Math.abs(cr.actRad), mr.vals[mr.idx('ParamKickL')], mr.vals[mr.idx('ParamKickR')]);
+    }
+    assert.equal(rmMax, 0, '减弱动效：拎着不晃、不蹬腿');
+    // no hang config (or no leg params): the old swing about the head top, nothing new
+    const mo = makeModel(true, 12, HANG_PARAMS);
+    const co = new L2D.Live2dController(mo, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    co.step(1000, { state: 'idle', action: 'drag', actionSerial: 1 });
+    co.step(1230, { state: 'idle', action: 'drag', actionSerial: 1 });
+    assert.equal(co._hangs(), false);
+    assert.equal(co.actPivotY, 22, '没写 hang 的模型照旧绕头顶摆');
+    const mn = makeModel(true, 12);
+    assert.equal(new L2D.Live2dController(mn, { config: hangCfg })._hangs(), false, '写了 hang 但模型没有腿和帽兜参数：不悬空');
+
+    // 4e) horizontal prone hang (v4.5): ParamDragMode + ParamDragArmL/R + custom topY + 0.6s startled -> resigned expression
+    const PRONE_PARAMS = [...HANG_PARAMS, ['ParamDragMode', 0, 1, 0], ['ParamDragArmL', -1, 1, 0], ['ParamDragArmR', -1, 1, 0]];
+    const mp = makeModel(true, 12, PRONE_PARAMS);
+    const cp = new L2D.Live2dController(mp, {
+      config: {
+        model: '', mode: 'full', eyeBlink: false,
+        hang: { gripY: 42, scale: 0.88, topY: 24 },
+        expressions: { drag: 'Surprised', dragHold: 'Resigned' },
+      },
+      expressions: {
+        Surprised: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 1, Blend: 'Overwrite' }] },
+        Resigned:  { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 0.62, Blend: 'Multiply' }] },
+      },
+    });
+    const pv = (id) => mp.vals[mp.idx(id)];
+    assert.equal(cp._hangTop(), 24, '自定义 topY 生效');
+    let pt = 2000;
+    for (let k = 0; k < 20; k++) { pt += 16; cp.step(pt, { state: 'idle', action: 'drag', actionSerial: 10, dragAt: { x: k * 8, y: 0 } }); }
+    assert.equal(pv('ParamDragMode'), 1, '横趴悬空时打开 ParamDragMode');
+    assert.equal(cp.activeExprKey, 'Surprised', '刚拎起 0.3s 仍为惊慌表情');
+    assert.ok(Math.abs(cp.actTy - (24 - 42)) < 0.05, `自定义 topY 下 ty 对齐到 topY - gripY，实得 ${cp.actTy}`);
+    assert.ok(Math.abs(pv('ParamDragArmL')) > 0.02, `拖曳时双臂跟随惯性摆动，实得 ${pv('ParamDragArmL')}`);
+    for (let k = 0; k < 35; k++) { pt += 16; cp.step(pt, { state: 'idle', action: 'drag', actionSerial: 10, dragAt: { x: 160, y: 0 } }); }
+    assert.equal(cp.activeExprKey, 'Resigned', '拎起超过 0.6s 自动切换为无奈认命表情');
+    // 往左急拽使右侧头部抬起（actRad < -0.15）时，头做顺时针反向补偿（ParamAngleZ > 0）避免顶住鼠标/盖住后背揪起处
+    let px = 160, minRadP = 0, azAtMinRad = 0;
+    for (let k = 0; k < 20; k++) {
+      pt += 16; px -= 24;
+      cp.step(pt, { state: 'idle', action: 'drag', actionSerial: 10, dragAt: { x: px, y: 0 } });
+      if (cp.actRad < minRadP) { minRadP = cp.actRad; azAtMinRad = pv('ParamAngleZ'); }
+    }
+    assert.ok(minRadP < -0.15 && azAtMinRad > 2, `往回甩时头做顺时针反向补偿，实得 minRad=${minRadP.toFixed(3)} az=${azAtMinRad.toFixed(2)}`);
+    pt += 16; cp.step(pt, { state: 'idle', action: 'land', actionSerial: 11 });
+    assert.equal(pv('ParamDragMode'), 1, '松手下坠 0.12s 内保持横趴头位');
+    for (let k = 0; k < 20; k++) { pt += 16; cp.step(pt, { state: 'idle', action: 'land', actionSerial: 11 }); }
+    assert.equal(pv('ParamDragMode'), 0, '落地后恢复站姿头位');
+
+    // 4f) state-switch safety (v4.5): desk -> drag / desk -> sleep / desk -> actions / drag -> desk never mix ParamDragMode with desk torso
+    {
+      require(path.join(__dirname, '..', 'renderer', 'pet-desk.js'));
+      const DeskMod = globalThis.PulsePetDesk;
+      const dState = new DeskMod.DeskState();
+      const petDeskSm = { offsetX: 24, offsetY: 10, scale: 0.64, mouseSide: 'left' };
+      dState.mouseSide = 'left';
+      const mt = makeModel(true, 12, PRONE_PARAMS);
+      const ct = new L2D.Live2dController(mt, {
+        config: {
+          model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+          hang: { gripY: 34.5, scale: 0.88, topY: 32 },
+        },
+      });
+      const tv = (id) => mt.vals[mt.idx(id)];
+      let tt = 5000;
+      for (let k = 0; k < 30; k++) { tt += 16; ct.step(tt, { state: 'idle', desk: dState, petDesk: petDeskSm }); }
+      assert.equal(ct.deskBlend, 1, '前提：桌前就绪 deskBlend=1');
+      assert.equal(tv('ParamDeskBlend'), 1, '前提：桌前上身显现');
+      // desk -> drag：首帧立刻退出桌前上身与放大机位，绝不出现“桌前上身 + 偏头”
+      tt += 16; ct.step(tt, { state: 'idle', desk: null, petDesk: petDeskSm, action: 'drag', actionSerial: 50, dragAt: { x: 100, y: 100 } });
+      assert.equal(ct.deskBlend, 0, 'desk->drag 首帧 deskBlend 立刻归 0');
+      assert.equal(tv('ParamDeskBlend'), 0, 'desk->drag 首帧 ParamDeskBlend 立刻归 0');
+      assert.equal(tv('ParamActPose'), 9, 'desk->drag 首帧切到横趴躯干');
+      assert.equal(tv('ParamDragMode'), 1, 'desk->drag 首帧开启横趴头位');
+      // drag -> desk：立即清零 ParamDragMode 与 hangExit，后续 land 也不会复活旧横趴头位
+      tt += 16; ct.step(tt, { state: 'idle', desk: dState, petDesk: petDeskSm });
+      assert.equal(tv('ParamDragMode'), 0, 'drag->desk 立刻关闭 ParamDragMode');
+      assert.equal(ct.hangExit, null, 'drag->desk 清空陈旧 hangExit');
+      tt += 16; ct.step(tt, { state: 'idle', desk: null, petDesk: petDeskSm, action: 'land', actionSerial: 51 });
+      assert.equal(tv('ParamDragMode'), 0, '清空 hangExit 后 land 不会复活横趴头位');
+      // desk -> poke / startle / wave / celebrate / dizzy / work1 / sleep / miniEdge：首帧同步归零 deskBlend 与 ParamDeskBlend，零镜头缩放滞后
+      for (const tc of [
+        { name: 'poke', opts: { state: 'idle', action: 'poke', actionSerial: 52 } },
+        { name: 'startle', opts: { state: 'idle', action: 'startle', actionSerial: 53 } },
+        { name: 'wave', opts: { state: 'idle', action: 'wave', actionSerial: 54 } },
+        { name: 'celebrate', opts: { state: 'idle', action: 'celebrate', actionSerial: 55 } },
+        { name: 'dizzy', opts: { state: 'idle', action: 'dizzy', actionSerial: 56 } },
+        { name: 'work1', opts: { state: 'work', phase: 'tool', tasks: 1 } },
+        { name: 'sleep', opts: { state: 'sleep' } },
+        { name: 'miniLeft', opts: { state: 'idle', miniEdge: 'left' } },
+      ]) {
+        for (let k = 0; k < 30; k++) { tt += 16; ct.step(tt, { state: 'idle', desk: dState, petDesk: petDeskSm }); }
+        assert.equal(ct.deskBlend, 1, `进入 ${tc.name} 前 deskBlend=1`);
+        tt += 16; ct.step(tt, { desk: null, petDesk: petDeskSm, ...tc.opts });
+        assert.equal(ct.deskBlend, 0, `desk->${tc.name} 首帧立刻归零 deskBlend，无 520ms 镜头缩放滞后`);
+        assert.equal(tv('ParamDeskBlend'), 0, `desk->${tc.name} 首帧立刻隐藏桌前上身`);
+        assert.equal(tv('ParamDragMode'), 0, `desk->${tc.name} 绝不误开 ParamDragMode`);
+      }
+      // sleep -> drag（睡着时直接被拎起）：覆盖动作优先，不再卡在蜷睡态
+      tt += 16; ct.step(tt, { state: 'sleep', desk: null, petDesk: petDeskSm });
+      assert.equal(tv('ParamSleepMode'), 1, '前提：处于蜷睡态');
+      tt += 16; ct.step(tt, { state: 'sleep', desk: null, petDesk: petDeskSm, action: 'drag', actionSerial: 57, dragAt: { x: 100, y: 100 } });
+      assert.equal(tv('ParamSleepMode'), 0, 'sleep->drag 退出蜷睡态');
+      assert.equal(tv('ParamActPose'), 9, 'sleep->drag 切到横趴躯干');
+      assert.equal(tv('ParamDragMode'), 1, 'sleep->drag 开启横趴头位');
+
+      // 4g) scaled petDesk (scale=0.64 / 0.75, mouseSide='left'/'right'): 飘字与鼠标 LMB/RMB 同步跟随缩放并精确对齐对应键帽与左右按键正上方
+      const dBub = new DeskMod.DeskState();
+      dBub.mouseSide = 'left';
+      const nowB = 80000;
+      dBub.onKey({ key: '⌫', row: 0, col: 8, hand: 'right' }, nowB);
+      dBub.onKey({ key: 'Q', row: 0, col: 0, hand: 'left' }, nowB);
+      dBub.onMouseButton(true, false, nowB);
+      dBub.onMouseButton(false, true, nowB);
+      const captureDraws = (petDeskCfg, deskInst = dBub, styleName = 'white', themeName = 'light') => {
+        const stack = [{ tx: 0, ty: 0, sx: 1, sy: 1 }];
+        const hits = [];
+        const noop = () => {};
+        const grad = { addColorStop: noop };
+        let lastFill = '';
+        let lastPillBg = '';
+        const fakeCtx = {
+          get fillStyle() { return lastFill; },
+          set fillStyle(v) { lastFill = String(v); },
+          save() { stack.push({ ...stack[stack.length - 1] }); },
+          restore() { if (stack.length > 1) stack.pop(); },
+          setTransform() { stack[stack.length - 1] = { tx: 0, ty: 0, sx: 1, sy: 1 }; },
+          translate(x, y) { const cur = stack[stack.length - 1]; cur.tx += x * cur.sx; cur.ty += y * cur.sy; },
+          scale(sx, sy) { const cur = stack[stack.length - 1]; cur.sx *= sx; cur.sy *= sy; },
+          rotate: noop, clearRect: noop, fillRect: noop, strokeRect: noop, beginPath: noop, closePath: noop,
+          moveTo: noop, lineTo: noop, arcTo: noop, quadraticCurveTo: noop, ellipse: noop, arc: noop,
+          fill() { if (lastFill && !lastFill.startsWith('rgba(12, 18, 30')) lastPillBg = lastFill; },
+          stroke: noop, clip: noop, drawImage: noop,
+          createLinearGradient: () => grad, createRadialGradient: () => grad,
+          measureText: (s) => ({ width: String(s).length * 7 }),
+          fillText(text) {
+            const cur = stack[stack.length - 1];
+            hits.push({ text: String(text), x: cur.tx, y: cur.ty, sx: cur.sx, bg: lastPillBg });
+          },
+        };
+        const fakeCanvas = { width: 288, height: 224, getContext: () => fakeCtx };
+        DeskMod.paintDesk(fakeCanvas, deskInst, {
+          theme: themeName, style: styleName, petDesk: petDeskCfg,
+          live2dView: { ready: true }, live2dSplit: false, hideDesk: true, hideBubbles: false,
+          showHands: false, now: nowB + 120, reducedMotion: false,
+        });
+        return hits;
+      };
+      const smHits = captureDraws(petDeskSm);
+      const optCHits = captureDraws({ offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' });
+      const fullHits = captureDraws({ offsetX: 0, offsetY: 0, scale: 1, mouseSide: 'left' });
+      const findHit = (arr, label) => arr.find((h) => h.text === label);
+      const bsSm = findHit(smHits, '⌫'), qSm = findHit(smHits, 'Q');
+      const lmbSm = findHit(smHits, 'LMB'), rmbSm = findHit(smHits, 'RMB');
+      const lmbC = findHit(optCHits, 'LMB'), rmbC = findHit(optCHits, 'RMB');
+      const bsFull = findHit(fullHits, '⌫');
+      assert.ok(bsSm && qSm && lmbSm && rmbSm && lmbC && rmbC && bsFull, '所有飘字与鼠标微标均已绘制');
+      const mouseCenter = DeskMod.mapDeskPoint(petDeskSm, dBub.mousePos().x, dBub.mousePos().y);
+      const mouseCenterC = DeskMod.mapDeskPoint({ offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' }, dBub.mousePos().x, dBub.mousePos().y);
+      const expBs = DeskMod.mapDeskPoint(petDeskSm, DeskMod.keyRect(0, 8).cx, 162);
+      const expQ = DeskMod.mapDeskPoint(petDeskSm, DeskMod.keyRect(0, 0).cx, 162);
+      assert.ok(Math.abs(bsSm.x - expBs.x) < 0.5, `⌫ 飘字对齐缩放后键帽 x=${expBs.x.toFixed(1)}，实得 ${bsSm.x.toFixed(1)}`);
+      assert.ok(Math.abs(bsSm.x - mouseCenter.x) > 25, `⌫ 飘字远离鼠标中心（鼠标 ${mouseCenter.x.toFixed(1)}，⌫ ${bsSm.x.toFixed(1)}）`);
+      assert.ok(Math.abs(qSm.x - expQ.x) < 0.5, `Q 飘字对齐缩放后键帽 x=${expQ.x.toFixed(1)}，实得 ${qSm.x.toFixed(1)}`);
+      // LMB / RMB 对齐缩放后镜像鼠标左右按键正上方（左侧镜像鼠标：左键 LMB 在右侧、右键 RMB 在左侧），不向鼠标外侧偏移，且左右键异色
+      const mpRaw = dBub.mousePos();
+      const expLmbSm = DeskMod.mapDeskPoint(petDeskSm, mpRaw.x + 8, mpRaw.y - 24);
+      const expRmbSm = DeskMod.mapDeskPoint(petDeskSm, mpRaw.x - 8, mpRaw.y - 24);
+      const expLmbC = DeskMod.mapDeskPoint({ offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' }, mpRaw.x + 8, mpRaw.y - 24);
+      const expRmbC = DeskMod.mapDeskPoint({ offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' }, mpRaw.x - 8, mpRaw.y - 24);
+      assert.ok(Math.abs(lmbSm.x - expLmbSm.x) < 0.5 && Math.abs(rmbSm.x - expRmbSm.x) < 0.5, `0.64x 左侧鼠标 LMB/RMB 对齐对应按键正上方（期望 ${expLmbSm.x.toFixed(1)}/${expRmbSm.x.toFixed(1)}，实得 ${lmbSm.x.toFixed(1)}/${rmbSm.x.toFixed(1)}）`);
+      assert.ok(Math.abs(lmbC.x - expLmbC.x) < 0.5 && Math.abs(rmbC.x - expRmbC.x) < 0.5, `0.75x 左侧鼠标 LMB/RMB 对齐对应按键正上方（期望 ${expLmbC.x.toFixed(1)}/${expRmbC.x.toFixed(1)}，实得 ${lmbC.x.toFixed(1)}/${rmbC.x.toFixed(1)}）`);
+      assert.ok(lmbSm.x > mouseCenter.x && rmbSm.x < mouseCenter.x, `左侧镜像鼠标 LMB 在右半、RMB 在左半（鼠标 ${mouseCenter.x.toFixed(1)}，LMB ${lmbSm.x.toFixed(1)}，RMB ${rmbSm.x.toFixed(1)}）`);
+      assert.notEqual(lmbSm.bg, rmbSm.bg, `LMB(${lmbSm.bg}) 与 RMB(${rmbSm.bg}) 使用不同强调色`);
+      assert.equal(lmbSm.bg, DeskMod.resolveStyle('white', 'light').dp.mouseLeft, 'LMB 对应 mouseLeft 配色');
+      assert.equal(rmbSm.bg, DeskMod.resolveStyle('white', 'light').dp.mouseRight, 'RMB 对应 mouseRight 配色');
+      // 右侧鼠标 LMB 对齐左半边按键正上方
+      const dBubR = new DeskMod.DeskState();
+      dBubR.onMouseButton(true, false, nowB);
+      const rCfg = { offsetX: -18, offsetY: 6, scale: 0.75, mouseSide: 'right' };
+      const rHits = captureDraws(rCfg, dBubR);
+      const lmbR = findHit(rHits, 'LMB');
+      const rMouseCenter = DeskMod.mapDeskPoint(rCfg, dBubR.mousePos().x, dBubR.mousePos().y);
+      const expLmbR = DeskMod.mapDeskPoint(rCfg, dBubR.mousePos().x - 8, dBubR.mousePos().y - 24);
+      assert.ok(lmbR && Math.abs(lmbR.x - expLmbR.x) < 0.5 && lmbR.x < rMouseCenter.x, `右侧鼠标 LMB 对齐左键正上方（期望 ${expLmbR.x.toFixed(1)}，实得 ${lmbR?.x?.toFixed(1)}）`);
+      assert.ok(bsSm.sx < bsFull.sx * 0.9, `缩小键盘后飘字同步缩小（0.64x=${bsSm.sx.toFixed(3)} < 1.0x=${bsFull.sx.toFixed(3)}）`);
+      assert.equal(DeskMod.FLOAT_MS, 1080, '打字飘字停留时长适当加长至 1080ms');
+
+      // 4h) 快打五指滚奏（ParamFingerL/R 10..16）+ 独立手腕压腕/旋腕（ParamHandLTilt/RTilt）+ 0.64x 键盘 deskLean 缩放适配
+      const fastFingL = {
+        index: [8.32, 8.76], middle: [0.32, 9.73], ring: [-2.12, 9.89], pinky: [-9.81, 8.31], thumb: [15.62, 7.9],
+        pinkyIndex: [9.13, 8.21], pinkyMiddle: [-1.0, 7.36], pinkyRing: [-2.75, 7.71],
+        indexMiddle: [6.54, 8.38], middleRing: [-1.44, 11.04], indexRing: [6.42, 9.45], thumbIndex: [6.91, 11.59],
+        activeArch: [5.37, 6.38], chordWave: [-1.05, 8.73], recoilLift: [0.94, 2.36],
+        bounce: 0.85, home: [114.0, 199.0],
+      };
+      const fastFingR = {
+        index: [-8.32, 8.76], middle: [-0.32, 9.73], ring: [2.12, 9.89], pinky: [9.81, 8.31], thumb: [-15.62, 7.9],
+        pinkyIndex: [-9.13, 8.21], pinkyMiddle: [1.0, 7.36], pinkyRing: [2.75, 7.71],
+        indexMiddle: [-6.54, 8.38], middleRing: [1.44, 11.04], indexRing: [-6.42, 9.45], thumbIndex: [-6.91, 11.59],
+        activeArch: [-5.37, 6.38], chordWave: [1.05, 8.73], recoilLift: [-0.94, 2.36],
+        bounce: 0.85, home: [180.0, 199.0],
+      };
+      const { normalizeLive2dConfig } = require('../build/core/pet-live2d.js');
+      const fastNorm = normalizeLive2dConfig({
+        mode: 'full',
+        frontParts: Array.from({ length: 48 }, (_, i) => `ArtMeshLayer${25 + i}`),
+        deskLean: { shiftX: 11.5, tiltDeg: 5.5, bounceY: 2.0, follow: 0.42, mouseShiftX: 7.5, anchorRest: 0.72, pivotY: 236 },
+        armIk: {
+          left: { shoulder: [96, 108], elbow: [72, 154], wrist: [78, 180], tip: [78, 201], bend: -1, sign: 1, wristFollow: 0.8, fingers: fastFingL },
+          right: { shoulder: [192, 108], elbow: [216, 154], wrist: [198, 180], tip: [198, 201], bend: 1, sign: 1, wristFollow: 0.8, fingers: fastFingR },
+        },
+      }, 'character.model3.json');
+      assert.equal(fastNorm.frontParts.length, 48, 'frontParts 不应被 32 项上限截断（实得 ' + fastNorm.frontParts.length + '）');
+      assert.equal(fastNorm.frontParts[47], 'ArtMeshLayer72', 'frontParts 尾项完整保留');
+      assert.deepEqual(fastNorm.armIk.right.fingers.indexMiddle, [-6.54, 8.38], 'indexMiddle 配置校验通过');
+      assert.deepEqual(fastNorm.armIk.right.fingers.chordWave, [1.05, 8.73], 'chordWave 配置校验通过');
+      assert.equal(fastNorm.armIk.right.fingers.bounce, 0.85, 'fingers.bounce=0.85 配置校验通过');
+      const mfFast = makeModel(true, 12, [
+        ['ParamHandLX', 30, 176, 78], ['ParamHandLY', 172, 218, 201],
+        ['ParamHandRX', 90, 256, 198], ['ParamHandRY', 172, 218, 201],
+        ['ParamHandLTilt', -18, 18, 0], ['ParamHandRTilt', -18, 18, 0],
+        ['ParamFingerL', 0, 16, 0], ['ParamFingerR', 0, 16, 0],
+        ['ParamPrivacy', 0, 1, 0], ['CatParamLeftHandDown', 0, 1, 0], ['CatParamRightHandDown', 0, 1, 0],
+      ]);
+      const cfFast = new L2D.Live2dController(mfFast, { config: fastNorm, modelJson: { FileReferences: {} }, expressions: {}, motions: {} });
+      const fv = (id) => mfFast.vals[mfFast.idx(id)];
+      const dfFast = new DeskMod.DeskState();
+      dfFast.mouseSide = 'left';
+      let tf = 120000;
+      for (let k = 0; k < 30; k++) { tf += 16; cfFast.step(tf, { state: 'idle', desk: dfFast, petDesk: petDeskSm }); }
+      const seenR = new Set(), seenL = new Set();
+      let maxTiltR = 0, minTiltR = 0, maxTiltL = 0, minTiltL = 0, maxLeanAbs = 0;
+      const burst = [
+        { dt: 0, key: 'A', row: 1, col: 0, hand: 'left' },
+        { dt: 80, key: 'S', row: 1, col: 1, hand: 'left' },
+        { dt: 160, key: 'D', row: 1, col: 2, hand: 'left' },
+        { dt: 240, key: 'F', row: 1, col: 3, hand: 'left' },
+        { dt: 320, key: '␣', row: 3, col: 4, hand: 'left' },
+        { dt: 400, key: 'J', row: 1, col: 6, hand: 'right' },
+        { dt: 480, key: 'K', row: 1, col: 7, hand: 'right' },
+        { dt: 560, key: 'L', row: 1, col: 8, hand: 'right' },
+        { dt: 640, key: '⌫', row: 0, col: 8, hand: 'right' },
+      ];
+      const t0f = tf;
+      let bi = 0;
+      for (let ms = 16; ms <= 1000; ms += 16) {
+        tf = t0f + ms;
+        while (bi < burst.length && ms >= burst[bi].dt) { dfFast.onKey(burst[bi], tf); bi++; }
+        dfFast.step(tf, false);
+        cfFast.step(tf, { state: 'idle', desk: dfFast, petDesk: petDeskSm });
+        seenR.add(fv('ParamFingerR'));
+        seenL.add(fv('ParamFingerL'));
+        maxTiltR = Math.max(maxTiltR, fv('ParamHandRTilt'));
+        minTiltR = Math.min(minTiltR, fv('ParamHandRTilt'));
+        maxTiltL = Math.max(maxTiltL, fv('ParamHandLTilt'));
+        minTiltL = Math.min(minTiltL, fv('ParamHandLTilt'));
+        maxLeanAbs = Math.max(maxLeanAbs, Math.abs(cfFast.deskLeanX));
+      }
+      assert.ok(seenR.has(16), `预抬应触发回撤手势 16（实得 R=${[...seenR].sort((a,b)=>a-b)}）`);
+      assert.ok(seenR.has(15) || seenL.has(15), `三指连打应触发三指波浪 15（R=${[...seenR]}, L=${[...seenL]}）`);
+      assert.ok(seenR.has(14) && seenL.has(14), `快打间歇/蓄势应触发张开蓄势 14（R=${[...seenR]}, L=${[...seenL]}）`);
+      assert.ok(seenR.has(10) || seenR.has(11) || seenR.has(13) || seenR.has(9), `连打应触发双指滚奏（R=${[...seenR]}）`);
+      assert.ok(maxTiltR - minTiltR > 8, `右手腕应有明显旋腕/压腕幅差 >8°（实得 ${minTiltR.toFixed(1)}..${maxTiltR.toFixed(1)}）`);
+      assert.ok(maxTiltL - minTiltL > 6, `左手腕应有明显旋腕/压腕幅差 >6°（实得 ${minTiltL.toFixed(1)}..${maxTiltL.toFixed(1)}）`);
+      assert.ok(maxLeanAbs > 1.5, `0.64x 小键盘快打应触发可见身体微倾（maxLeanAbs=${maxLeanAbs.toFixed(2)}）`);
+      cfFast.step(tf + 16, { state: 'idle', desk: dfFast, petDesk: petDeskSm, reducedMotion: true });
+      assert.equal(fv('ParamHandLTilt'), 0, 'reducedMotion 下手腕压腕角归零（左）');
+      assert.equal(fv('ParamHandRTilt'), 0, 'reducedMotion 下手腕压腕角归零（右）');
+
+      // 4i) v4.5 R3: drag/hang entry lift-in, landing squash-rebound, bidirectional swing head comp
+      {
+        const mhl = makeModel(true, 12, PRONE_PARAMS);
+        const chl = new L2D.Live2dController(mhl, {
+          config: { model: '', mode: 'full', eyeBlink: false, hang: { gripY: 53.25, scale: 0.92, topY: 36 } },
+        });
+        const hlv = (id) => mhl.vals[mhl.idx(id)];
+        let tl = 10000;
+        chl.step(tl, { state: 'idle', action: 'drag', actionSerial: 70, dragAt: { x: 0, y: 0 } });
+        tl += 32; chl.step(tl, { state: 'idle', action: 'drag', actionSerial: 70, dragAt: { x: 0, y: 0 } });
+        assert.ok(chl.actSy > 1.0 && chl.actSx < 0.92, `拎起入场前 32ms 纵向轻拉伸（sx=${chl.actSx.toFixed(3)}, sy=${chl.actSy.toFixed(3)}）`);
+        assert.ok(hlv('ParamDragPull') > 0 && hlv('ParamDragPull') < 1, `ParamDragPull 渐进拉起（${hlv('ParamDragPull').toFixed(3)}）`);
+        for (let k = 0; k < 16; k++) { tl += 16; chl.step(tl, { state: 'idle', action: 'drag', actionSerial: 70, dragAt: { x: 0, y: 0 } }); }
+        assert.equal(hlv('ParamDragPull'), 1, '0.22s 后 ParamDragPull 到位');
+        assert.ok(Math.abs(chl.actSx - 0.92) < 1e-4 && Math.abs(chl.actSy - 0.92) < 1e-4 && Math.abs(chl.actTy - (36 - 53.25)) < 1e-4, '0.22s 后稳态缩放与提拉精确到位');
+        // 正向摆动（往右拖 rad > 0.15）也有适度反向护头与低头
+        let hx = 0, maxRadPos = 0, azAtPos = 0, ayAtPos = 0;
+        for (let k = 0; k < 16; k++) {
+          tl += 16; hx += 24;
+          chl.step(tl, { state: 'idle', action: 'drag', actionSerial: 70, dragAt: { x: hx, y: 0 } });
+          if (chl.actRad > maxRadPos) { maxRadPos = chl.actRad; azAtPos = hlv('ParamAngleZ'); ayAtPos = hlv('ParamAngleY'); }
+        }
+        assert.ok(maxRadPos > 0.15 && azAtPos < -1 && ayAtPos < 0, `正向甩动（rad=${maxRadPos.toFixed(3)}）头部反向护头 az=${azAtPos.toFixed(2)} ay=${ayAtPos.toFixed(2)}`);
+        // 松手下坠 0.095s 预拉伸 -> 触地瞬间挤压（sy<=0.91, sx>=1.07）-> 弹性回弹（sy>1.005）-> 站稳
+        let seenDropPreStretch = false, minLandSy = 2, maxLandSx = 0, maxReboundSy = 0, touchedDown = false;
+        for (let ms = 16; ms <= 480; ms += 16) {
+          tl += 16; chl.step(tl, { state: 'idle', action: 'land', actionSerial: 71 });
+          if (ms <= 80 && hlv('ParamDragMode') === 1 && chl.actSy > 0.92) seenDropPreStretch = true;
+          if (ms > 95 && hlv('ParamDragMode') === 0) {
+            touchedDown = true;
+            minLandSy = Math.min(minLandSy, chl.actSy);
+            maxLandSx = Math.max(maxLandSx, chl.actSx);
+            if (minLandSy < 0.92) maxReboundSy = Math.max(maxReboundSy, chl.actSy);
+          }
+        }
+        assert.equal(seenDropPreStretch, true, '松手下坠 95ms 内带纵向预拉伸');
+        assert.ok(touchedDown && minLandSy <= 0.91 && maxLandSx >= 1.07, `触地产生明显挤压（minSy=${minLandSy.toFixed(3)}, maxSx=${maxLandSx.toFixed(3)}）`);
+        assert.ok(maxReboundSy > 1.005 && maxReboundSy <= 1.04, `挤压后安全回弹且不裁耳（maxReboundSy=${maxReboundSy.toFixed(3)}）`);
+        assert.ok(Math.abs(chl.actSy - 1) < 0.01 && Math.abs(chl.actSx - 1) < 0.01, '落地结束恢复 1:1');
+      }
+
+      // 4j) v4.5 R3: privacyParamOf 零四臂叠影带 + mouseShiftX 等比倾角缩放 + supportsNativePeek/不镜像左右探头 + 顶边头发重力反转
+      {
+        assert.equal(L2D.privacyParamOf(0), 0);
+        assert.equal(L2D.privacyParamOf(1), 1);
+        for (let i = 0; i <= 50; i++) {
+          const v = L2D.privacyParamOf(i / 50);
+          assert.ok(v <= 0.3501 || v >= 0.6499, `privacyParamOf(${(i / 50).toFixed(2)})=${v.toFixed(3)} 不落入四臂重影带 (0.35, 0.65)`);
+        }
+        // mouseShiftX 等比倾角缩放 + smx ∈ [0..1] 单调平滑
+        const measureMouseLean = (mouseShiftX, smx) => {
+          const mm = makeModel(true, 12, [
+            ['ParamHandLX', 30, 176, 78], ['ParamHandLY', 172, 218, 201],
+            ['ParamHandRX', 90, 256, 198], ['ParamHandRY', 172, 218, 201],
+            ['ParamMouseActive', 0, 1, 0],
+          ]);
+          const cfg = normalizeLive2dConfig({
+            mode: 'full',
+            deskLean: { shiftX: 11.5, tiltDeg: 5.5, bounceY: 2.0, follow: 0.42, mouseShiftX, anchorRest: 0.72, pivotY: 236 },
+            armIk: {
+              left: { shoulder: [96, 108], elbow: [72, 154], wrist: [78, 180], tip: [78, 201], bend: -1, sign: 1, wristFollow: 0.8 },
+              right: { shoulder: [192, 108], elbow: [216, 154], wrist: [198, 180], tip: [198, 201], bend: 1, sign: 1, wristFollow: 0.8 },
+            },
+          }, 'character.model3.json');
+          const cm = new L2D.Live2dController(mm, { config: cfg, modelJson: { FileReferences: {} }, expressions: {}, motions: {} });
+          const dm = new DeskMod.DeskState();
+          dm.mouseSide = 'left';
+          const optC = { offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' };
+          dm.onMouseMove(0.1, 0.5, 20000); dm.onMouseMove(smx, 0.5, 20020);
+          dm.smx = smx; dm.smy = 0.5;
+          for (let k = 1; k <= 50; k++) cm.step(20020 + k * 16, { state: 'idle', desk: dm, petDesk: optC });
+          return { x: cm.deskLeanX, rad: cm.deskLeanRad };
+        };
+        const lean0 = measureMouseLean(0, 0.5);
+        const lean3L = measureMouseLean(3.0, 0.0), lean3M = measureMouseLean(3.0, 0.5), lean3R = measureMouseLean(3.0, 1.0);
+        const lean75M = measureMouseLean(7.5, 0.5);
+        assert.ok(Math.abs(lean0.x) < 1e-4 && Math.abs(lean0.rad) < 1e-4, `mouseShiftX=0 时倾角同步归零（rad=${lean0.rad}）`);
+        assert.ok(Math.abs(lean3M.rad) > 0 && Math.abs(lean3M.rad) < Math.abs(lean75M.rad) * 0.55, `mouseShiftX=3.0 倾角显著小于 7.5（3.0=${lean3M.rad.toFixed(4)}, 7.5=${lean75M.rad.toFixed(4)}）`);
+        assert.ok(lean3L.x < lean3M.x && lean3M.x < lean3R.x, `左鼠 smx 0->0.5->1 倾身严格单调（${lean3L.x.toFixed(2)}, ${lean3M.x.toFixed(2)}, ${lean3R.x.toFixed(2)}）`);
+
+        // supportsNativePeek + 左右不镜像探头视线/peeking 标志 + 顶边 PhysicsRig 重力反转
+        assert.equal(c10.supportsNativePeek(), false, '上限 10 不支持原生双侧探头');
+        assert.equal(ctrl.supportsNativePeek(), false, '上限 11 不支持原生双侧探头');
+        assert.equal(c12.supportsNativePeek(), true, '上限 12 支持原生双侧探头');
+        const physJson = {
+          PhysicsSettings: [{
+            Id: 'HairTest',
+            Input: [{ Source: { Id: 'ParamAngleX' }, Weight: 60, Type: 'X', Reflect: false }],
+            Output: [{ Destination: { Id: 'ParamHairFront' }, VertexIndex: 1, Scale: 10, Weight: 100, Type: 'Angle', Reflect: false }],
+            Vertices: [
+              { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
+              { Position: { X: 0, Y: 10 }, Mobility: 0.9, Delay: 0.9, Acceleration: 1.2, Radius: 10 },
+            ],
+            Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -10, Default: 0, Maximum: 10 } },
+          }],
+        };
+        const mpk = makeModel(true, 12, [['ParamHairFront', -30, 30, 0]]);
+        const cpk = new L2D.Live2dController(mpk, {
+          config: { model: '', mode: 'full', eyeBlink: false, expressions: { peek: 'PeekSmile', wave: 'WaveSmile' } },
+          physics: physJson,
+          expressions: {
+            PeekSmile: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 0.5, Blend: 'Overwrite' }] },
+            WaveSmile: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 0, Blend: 'Overwrite' }] },
+          },
+        });
+        const pkv = (id) => mpk.vals[mpk.idx(id)];
+        for (let k = 1; k <= 20; k++) cpk.step(30000 + k * 16, { state: 'idle', miniEdge: 'left', peeking: false });
+        assert.equal(pkv('ParamActPose'), 11, '左贴边使用原生 pose=11');
+        assert.ok(pkv('ParamAngleX') > 5 && pkv('ParamEyeBallX') > 0.2, `左贴边向屏内（右）注视 ax=${pkv('ParamAngleX').toFixed(1)} ex=${pkv('ParamEyeBallX').toFixed(2)}`);
+        for (let k = 1; k <= 20; k++) cpk.step(30400 + k * 16, { state: 'idle', miniEdge: 'left', peeking: true });
+        assert.equal(cpk.activeExprKey, 'PeekSmile', '悬停探头激活 peek 表情');
+        assert.ok(cpk.actTx > 1.5, `左贴边 peeking=true 向右微探（actTx=${cpk.actTx.toFixed(2)}）`);
+        for (let k = 1; k <= 20; k++) cpk.step(30800 + k * 16, { state: 'idle', miniEdge: 'right', peeking: true });
+        assert.equal(pkv('ParamActPose'), 12, '右贴边使用原生 pose=12');
+        assert.ok(pkv('ParamAngleX') < -5 && pkv('ParamEyeBallX') < -0.2 && cpk.actTx < -1.5, `右贴边向左注视微探 ax=${pkv('ParamAngleX').toFixed(1)} tx=${cpk.actTx.toFixed(2)}`);
+        for (let k = 1; k <= 40; k++) cpk.step(31200 + k * 25, { state: 'idle', miniEdge: 'top' });
+        assert.equal(cpk.physicsRig.gravitySign, -1, '顶边倒挂时 PhysicsRig 重力反转');
+        assert.ok(cpk.physicsRig.rigs[0].vertices[1].y < -4, `顶边倒挂发丝受反重力自然下垂（local y=${cpk.physicsRig.rigs[0].vertices[1].y.toFixed(2)}）`);
+        for (let k = 1; k <= 40; k++) cpk.step(32300 + k * 25, { state: 'idle', miniEdge: null });
+        assert.equal(cpk.physicsRig.gravitySign, 1, '退出顶边恢复正常向下重力');
+        assert.ok(cpk.physicsRig.rigs[0].vertices[1].y > 4, `恢复正向后发丝向下（local y=${cpk.physicsRig.rigs[0].vertices[1].y.toFixed(2)}）`);
+      }
+
+      // 4k) v4.5 R3: flop/restock/peek 表情映射与回退 + _stepMotion 在 desired === null 时清除旧循环动作
+      {
+        const workMotion = {
+          Version: 3,
+          Meta: { Duration: 1.0, Fps: 30, Loop: true },
+          Curves: [{ Target: 'Parameter', Id: 'ParamBodyAngleZ', Segments: [0, 0, 0, 1, 5] }],
+        };
+        const mem = makeModel(true, 12);
+        const cem = new L2D.Live2dController(mem, {
+          modelJson: { FileReferences: { Motions: { WorkLoop: [{ File: 'work.motion3.json' }] } } },
+          config: {
+            model: '', mode: 'full', eyeBlink: false,
+            expressions: { sleep: 'ExpSleep', celebrate: 'ExpCel', peek: 'ExpPeek', flop: 'ExpFlop', restock: 'ExpRestock' },
+            motions: { work: 'WorkLoop' },
+          },
+          expressions: {
+            ExpSleep: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpCel: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpPeek: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpFlop: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpRestock: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+          },
+          motions: { 'work.motion3.json': workMotion },
+        });
+        cem.step(40000, { state: 'idle', action: 'flop', actionSerial: 1 });
+        assert.equal(cem.activeExprKey, 'ExpFlop', 'flop 优先命中独立 flop 表情');
+        cem.step(40100, { state: 'idle', action: 'restock', actionSerial: 2 });
+        assert.equal(cem.activeExprKey, 'ExpRestock', 'restock 优先命中独立 restock 表情');
+        cem.step(40200, { state: 'idle', miniEdge: 'left', peeking: true });
+        assert.equal(cem.activeExprKey, 'ExpPeek', 'miniEdge+peeking 命中 peek 表情');
+        // 无独立 flop/restock/peek 键时回退到 sleep/celebrate/wave
+        const cfb = new L2D.Live2dController(makeModel(true, 12), {
+          config: { model: '', mode: 'full', eyeBlink: false, expressions: { sleep: 'ExpSleep', celebrate: 'ExpCel', wave: 'ExpWave' } },
+          expressions: {
+            ExpSleep: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpCel: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+            ExpWave: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [] },
+          },
+        });
+        cfb.step(41000, { state: 'idle', action: 'flop', actionSerial: 1 });
+        assert.equal(cfb.activeExprKey, 'ExpSleep', '无 flop 键时回退 sleep 表情');
+        cfb.step(41100, { state: 'idle', action: 'restock', actionSerial: 2 });
+        assert.equal(cfb.activeExprKey, 'ExpCel', '无 restock 键时回退 celebrate 表情');
+        cfb.step(41200, { state: 'idle', miniEdge: 'right', peeking: true });
+        assert.equal(cfb.activeExprKey, 'ExpWave', '无 peek 键时回退 wave 表情');
+        // 循环动作清理：进入 work 播放 WorkLoop，切到无映射的 idle/poke 后立即清零，不残留无限续播
+        cem.step(42000, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.ok(cem.motion && cem.motion.group === 'WorkLoop', '工作态启动循环动作 WorkLoop');
+        cem.step(42100, { state: 'idle', action: 'poke', actionSerial: 3 });
+        assert.equal(cem.motion, null, 'desired === null 时立即清除残留循环动作');
+        assert.equal(cem.activeMotionKey, '', 'desired === null 时清空 activeMotionKey');
+      }
+
+      // 4l) 键盘飘字恢复原版起漂锚点（贴对应键帽起漂、MAX_FLOATS=14）、clearBubbles、收桌零滞空飘字（hideDesk+deskSlide=0）与 reducedMotion 静态化
+      {
+        assert.equal(DeskMod.MAX_FLOATS, 14, '同时飘字上限恢复原版 14');
+        const dr4 = new DeskMod.DeskState();
+        dr4.mouseSide = 'left';
+        const tBase = 90000;
+        const keys = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'];
+        keys.forEach((k, i) => dr4.onKey({ key: k, row: 0, col: i % 9, hand: i < 5 ? 'left' : 'right' }, tBase + i * 25));
+        assert.equal(dr4.floats.length, 10, `连打 10 键保留全部 10 枚在途飘字，实得 ${dr4.floats.length}`);
+        const drawR4 = (extraOpts, atNow = tBase + 260) => {
+          const stack = [{ tx: 0, ty: 0, sx: 1, sy: 1 }];
+          const hits = [];
+          const noop = () => {};
+          const grad = { addColorStop: noop };
+          const fakeCtx = {
+            globalAlpha: 1,
+            save() { stack.push({ ...stack[stack.length - 1] }); },
+            restore() { if (stack.length > 1) stack.pop(); },
+            setTransform() { stack[stack.length - 1] = { tx: 0, ty: 0, sx: 1, sy: 1 }; },
+            translate(x, y) { const cur = stack[stack.length - 1]; cur.tx += x * cur.sx; cur.ty += y * cur.sy; },
+            scale(sx, sy) { const cur = stack[stack.length - 1]; cur.sx *= sx; cur.sy *= sy; },
+            rotate: noop, clearRect: noop, fillRect: noop, strokeRect: noop, beginPath: noop, closePath: noop,
+            moveTo: noop, lineTo: noop, arcTo: noop, quadraticCurveTo: noop, ellipse: noop, arc: noop,
+            fill: noop, stroke: noop, clip: noop, drawImage: noop,
+            createLinearGradient: () => grad, createRadialGradient: () => grad,
+            measureText: (s) => ({ width: String(s).length * 7 }),
+            fillText(text) {
+              const cur = stack[stack.length - 1];
+              hits.push({ text: String(text), x: cur.tx, y: cur.ty });
+            },
+          };
+          const fakeCanvas = { width: 288, height: 224, getContext: () => fakeCtx };
+          DeskMod.paintDesk(fakeCanvas, dr4, {
+            theme: 'light', style: 'white', petDesk: { offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' },
+            live2dView: { ready: true }, live2dSplit: false, showHands: false, now: atNow, reducedMotion: false,
+            ...extraOpts,
+          });
+          return hits;
+        };
+        const hiddenHits = drawR4({ hideDesk: true, hideBubbles: false, deskSlide: 0 });
+        assert.equal(hiddenHits.length, 0, `hideDesk=true 且 deskSlide=0 时零滞空飘字，实得 ${hiddenHits.length}`);
+        const bongoHits = drawR4({ hideDesk: true, hideBubbles: false, deskSlide: 1 });
+        assert.equal(bongoHits.length, 10, `BongoCat hideDesk=true 且 deskSlide=1 时完整保留在途飘字，实得 ${bongoHits.length}`);
+        const petCfgR4 = { offsetX: 18, offsetY: 6, scale: 0.75, mouseSide: 'left' };
+        const baseY = DeskMod.mapDeskPoint(petCfgR4, DeskMod.keyRect(0, 0).cx, 162).y;
+        const pHit = bongoHits[bongoHits.length - 1];
+        const pExp = DeskMod.mapDeskPoint(petCfgR4, DeskMod.keyRect(0, 9 % 9).cx, 162);
+        assert.ok(Math.abs(pHit.x - pExp.x) < 0.5, `最新按键从对应键帽正上方起漂（期望 x=${pExp.x.toFixed(1)}，实得 ${pHit.x.toFixed(1)}）`);
+        assert.ok(pHit.y <= baseY && pHit.y > baseY - 12, `最新按键贴着键盘起漂（baseY=${baseY.toFixed(1)}，实得 y=${pHit.y.toFixed(1)}）`);
+        for (const h of bongoHits) {
+          assert.ok(h.y >= baseY - 30 && h.y <= baseY + 0.5, `compact 飘字从键盘上沿平滑上升（${h.text} y=${h.y.toFixed(1)}, baseY=${baseY.toFixed(1)}）`);
+        }
+        // reducedMotion: 飘字不上下漂移、键盘零弹跳
+        const rmA = drawR4({ hideDesk: true, hideBubbles: false, deskSlide: 1, reducedMotion: true }, tBase + 260);
+        const rmB = drawR4({ hideDesk: true, hideBubbles: false, deskSlide: 1, reducedMotion: true }, tBase + 420);
+        assert.ok(rmA.length > 0 && rmB.length > 0 && Math.abs(rmA[0].y - rmB[0].y) < 1e-6, 'reducedMotion 下飘字无垂直漂移');
+        dr4.step(tBase + 280, true);
+        assert.equal(dr4.kbBounce, 0, 'reducedMotion 下键盘零弹跳');
+        dr4.onMouseButton(true, false, tBase + 290);
+        dr4.clearBubbles();
+        assert.equal(dr4.floats.length + dr4.mouseBadges.length, 0, 'clearBubbles 清空全部飘字与鼠标微标');
+      }
+
+      // 4m) v4.5 R4: 连续状态机（ACT_POSE 13..16、380ms 两段入桌、ParamDragStage 0..5 + 零果冻缩放 + 护耳垂头、ParamSleepStage/ParamPrivacyStage + R4 指缝偷看、reducedMotion 0 漂移）
+      {
+        assert.deepEqual([L2D.ACT_POSE.restock, L2D.ACT_POSE.yawn, L2D.ACT_POSE.wake, L2D.ACT_POSE.lookaround], [13, 14, 15, 16], 'R4 独立动作编码 13..16');
+        assert.ok(L2D.privacyPeekAtR4(0) === 0 && L2D.privacyPeekAtR4(900) > 0.9, 'R4 捂眼指缝偷看提前至 650ms 触发');
+        const R4_EXTRA = [
+          ...PRONE_PARAMS,
+          ['ParamStandBodyVis', 0, 1, 1], ['ParamIdleArmsVis', 0, 1, 1],
+          ['ParamIdleArmL', -25, 45, 0], ['ParamIdleArmR', -25, 45, 0],
+          ['ParamBreathChest', 0, 1, 0.5], ['ParamCrouch', 0, 1, 0],
+          ['ParamActBlend', 0, 1, 0], ['ParamActStage', 0, 3, 0], ['ParamVfxPhase', 0, 1, 0],
+          ['ParamIdleMicro', 0, 5, 0], ['ParamIdleMicroBlend', 0, 1, 0],
+          ['ParamSleepStage', 0, 3, 0], ['ParamSleepBreath', 0, 1, 0], ['ParamSleepShift', 0, 1, 0],
+          ['ParamDragStage', 0, 5, 0], ['ParamDragHeadDroop', 0, 1, 0],
+          ['ParamWorkBlend', 0, 1, 0], ['ParamWorkSub', 0, 2, 0],
+          ['ParamPrivacy', 0, 1, 0], ['ParamPrivacyStage', 0, 3, 0], ['ParamPrivacyPeek', 0, 1, 0],
+          ['ParamAccelX', -1, 1, 0], ['ParamAccelY', -1, 1, 0], ['ParamGravityTilt', -1, 1, 0],
+        ];
+        const mr4 = makeModel(true, 16, R4_EXTRA);
+        const cr4 = new L2D.Live2dController(mr4, {
+          config: {
+            model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+            hang: { gripX: 143.77, gripY: 39.5, scale: 1.0, topY: 39.5 },
+          },
+        });
+        const r4v = (id) => mr4.vals[mr4.idx(id)];
+        // 独立动作编码 13..16（restock 不复用 celebrate=8）
+        let tr = 10000;
+        for (const [act, expPose] of [['restock', 13], ['yawn', 14], ['wake', 15], ['lookaround', 16]]) {
+          for (let k = 0; k < 15; k++) { tr += 16; cr4.step(tr, { state: 'idle', action: act, actionSerial: expPose }); }
+          assert.equal(r4v('ParamActPose'), expPose, `R4 ${act} 命中独立 ParamActPose=${expPose}`);
+        }
+        // R4 两段式入桌（DESK_IN_R4_MS = 380ms：前 60ms 轻倾落位 + 320ms 平滑拉近）
+        const dr4Desk = new DeskMod.DeskState();
+        tr += 16; cr4.step(tr, { state: 'idle', desk: null, reducedMotion: true });
+        tr += 16; cr4.step(tr, { state: 'idle', desk: null });
+        const tDesk0 = tr + 16;
+        cr4.step(tDesk0, { state: 'idle', desk: dr4Desk });
+        cr4.step(tDesk0 + 48, { state: 'idle', desk: dr4Desk });
+        assert.ok(cr4.deskBlend <= 0.05, `R4 入桌前 48ms 仍在轻倾落位段（deskBlend=${cr4.deskBlend.toFixed(3)}）`);
+        cr4.step(tDesk0 + 200, { state: 'idle', desk: dr4Desk });
+        assert.ok(cr4.deskBlend > 0.2 && cr4.deskBlend < 0.9, `R4 入桌 200ms 处于缓动拉近段（deskBlend=${cr4.deskBlend.toFixed(3)}）`);
+        cr4.step(tDesk0 + 400, { state: 'idle', desk: dr4Desk });
+        assert.equal(cr4.deskBlend, 1, 'R4 入桌 380ms 后拉近到位');
+        // R4 多阶段捂眼 ParamPrivacyStage 0 -> 3 + 提前指缝偷看
+        dr4Desk.setPassword(true, tDesk0 + 416);
+        let maxPrivStage = 0, maxPrivPeek = 0;
+        for (let ms = 16; ms <= 1200; ms += 16) {
+          cr4.step(tDesk0 + 416 + ms, { state: 'idle', desk: dr4Desk });
+          maxPrivStage = Math.max(maxPrivStage, r4v('ParamPrivacyStage'));
+          maxPrivPeek = Math.max(maxPrivPeek, r4v('ParamPrivacyPeek'));
+        }
+        assert.ok(maxPrivStage >= 2.95 && maxPrivPeek > 0.8, `R4 捂眼升至 stage=${maxPrivStage.toFixed(2)} 并触发指缝偷看 peek=${maxPrivPeek.toFixed(2)}`);
+        dr4Desk.setPassword(false, tDesk0 + 1640);
+        // R4 拎起 ParamDragStage 0..5（单驱动头位 ParamDragMode=0、零果冻缩放 sx/sy=1、左甩护耳 ParamDragHeadDroop>0）
+        tr = tDesk0 + 2000;
+        let seenDragMid = false, maxScaleDev = 0, maxDroop = 0, wx = 100;
+        for (let k = 0; k < 35; k++) {
+          tr += 16;
+          if (k >= 16) wx -= 24; // 左拽触发反摆护耳
+          cr4.step(tr, { state: 'idle', action: 'drag', actionSerial: 90, dragAt: { x: wx, y: 0 } });
+          if (r4v('ParamDragStage') > 0.5 && r4v('ParamDragStage') < 2.8) seenDragMid = true;
+          maxScaleDev = Math.max(maxScaleDev, Math.abs(cr4.actSx - 1), Math.abs(cr4.actSy - 1));
+          maxDroop = Math.max(maxDroop, r4v('ParamDragHeadDroop'));
+          assert.equal(r4v('ParamDragMode'), 0, 'R4 单驱动 ParamDragStage 时保持 ParamDragMode=0');
+        }
+        assert.equal(seenDragMid, true, 'R4 拎起平滑经过中间过渡阶段 ParamDragStage 1..2');
+        assert.ok(Math.abs(r4v('ParamDragStage') - 3) < 0.05, `R4 拎起稳态落到 ParamDragStage=3，实得 ${r4v('ParamDragStage').toFixed(2)}`);
+        assert.ok(maxScaleDev < 1e-4, `R4 拎起全程零果冻缩放（maxScaleDev=${maxScaleDev}）`);
+        assert.ok(maxDroop > 0.25, `R4 反摆触发护耳垂头 ParamDragHeadDroop=${maxDroop.toFixed(2)}`);
+        let seenCrouch = false;
+        for (let k = 0; k < 45; k++) {
+          tr += 16; cr4.step(tr, { state: 'idle', action: 'land', actionSerial: 91 });
+          if (r4v('ParamDragStage') > 3.5 && r4v('ParamDragStage') < 4.5) seenCrouch = true;
+        }
+        assert.equal(seenCrouch, true, 'R4 落地经过下蹲过渡阶段 ParamDragStage=4');
+        assert.ok(r4v('ParamDragStage') < 0.05 || r4v('ParamDragStage') > 4.95, `R4 落地后归位站姿（stage=${r4v('ParamDragStage').toFixed(2)}）`);
+        // R4 睡眠连续入睡链 ParamSleepStage 0 -> 3 + 实时呼吸
+        let seenSleepMid = false, minSleepBr = 2, maxSleepBr = -1;
+        for (let k = 0; k < 80; k++) {
+          tr += 16; cr4.step(tr, { state: 'sleep' });
+          const ss = r4v('ParamSleepStage');
+          if (ss > 0.5 && ss < 2.5) seenSleepMid = true;
+          if (ss > 2.9) { minSleepBr = Math.min(minSleepBr, r4v('ParamSleepBreath')); maxSleepBr = Math.max(maxSleepBr, r4v('ParamSleepBreath')); }
+        }
+        assert.ok(seenSleepMid && r4v('ParamSleepStage') >= 2.95, `R4 入睡连续经过过渡链到达蜷睡（stage=${r4v('ParamSleepStage').toFixed(2)}）`);
+        assert.ok(maxSleepBr - minSleepBr > 0.2, `R4 蜷睡可见呼吸起伏（${minSleepBr.toFixed(2)}..${maxSleepBr.toFixed(2)}）`);
+        // R4 reducedMotion 零漂移：连续 10 帧所有参数与舞台变换比特级恒定
+        tr += 16; cr4.step(tr, { state: 'idle', action: 'celebrate', actionSerial: 92, reducedMotion: true });
+        const snapVals = Array.from(mr4.vals);
+        const snapTf = [cr4.actTx, cr4.actTy, cr4.actRad, cr4.actSx, cr4.actSy];
+        for (let k = 1; k <= 10; k++) {
+          tr += 32; cr4.step(tr, { state: 'idle', action: 'celebrate', actionSerial: 92, reducedMotion: true });
+          assert.deepEqual(Array.from(mr4.vals), snapVals, `R4 reducedMotion 第 ${k} 帧模型参数零漂移`);
+          assert.deepEqual([cr4.actTx, cr4.actTy, cr4.actRad, cr4.actSx, cr4.actSy], snapTf, `R4 reducedMotion 第 ${k} 帧舞台变换零漂移`);
+        }
+      }
+
+      // 4n) v4.5 R5 Stage 2: 共享 3-DOF 关节站姿臂、st_work3 内收快打（无指挥家宽臂）、doze 提刘海、错峰隐私、R5 6 段拎起与 4 段睡眠、平滑隐私幕布
+      {
+        const R5_EXTRA = [
+          ...PRONE_PARAMS,
+          ['ParamStandBodyVis', 0, 1, 1], ['ParamIdleArmsVis', 0, 1, 1],
+          ['ParamIdleArmL', -25, 45, 0], ['ParamIdleArmR', -25, 45, 0],
+          ['ParamBreathChest', 0, 1, 0.5], ['ParamCrouch', 0, 1, 0],
+          ['ParamActBlend', 0, 1, 0], ['ParamActStage', 0, 3, 0], ['ParamVfxPhase', 0, 1, 0],
+          ['ParamIdleMicro', 0, 5, 0], ['ParamIdleMicroBlend', 0, 1, 0],
+          ['ParamSleepStage', 0, 4, 0], ['ParamSleepBreath', 0, 1, 0], ['ParamSleepShift', 0, 1, 0],
+          ['ParamSleepRise', 0, 1, 0], ['ParamSleepBridgeRot', -90, 90, 0],
+          ['ParamDragStage', 0, 6, 0], ['ParamDragHeadDroop', 0, 1, 0], ['ParamDragBridgeRot', -90, 90, 0],
+          ['ParamWorkBlend', 0, 1, 0], ['ParamWorkSub', 0, 2, 0],
+          ['ParamPrivacy', 0, 1, 0], ['ParamPrivacyStage', 0, 3, 0], ['ParamPrivacyPeek', 0, 1, 0],
+          ['ParamArmRShoulder', -90, 165, 0], ['ParamArmRElbow', -135, 145, 0], ['ParamArmRWrist', -60, 60, 0],
+          ['ParamArmRHand', 0, 5, 0], ['ParamArmRFrontZ', 0, 1, 0],
+          ['ParamArmLShoulder', -90, 165, 0], ['ParamArmLElbow', -135, 145, 0], ['ParamArmLWrist', -60, 60, 0],
+          ['ParamArmLHand', 0, 5, 0], ['ParamArmLFrontZ', 0, 1, 0],
+          ['ParamTorsoBend', -1, 1, 0], ['ParamTorsoCrouch', 0, 1, 0], ['ParamLegStance', 0, 1, 0],
+          ['ParamPropKeypad', 0, 1, 0], ['ParamEyeCloseStyle', 0, 1, 0], ['ParamBangLift', 0, 1, 0],
+          ['ParamAccelX', -1, 1, 0], ['ParamAccelY', -1, 1, 0], ['ParamGravityTilt', -1, 1, 0],
+        ];
+        const mr5 = makeModel(true, 16, R5_EXTRA);
+        const cr5 = new L2D.Live2dController(mr5, {
+          config: {
+            model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+            hang: { gripX: 143.9, gripY: 39.5, scale: 1.0, topY: 39.5 },
+          },
+        });
+        const r5v = (id) => mr5.vals[mr5.idx(id)];
+        let t5 = 50000;
+        // st_work3：双臂内收在胸前键盘区域快打（|shoulder| <= 35°），绝不外展成指挥家宽臂
+        let maxAbsWork3Sh = 0, maxKeypad = 0;
+        for (let ms = 16; ms <= 4000; ms += 16) {
+          t5 += 16; cr5.step(t5, { state: 'work', phase: 'tool', tasks: 2, subagents: 1 });
+          maxAbsWork3Sh = Math.max(maxAbsWork3Sh, Math.abs(r5v('ParamArmRShoulder')), Math.abs(r5v('ParamArmLShoulder')));
+          maxKeypad = Math.max(maxKeypad, r5v('ParamPropKeypad'));
+        }
+        assert.ok(maxAbsWork3Sh <= 35.1, `R5 st_work3 双臂内收快打 |shoulder|<=35°，实得 ${maxAbsWork3Sh.toFixed(1)}°`);
+        assert.ok(maxKeypad > 0.5, `R5 st_work3 展示手持键盘道具（ParamPropKeypad=${maxKeypad.toFixed(2)}）`);
+        // doze：抬起刘海露眼（ParamBangLift > 0.4）
+        let maxBang = 0;
+        for (let k = 0; k < 40; k++) { t5 += 16; cr5.step(t5, { state: 'doze' }); maxBang = Math.max(maxBang, r5v('ParamBangLift')); }
+        assert.ok(maxBang > 0.4, `R5 doze 抬起刘海保证闭眼清晰可读（ParamBangLift=${maxBang.toFixed(2)}）`);
+        // R5 错峰隐私 ParamPrivacyStage（0->3 避开 0.50 与 1.05 切缝带）+ pet-desk.js 340ms 平滑隐私幕布
+        const dr5 = new DeskMod.DeskState();
+        for (let k = 0; k < 70; k++) { t5 += 16; cr5.step(t5, { state: 'idle', desk: dr5 }); }
+        dr5.setPassword(true, t5);
+        dr5.step(t5 + 16, false);
+        assert.ok(dr5.coverT > 0 && dr5.coverT < 0.08, `R5 隐私幕布首帧平滑缓入（coverT=${dr5.coverT.toFixed(3)}）`);
+        let maxPrivR5 = 0;
+        for (let ms = 16; ms <= 1200; ms += 16) {
+          t5 += 16; dr5.step(t5, false); cr5.step(t5, { state: 'idle', desk: dr5 });
+          const ps = r5v('ParamPrivacyStage');
+          assert.ok(Math.abs(ps - 0.50) >= 0.0149 && Math.abs(ps - 1.05) >= 0.0149, `R5 ParamPrivacyStage=${ps.toFixed(4)} 严格避开 0.50/1.05 切缝带`);
+          maxPrivR5 = Math.max(maxPrivR5, ps);
+        }
+        assert.ok(maxPrivR5 >= 2.95 && dr5.coverT === 1, `R5 隐私态平滑到位（stage=${maxPrivR5.toFixed(2)}, coverT=${dr5.coverT}）`);
+        dr5.setPassword(false, t5 + 16);
+        // R5 拎起 ParamDragStage 0..6：464ms 升至 3.0，保持 ParamDragBridgeRot=0 / ParamTorsoCrouch=0 / 零果冻缩放
+        t5 += 100;
+        let maxR5DragScaleDev = 0;
+        for (let ms = 16; ms <= 480; ms += 16) {
+          t5 += 16; cr5.step(t5, { state: 'idle', action: 'drag', actionSerial: 95, dragAt: { x: 100, y: 0 } });
+          assert.equal(r5v('ParamDragBridgeRot'), 0, 'R5 拎起保持 ParamDragBridgeRot=0');
+          assert.equal(r5v('ParamTorsoCrouch'), 0, 'R5 拎起保持 ParamTorsoCrouch=0');
+          maxR5DragScaleDev = Math.max(maxR5DragScaleDev, Math.abs(cr5.actSx - 1), Math.abs(cr5.actSy - 1));
+        }
+        assert.ok(Math.abs(r5v('ParamDragStage') - 3) < 0.02, `R5 拎起 480ms 内稳定到达 ParamDragStage=3，实得 ${r5v('ParamDragStage').toFixed(3)}`);
+        assert.ok(maxR5DragScaleDev < 1e-4, `R5 拎起零果冻缩放（maxDev=${maxR5DragScaleDev}）`);
+        for (let ms = 16; ms <= 900; ms += 16) {
+          t5 += 16; cr5.step(t5, { state: 'idle', action: 'land', actionSerial: 96 });
+          assert.equal(r5v('ParamTorsoCrouch'), 0, 'R5 落地保持 ParamTorsoCrouch=0');
+        }
+        assert.ok(r5v('ParamDragStage') < 0.05 || r5v('ParamDragStage') > 5.95, `R5 落地后归位站姿（stage=${r5v('ParamDragStage').toFixed(2)}）`);
+        // R5 睡眠 ParamSleepStage 0..4 + 非对称起身 ParamSleepRise
+        let seenRise = false;
+        for (let k = 0; k < 70; k++) {
+          t5 += 16; cr5.step(t5, { state: 'sleep' });
+          assert.equal(r5v('ParamSleepBridgeRot'), 0, 'R5 入睡保持 ParamSleepBridgeRot=0');
+        }
+        assert.ok(r5v('ParamSleepStage') >= 3.95, `R5 入睡到达 ParamSleepStage=4，实得 ${r5v('ParamSleepStage').toFixed(2)}`);
+        for (let k = 0; k < 70; k++) {
+          t5 += 16; cr5.step(t5, { state: 'idle' });
+          if (r5v('ParamSleepRise') > 0.5) seenRise = true;
+        }
+        assert.equal(seenRise, true, 'R5 醒来启用非对称起身通道 ParamSleepRise=1');
+        assert.ok(r5v('ParamSleepStage') < 0.05, `R5 醒来后归位站姿（stage=${r5v('ParamSleepStage').toFixed(2)}）`);
+        assert.equal(cr5._isR5ArmFixRig(), false, '纯 S2 关节臂模型不触发 Arm-Fix 路径');
+
+        // 4o) v4.5 R5 Arm-Fix: 粗壮手绘定格库（_isR5ArmFixRig / ParamArmPose / ParamArmMorph / st_work3 背光键盘 + reach_l/r + PhysicsRig.applyOutputs 冻结重放）
+        {
+          const AF_EXTRA = [
+            ...R5_EXTRA,
+            ['ParamArmPose', 0, 38, 0], ['ParamArmMorph', -1, 1, 0],
+            ['ParamIdleEntryId', 0, 16, 0], ['ParamIdleEntryT', 0, 1, 0],
+            ['ParamHairFront', -30, 30, 0],
+          ];
+          const afPhys = {
+            PhysicsSettings: [{
+              Id: 'AfHair',
+              Input: [{ Source: { Id: 'ParamAngleX' }, Weight: 80, Type: 'X', Reflect: false }],
+              Output: [{ Destination: { Id: 'ParamHairFront' }, VertexIndex: 1, Scale: 12, Weight: 100, Type: 'Angle', Reflect: false }],
+              Vertices: [
+                { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
+                { Position: { X: 0, Y: 10 }, Mobility: 0.9, Delay: 0.9, Acceleration: 1.2, Radius: 10 },
+              ],
+              Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -10, Default: 0, Maximum: 10 } },
+            }],
+          };
+          const maf = makeModel(true, 16, AF_EXTRA);
+          const caf = new L2D.Live2dController(maf, {
+            config: {
+              model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+              hang: { gripX: 143.9, gripY: 39.5, scale: 1.0, topY: 39.5 },
+            },
+            physics: afPhys,
+          });
+          const afv = (id) => maf.vals[maf.idx(id)];
+          assert.equal(caf._isR5ArmFixRig(), true, '含 ParamArmPose/ArmMorph/IdleEntryId/IdleEntryT 时识别为 Arm-Fix 模型');
+          let taf = 60000;
+          const seenWork3Poses = new Set();
+          let maxAfKeypad = 0;
+          for (let ms = 16; ms <= 3600; ms += 16) {
+            taf += 16; caf.step(taf, { state: 'work', phase: 'tool', tasks: 2, subagents: 1 });
+            if (Math.abs(afv('ParamArmMorph')) < 1e-3) seenWork3Poses.add(Math.round(afv('ParamArmPose')));
+            maxAfKeypad = Math.max(maxAfKeypad, afv('ParamPropKeypad'));
+          }
+          assert.ok(seenWork3Poses.size >= 2, `Arm-Fix st_work3 覆盖多组手绘定格（键盘 + reach_l/r），实得 ${[...seenWork3Poses]}`);
+          assert.ok(maxAfKeypad > 0.5, `Arm-Fix st_work3 启用背光键盘 ParamPropKeypad=${maxAfKeypad.toFixed(2)}`);
+          // reducedMotion：直接落到目标手绘定格且 ParamArmMorph===0、零漂移
+          const seenRmPoses = new Set();
+          for (const [act, serial] of [['wave', 101], ['poke', 102], ['startle', 103], ['celebrate', 104], ['dizzy', 105]]) {
+            taf += 32; caf.step(taf, { state: 'idle', action: act, actionSerial: serial, reducedMotion: true });
+            const p0 = afv('ParamArmPose');
+            assert.ok(p0 > 0, `Arm-Fix reducedMotion ${act} 命中独立定格 pose=${p0}`);
+            assert.equal(afv('ParamArmMorph'), 0, `Arm-Fix reducedMotion ${act} 严格保持 ParamArmMorph=0`);
+            seenRmPoses.add(p0);
+            const snapAf = Array.from(maf.vals);
+            taf += 32; caf.step(taf, { state: 'idle', action: act, actionSerial: serial, reducedMotion: true });
+            assert.deepEqual(Array.from(maf.vals), snapAf, `Arm-Fix reducedMotion ${act} 零漂移`);
+          }
+          assert.equal(seenRmPoses.size, 5, '5 个重点动作各有独立手绘定格编码');
+          // PhysicsRig.applyOutputs：切层冻结帧保持上一帧发丝输出不归零、不跳变
+          for (let k = 0; k < 15; k++) { taf += 16; caf.step(taf, { state: 'idle', look: { x: 2, y: 0 } }); }
+          const hairBefore = afv('ParamHairFront');
+          assert.ok(Math.abs(hairBefore) > 0.1, `前提：物理摆动非零（${hairBefore.toFixed(3)}）`);
+          maf.vals[maf.idx('ParamHairFront')] = 0;
+          caf.physicsRig.applyOutputs(maf.parameters);
+          const hairAfter = afv('ParamHairFront');
+          assert.ok(Math.abs(hairAfter - hairBefore) < 1e-4, `applyOutputs 冻结重放保持发丝输出不归零（before=${hairBefore.toFixed(4)}, after=${hairAfter.toFixed(4)}）`);
+        }
+      }
+
+      // 4p) v4.5 Fix7: 3D 站姿零反相揉捏、empty/lookaround/celebrate/restock 0px 钉地、yawn 独立无 doze Z、
+      //     专属 0° 贴边活头探头（默认 A 抓边 + 偶发 B 挥手 + 活头追踪 + 零 31px 滑动）、四边隐藏 groundParts、1.00x 拎起缩放、Fix6 向下兼容
+      {
+        const FIX7_EXTRA = [
+          ...PRONE_PARAMS,
+          ['ParamRestockVfx', 0, 1, 0],
+          ['ParamEarPhysL', -1, 1, 0], ['ParamEarPhysR', -1, 1, 0], ['ParamEarBounce', -1, 1, 0],
+          ['ParamStrPhysL', -1, 1, 0], ['ParamStrPhysR', -1, 1, 0], ['ParamZipPhys', -1, 1, 0],
+        ];
+        const mf7 = makeModel(true, 20, FIX7_EXTRA);
+        mf7.drawables = {
+          count: 3,
+          ids: ['ArtMeshLayer0', 'ArtMeshLayer6', 'ArtMeshLayer101'],
+          opacities: new Float32Array([1, 1, 1]),
+        };
+        const cf7 = new L2D.Live2dController(mf7, {
+          config: {
+            model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+            groundParts: ['ArtMeshLayer101', 'ArtMeshLayer6'],
+            hang: { gripY: 34.5, scale: 1.0, topY: 32.0 },
+            expressions: {
+              celebrate: 'Smile', restock: 'Smile', wave: 'Smile',
+              drag: 'Surprised', dragHold: 'Resigned', yawn: 'Sleepy', doze: 'Sleepy',
+            },
+          },
+          expressions: {
+            Smile: {
+              FadeInTime: 0.2, FadeOutTime: 0.2,
+              Parameters: [
+                { Id: 'ParamEyeLOpen', Value: 0.75, Blend: 'Multiply' },
+                { Id: 'ParamEyeROpen', Value: 0.75, Blend: 'Multiply' },
+              ],
+            },
+            Surprised: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 1, Blend: 'Overwrite' }] },
+            Resigned: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 0.5, Blend: 'Multiply' }] },
+            Sleepy: { FadeInTime: 0.1, FadeOutTime: 0.1, Parameters: [{ Id: 'ParamEyeLOpen', Value: 0.4, Blend: 'Multiply' }] },
+          },
+        });
+        const f7v = (id) => mf7.vals[mf7.idx(id)];
+
+        // 检测隔离：Fix7 开启专属能力，Fix6 (poseMax=12 无 ParamRestockVfx) 保持关闭并向下兼容
+        assert.equal(cf7._isFix7Rig(), true, 'Fix7 含 ParamRestockVfx 且 ParamActPose 上限 >= 20 正确识别');
+        assert.equal(cf7.supportsBespokeEdgePeek(), true, 'Fix7 开启专属 0° 贴边探头');
+        assert.equal(cf7.supportsNativePeek(), true, 'Fix7 同时兼容原生双侧探头标志');
+        const ep = cf7.edgePeekLayout();
+        assert.ok(ep && ep.bespoke === true && ep.tiltDeg === 0, 'Fix7 edgePeekLayout 声明 0° 垂直贴边');
+        assert.ok(Math.abs(ep.leftContactFrac - 85 / 288) < 1e-6 && Math.abs(ep.rightContactFrac - 203 / 288) < 1e-6, 'Fix7 左右抓边接触线与画布 X=340/812 一致');
+        assert.equal(c12._isFix7Rig(), false, 'Fix6 模型不误判为 Fix7');
+        assert.equal(c12.supportsBespokeEdgePeek(), false, 'Fix6 模型保持旧贴边兼容路径');
+        assert.equal(c12.edgePeekLayout(), null, 'Fix6 edgePeekLayout 返回 null');
+
+        // 1) wake：零反相 bx/bz 揉捏（全程 bx * bz >= 0，|bx|<=1.5, |bz|<=1.5），双靴 0px 漂移
+        let tf7 = 70000;
+        let wakeMaxBx = 0, wakeMaxBz = 0, wakeMaxShift = 0;
+        for (let ms = 0; ms <= 1400; ms += 16) {
+          tf7 += 16;
+          cf7.step(tf7, { state: 'idle', action: 'wake', actionSerial: 201 });
+          const bx = f7v('ParamBodyAngleX'), bz = f7v('ParamBodyAngleZ');
+          assert.ok(bx * bz >= -1e-4, `wake t=${ms}ms 禁止 bx/bz 反相揉捏（bx=${bx.toFixed(3)}, bz=${bz.toFixed(3)}）`);
+          wakeMaxBx = Math.max(wakeMaxBx, Math.abs(bx));
+          wakeMaxBz = Math.max(wakeMaxBz, Math.abs(bz));
+          wakeMaxShift = Math.max(wakeMaxShift, Math.abs(cf7.actTx), Math.abs(cf7.actTy), Math.abs(cf7.actRad), Math.abs(cf7.actSx - 1), Math.abs(cf7.actSy - 1));
+        }
+        assert.ok(wakeMaxBx <= 1.55 && wakeMaxBz <= 1.55, `wake 躯干收敛无过度错切（maxBx=${wakeMaxBx.toFixed(2)}, maxBz=${wakeMaxBz.toFixed(2)}）`);
+        assert.ok(wakeMaxShift < 1e-6, `wake 靴子零漂移（maxShift=${wakeMaxShift}）`);
+
+        // 2) empty & lookaround：修复 Fix5 遗留靴漂，全程 actTx=actTy=actRad=0 且 actSx=actSy=1
+        for (const [label, opts, durMs] of [
+          ['empty', { state: 'idle', mood: 'empty' }, 2200],
+          ['lookaround', { state: 'idle', action: 'lookaround', actionSerial: 202 }, 3200],
+        ]) {
+          let maxShift = 0, maxBody = 0;
+          for (let ms = 0; ms <= durMs; ms += 16) {
+            tf7 += 16;
+            cf7.step(tf7, opts);
+            maxShift = Math.max(maxShift, Math.abs(cf7.actTx), Math.abs(cf7.actTy), Math.abs(cf7.actRad), Math.abs(cf7.actSx - 1), Math.abs(cf7.actSy - 1));
+            maxBody = Math.max(maxBody, Math.abs(f7v('ParamBodyAngleX')), Math.abs(f7v('ParamBodyAngleY')), Math.abs(f7v('ParamBodyAngleZ')));
+          }
+          assert.ok(maxShift < 1e-6, `Fix7 ${label} 双靴 0px 漂移（maxShift=${maxShift}）`);
+          assert.ok(maxBody > 2.0, `Fix7 ${label} 由上半身骨骼表达动态（maxBody=${maxBody.toFixed(2)}）`);
+        }
+
+        // 3) yawn：Fix7 使用独立 ParamActPose=14（绝不回退 doze=10 冒 Z 字）；Fix6 保持回退 10 兼容
+        tf7 += 100;
+        cf7.step(tf7, { state: 'idle', action: 'yawn', actionSerial: 203 });
+        assert.equal(f7v('ParamActPose'), 14, 'Fix7 yawn 命中独立 pose=14（无 vfx_doze_z）');
+        assert.equal(cf7.actTy, 0, 'Fix7 yawn 靴子零漂移');
+        c12.step(9000, { state: 'idle', action: 'yawn', actionSerial: 203 });
+        assert.equal(m12.vals[m12.idx('ParamActPose')], 10, 'Fix6 (max=12) yawn 向下兼容回退 doze=10');
+
+        // 4) celebrate：冷静 3 拍（Beat 1 背手拿取 17 -> Beat 2 举对勾牌 8 睁眼渐暖为纯黑 Smile 闭眼 -> Beat 3 冷静收回 17），全程 0px 靴漂、零跳跃
+        tf7 += 100;
+        const celStart = tf7;
+        let celSeenBeat1 = false, celSeenOpenHold = false, celSeenSmileClosed = false, celSeenBeat3 = false, celMaxShift = 0;
+        for (let ms = 0; ms <= 3550; ms += 16) {
+          tf7 = celStart + ms;
+          cf7.step(tf7, { state: 'idle', action: 'celebrate', actionSerial: 204 });
+          const pose = f7v('ParamActPose'), eyeL = f7v('ParamEyeLOpen');
+          if (ms >= 80 && ms <= 400 && pose === 17 && eyeL > 0.95) celSeenBeat1 = true;
+          if (ms >= 550 && ms <= 850 && pose === 8 && eyeL > 0.7) celSeenOpenHold = true;
+          if (ms >= 1300 && ms <= 2600 && pose === 8 && eyeL === 0 && cf7.activeExprKey === 'Smile') celSeenSmileClosed = true;
+          if (ms >= 3150 && ms <= 3500 && pose === 17 && eyeL > 0.95) celSeenBeat3 = true;
+          celMaxShift = Math.max(celMaxShift, Math.abs(cf7.actTx), Math.abs(cf7.actTy), Math.abs(cf7.actRad), Math.abs(cf7.actSx - 1), Math.abs(cf7.actSy - 1));
+        }
+        assert.equal(celSeenBeat1, true, 'Fix7 celebrate Beat 1 冷静背手拿取（pose=17 睁眼）');
+        assert.equal(celSeenOpenHold, true, 'Fix7 celebrate Beat 2 初举对勾牌保持亮睁眼（pose=8）');
+        assert.equal(celSeenSmileClosed, true, 'Fix7 celebrate Beat 2 暖入纯黑 Smile 闭眼（pose=8, eyeL=0）');
+        assert.equal(celSeenBeat3, true, 'Fix7 celebrate Beat 3 冷静收回对勾牌（pose=17 睁眼）');
+        assert.ok(celMaxShift < 1e-6, `Fix7 celebrate 全程 0px 靴漂、无跳跃（maxShift=${celMaxShift}）`);
+        tf7 += 32;
+        cf7.step(tf7, { state: 'idle', action: 'celebrate', actionSerial: 205, reducedMotion: true });
+        assert.equal(f7v('ParamActPose'), 8, 'Fix7 celebrate reducedMotion 定格举牌 Beat 2');
+        assert.equal(f7v('ParamEyeLOpen'), 0, 'Fix7 celebrate reducedMotion 定格纯黑 Smile 闭眼');
+        assert.equal(cf7.actTy, 0, 'Fix7 celebrate reducedMotion 零垂漂');
+
+        // 5) restock：冷静 3 拍医疗包治愈（Beat 1 背手 18 -> Beat 2 贴胸 13 + 持续上升绿十字 ParamRestockVfx + 睁眼暖入 Smile 闭眼 -> Beat 3 收回 18），0px 靴漂
+        tf7 += 100;
+        const rstStart = tf7;
+        let rstSeenBeat1 = false, rstSeenOpenHeal = false, rstSeenSmileHeal = false, rstSeenBeat3 = false;
+        let rstMaxVfx = 0, rstMaxShift = 0;
+        const rstCycles = new Set();
+        for (let ms = 0; ms <= 3950; ms += 16) {
+          tf7 = rstStart + ms;
+          cf7.step(tf7, { state: 'idle', action: 'restock', actionSerial: 206 });
+          const pose = f7v('ParamActPose'), vfx = f7v('ParamRestockVfx'), eyeL = f7v('ParamEyeLOpen');
+          rstMaxVfx = Math.max(rstMaxVfx, vfx);
+          if (ms >= 80 && ms <= 440 && pose === 18 && vfx === 0 && eyeL > 0.95) rstSeenBeat1 = true;
+          if (ms >= 650 && ms <= 1150 && pose === 13 && vfx > 0.3 && eyeL > 0.7) rstSeenOpenHeal = true;
+          if (ms >= 1600 && ms <= 2900 && pose === 13 && vfx > 0.9 && eyeL === 0 && cf7.activeExprKey === 'Smile') {
+            rstSeenSmileHeal = true;
+            rstCycles.add(Math.floor(f7v('ParamActCycle') * 10));
+          }
+          if (ms >= 3480 && ms <= 3900 && pose === 18 && vfx === 0 && eyeL > 0.95) rstSeenBeat3 = true;
+          rstMaxShift = Math.max(rstMaxShift, Math.abs(cf7.actTx), Math.abs(cf7.actTy), Math.abs(cf7.actRad), Math.abs(cf7.actSx - 1), Math.abs(cf7.actSy - 1));
+        }
+        assert.equal(rstSeenBeat1, true, 'Fix7 restock Beat 1 冷静背手拿医疗包（pose=18, vfx=0）');
+        assert.equal(rstSeenOpenHeal, true, 'Fix7 restock Beat 2 初按胸口睁眼启动治愈 VFX（pose=13）');
+        assert.equal(rstSeenSmileHeal, true, 'Fix7 restock Beat 2 暖入纯黑 Smile 闭眼持续治愈（pose=13, vfx>0.9, eyeL=0）');
+        assert.ok(rstCycles.size >= 5, `Fix7 restock Beat 2 ParamActCycle 持续推进上升绿十字动画（buckets=${rstCycles.size}）`);
+        assert.equal(rstSeenBeat3, true, 'Fix7 restock Beat 3 冷静收回医疗包（pose=18, vfx=0）');
+        assert.ok(rstMaxShift < 1e-6, `Fix7 restock 全程 0px 靴漂（maxShift=${rstMaxShift}）`);
+        tf7 += 32;
+        cf7.step(tf7, { state: 'idle', action: 'restock', actionSerial: 207, reducedMotion: true });
+        assert.equal(f7v('ParamActPose'), 13, 'Fix7 restock reducedMotion 定格治愈 Beat 2');
+        assert.equal(f7v('ParamRestockVfx'), 1, 'Fix7 restock reducedMotion 保持治愈光晕与绿十字可见');
+        assert.equal(f7v('ParamEyeLOpen'), 0, 'Fix7 restock reducedMotion 定格 Smile 闭眼');
+
+        // 6) 专属贴边活头探头：四边隐藏 groundParts、零 31px shader 滑动、默认选项 A (11/12) + 偶发选项 B 挥手 (19/20) + 活头鼠标追踪
+        for (const ed of ['left', 'right', 'top', 'bottom']) {
+          tf7 += 32;
+          cf7.step(tf7, { state: 'idle', miniEdge: ed, peeking: false });
+          assert.equal(cf7.shouldHideGroundParts(), true, `贴边 ${ed} 时强制隐藏 groundParts（fb_shadow）`);
+        }
+        tf7 += 32;
+        cf7.step(tf7, { state: 'idle', miniEdge: '' });
+        assert.equal(cf7.shouldHideGroundParts(), false, '离边居中时恢复 groundParts 显示');
+
+        // 左贴边：初始默认选项 A (11)，零 shader 滑动
+        tf7 += 100;
+        cf7.step(tf7, { state: 'idle', miniEdge: 'left', peeking: false });
+        assert.equal(f7v('ParamActPose'), 11, 'Fix7 左贴边半藏默认选项 A 抓边（pose=11）');
+        assert.equal(cf7.peekVariantActive, 'A', 'Fix7 左贴边默认 peekVariantActive=A');
+        assert.ok(Math.abs(cf7.actTx) < 1e-6 && Math.abs(cf7.actTy) < 1e-6 && Math.abs(cf7.actRad) < 1e-6, 'Fix7 贴边零 31px shader 滑动');
+        // 悬停 tuck -> peek 触发偶发选项 B 挥手彩蛋（pose=19），2.2s 后自动回落选项 A（pose=11）
+        tf7 += 32;
+        cf7.step(tf7, { state: 'idle', miniEdge: 'left', peeking: true });
+        assert.equal(f7v('ParamActPose'), 19, 'Fix7 左贴边悬停问候偶发切入选项 B 挥手（pose=19）');
+        assert.equal(cf7.peekVariantActive, 'B', 'Fix7 左贴边偶发挥手标记 peekVariantActive=B');
+        assert.ok(Math.abs(cf7.actTx) < 1e-6 && Math.abs(cf7.actRad) < 1e-6, 'Fix7 左贴边挥手仍保持零 shader 滑动');
+        for (let ms = 0; ms < 2400; ms += 32) {
+          tf7 += 32;
+          cf7.step(tf7, { state: 'idle', miniEdge: 'left', peeking: true });
+        }
+        assert.equal(f7v('ParamActPose'), 11, 'Fix7 左贴边 2.2s 挥手彩蛋结束后平稳回落默认选项 A（pose=11）');
+        assert.equal(cf7.peekVariantActive, 'A');
+        // 显式指定 peekVariant='B' / 'A' 覆盖（预览页与 QA 按需检验）+ 右贴边独立编码 12/20 + 活头鼠标追踪生效
+        tf7 += 32;
+        cf7.step(tf7, { state: 'idle', miniEdge: 'right', peeking: true, peekVariant: 'A', look: { x: 1.8, y: 1.0 } });
+        assert.equal(f7v('ParamActPose'), 12, 'Fix7 右贴边选项 A 使用独立不镜像 pose=12');
+        const axLookPos = f7v('ParamAngleX'), exLookPos = f7v('ParamEyeBallX');
+        for (let k = 0; k < 25; k++) {
+          tf7 += 16;
+          cf7.step(tf7, { state: 'idle', miniEdge: 'right', peeking: true, peekVariant: 'B', look: { x: -1.8, y: -1.0 } });
+        }
+        assert.equal(f7v('ParamActPose'), 20, 'Fix7 右贴边选项 B 使用独立不镜像挥手 pose=20');
+        assert.ok(f7v('ParamAngleX') < axLookPos - 10 && f7v('ParamEyeBallX') < exLookPos - 0.5, `Fix7 贴边探头保留活头实时鼠标追踪（ax ${axLookPos.toFixed(1)}->${f7v('ParamAngleX').toFixed(1)}）`);
+        assert.ok(f7v('ParamEyeLOpen') > 0.5, `Fix7 贴边探头保持活眼睁开与自动眨眼（eyeL=${f7v('ParamEyeLOpen').toFixed(2)}）`);
+        assert.ok(Math.abs(cf7.actTx) < 1e-6 && Math.abs(cf7.actTy) < 1e-6 && Math.abs(cf7.actRad) < 1e-6, 'Fix7 右贴边零 shader 滑动');
+
+        // 7) 1.00x 统一缩放拎起（hang.scale=1.0）：入场无剧烈上窜裁顶，稳态严格 1.00x
+        tf7 += 100;
+        cf7.step(tf7, { state: 'idle', action: 'drag', actionSerial: 208, dragAt: { x: 0, y: 0 } });
+        let minDragTy = 1e9, maxDragSy = 0;
+        for (let ms = 16; ms <= 320; ms += 16) {
+          tf7 += 16;
+          cf7.step(tf7, { state: 'idle', action: 'drag', actionSerial: 208, dragAt: { x: 0, y: 0 } });
+          minDragTy = Math.min(minDragTy, cf7.actTy);
+          maxDragSy = Math.max(maxDragSy, cf7.actSy);
+        }
+        assert.ok(minDragTy > -8.0 && maxDragSy <= 1.06, `Fix7 1.00x 拎起入场顶边安全不裁顶（minTy=${minDragTy.toFixed(2)}, maxSy=${maxDragSy.toFixed(3)}）`);
+        assert.ok(Math.abs(cf7.actSx - 1.0) < 1e-4 && Math.abs(cf7.actSy - 1.0) < 1e-4, `Fix7 拎起稳态严格保持 1.00x 缩放（sx=${cf7.actSx}, sy=${cf7.actSy}）`);
+        assert.ok(Math.abs(cf7.actTy - (32.0 - 34.5)) < 1e-4, `Fix7 拎起稳态精准对齐 topY-gripY（ty=${cf7.actTy.toFixed(3)}）`);
+        assert.equal(f7v('ParamDragMode'), 1, 'Fix7 拎起激活横趴头位 ParamDragMode=1');
+
+        // 8) renderer/desk-pet.js 专属 0° 贴边源码契约检查
+        const deskPetSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'desk-pet.js'), 'utf8');
+        assert.ok(deskPetSrc.includes('usesBespokeLive2dEdgePeek') && deskPetSrc.includes('edgePeekLayout'), 'desk-pet.js 接入专属 0° 贴边活头布局');
+      }
+
+      // 4q) v4.5 Fix8: celebrate & restock 流畅 7 拍过渡（17->21->22->8->22->21->17 与 18->23->24->13->24->23->18）、
+      //     全程 0px 靴漂、VFX 无 1 帧突现，且 Fix7 (max=20) 自动保持 3 拍向下兼容
+      {
+        assert.deepEqual(
+          [L2D.ACT_POSE.celebrateMid1, L2D.ACT_POSE.celebrateMid2, L2D.ACT_POSE.restockMid1, L2D.ACT_POSE.restockMid2],
+          [21, 22, 23, 24],
+          'Fix8 过渡衔接帧编码 21..24 完整定义',
+        );
+        const FIX8_EXTRA = [
+          ...PRONE_PARAMS,
+          ['ParamRestockVfx', 0, 1, 0],
+          ['ParamEarPhysL', -1, 1, 0], ['ParamEarPhysR', -1, 1, 0], ['ParamEarBounce', -1, 1, 0],
+          ['ParamStrPhysL', -1, 1, 0], ['ParamStrPhysR', -1, 1, 0], ['ParamZipPhys', -1, 1, 0],
+        ];
+        const mf8 = makeModel(true, 24, FIX8_EXTRA);
+        const cf8 = new L2D.Live2dController(mf8, {
+          config: {
+            model: '', mode: 'full', eyeBlink: false, deskScale: 1.38, deskOffsetY: 80,
+            hang: { gripY: 34.5, scale: 1.0, topY: 32.0 },
+            expressions: { celebrate: 'Smile', restock: 'Smile', wave: 'Smile' },
+          },
+          expressions: {
+            Smile: {
+              FadeInTime: 0.2, FadeOutTime: 0.2,
+              Parameters: [
+                { Id: 'ParamEyeLOpen', Value: 0.75, Blend: 'Multiply' },
+                { Id: 'ParamEyeROpen', Value: 0.75, Blend: 'Multiply' },
+              ],
+            },
+          },
+        });
+        const f8v = (id) => mf8.vals[mf8.idx(id)];
+        assert.equal(cf8._isFix7Rig(), true, 'Fix8 兼容 _isFix7Rig');
+        assert.equal(cf8._hasFix8MidPoses(), true, 'Fix8 (max=24) 开启 7 拍过渡检测');
+
+        // 1) Fix8 celebrate 7 拍往返序列：17 -> 21 -> 22 -> 8 -> 22 -> 21 -> 17
+        let tf8 = 90000;
+        const celSeq = [];
+        let cel8MaxShift = 0, cel8SeenSmile = false;
+        for (let ms = 0; ms <= 3550; ms += 16) {
+          cf8.step(tf8 + ms, { state: 'idle', action: 'celebrate', actionSerial: 301 });
+          const p = f8v('ParamActPose');
+          if (!celSeq.length || celSeq[celSeq.length - 1] !== p) celSeq.push(p);
+          if (ms >= 1300 && ms <= 2450 && p === 8 && f8v('ParamEyeLOpen') === 0 && cf8.activeExprKey === 'Smile') cel8SeenSmile = true;
+          cel8MaxShift = Math.max(cel8MaxShift, Math.abs(cf8.actTx), Math.abs(cf8.actTy), Math.abs(cf8.actRad), Math.abs(cf8.actSx - 1), Math.abs(cf8.actSy - 1));
+        }
+        assert.deepEqual(celSeq, [17, 21, 22, 8, 22, 21, 17], `Fix8 celebrate 严格走完 7 拍往返序列（got ${JSON.stringify(celSeq)}）`);
+        assert.equal(cel8SeenSmile, true, 'Fix8 celebrate 举牌稳态保持纯黑 Smile 闭眼');
+        assert.ok(cel8MaxShift < 1e-6, `Fix8 celebrate 7 拍全程 0px 靴漂（maxShift=${cel8MaxShift}）`);
+        cf8.step(tf8 + 3700, { state: 'idle', action: 'celebrate', actionSerial: 302, reducedMotion: true });
+        assert.equal(f8v('ParamActPose'), 8, 'Fix8 celebrate reducedMotion 定格举牌 pose=8');
+
+        // 2) Fix8 restock 7 拍往返序列：18 -> 23 -> 24 -> 13 -> 24 -> 23 -> 18，且 VFX 仅在 pose=13 从 0 平滑起落
+        tf8 += 4000;
+        const rstSeq = [];
+        let rst8MaxShift = 0, rst8SeenSmile = false, rst8MaxVfx = 0, rst8MidVfxLeak = 0;
+        for (let ms = 0; ms <= 3950; ms += 16) {
+          cf8.step(tf8 + ms, { state: 'idle', action: 'restock', actionSerial: 303 });
+          const p = f8v('ParamActPose'), vfx = f8v('ParamRestockVfx');
+          if (!rstSeq.length || rstSeq[rstSeq.length - 1] !== p) rstSeq.push(p);
+          if (p !== 13) rst8MidVfxLeak = Math.max(rst8MidVfxLeak, vfx);
+          rst8MaxVfx = Math.max(rst8MaxVfx, vfx);
+          if (ms >= 1500 && ms <= 2750 && p === 13 && vfx > 0.9 && f8v('ParamEyeLOpen') === 0 && cf8.activeExprKey === 'Smile') rst8SeenSmile = true;
+          rst8MaxShift = Math.max(rst8MaxShift, Math.abs(cf8.actTx), Math.abs(cf8.actTy), Math.abs(cf8.actRad), Math.abs(cf8.actSx - 1), Math.abs(cf8.actSy - 1));
+        }
+        assert.deepEqual(rstSeq, [18, 23, 24, 13, 24, 23, 18], `Fix8 restock 严格走完 7 拍往返序列（got ${JSON.stringify(rstSeq)}）`);
+        assert.equal(rst8SeenSmile, true, 'Fix8 restock 贴胸治愈保持纯黑 Smile 闭眼与满幅绿十字 VFX');
+        assert.ok(rst8MaxVfx > 0.99 && rst8MidVfxLeak === 0, `Fix8 restock VFX 仅在 pose=13 平滑起落（max=${rst8MaxVfx.toFixed(3)}, leak=${rst8MidVfxLeak}）`);
+        assert.ok(rst8MaxShift < 1e-6, `Fix8 restock 7 拍全程 0px 靴漂（maxShift=${rst8MaxShift}）`);
+        cf8.step(tf8 + 4100, { state: 'idle', action: 'restock', actionSerial: 304, reducedMotion: true });
+        assert.equal(f8v('ParamActPose'), 13, 'Fix8 restock reducedMotion 定格贴胸 pose=13');
+        assert.equal(f8v('ParamRestockVfx'), 1, 'Fix8 restock reducedMotion 保持绿十字 VFX 可见');
+      }
+
+      // 4r) v4.5 Fix9: 真 60 FPS 骨骼关节链 celebrate (ParamCelAnim 0..2.1) & 单手先取药包 restock (ParamRstAnim 0..2.0)、
+      //     门框探头布局 FIX9_PEEK_LAYOUT (120/288, 168/288)、全程 0px 靴漂，且 Fix7/Fix8 保持 100% 向下兼容
+      {
+        const FIX9_EXTRA = [
+          ...PRONE_PARAMS,
+          ['ParamRestockVfx', 0, 1, 0],
+          ['ParamCelAnim', 0, 2.1, 0],
+          ['ParamRstAnim', 0, 2.0, 0],
+          ['ParamCelSignPhys', -1, 1, 0], ['ParamRstMedPhys', -1, 1, 0],
+          ['ParamEarPhysL', -1, 1, 0], ['ParamEarPhysR', -1, 1, 0], ['ParamEarBounce', -1, 1, 0],
+          ['ParamStrPhysL', -1, 1, 0], ['ParamStrPhysR', -1, 1, 0], ['ParamZipPhys', -1, 1, 0],
+        ];
+        const mf9 = makeModel(true, 20, FIX9_EXTRA);
+        const cf9 = new L2D.Live2dController(mf9, {
+          config: {
+            model: '', mode: 'full', eyeBlink: false, physics: true, deskScale: 1.38, deskOffsetY: 80,
+            hang: { gripY: 34.5, scale: 1.0, topY: 32.0 },
+            expressions: { celebrate: 'Smile', restock: 'Smile', wave: 'Smile' },
+          },
+          physics: {
+            Meta: { Fps: 60, EffectiveForces: { Gravity: { X: 0, Y: -1 }, Wind: { X: 0, Y: 0 } } },
+            PhysicsSettings: [
+              {
+                Id: 'PhysicsCelSign',
+                Input: [{ Source: { Id: 'ParamCelAnim' }, Weight: 54, Type: 'X', Reflect: true }],
+                Output: [{ Destination: { Id: 'ParamCelSignPhys' }, VertexIndex: 2, Scale: 1.25, Weight: 100, Type: 'Angle', Reflect: false }],
+                Vertices: [
+                  { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
+                  { Position: { X: 0, Y: 2.8 }, Mobility: 0.88, Delay: 0.72, Acceleration: 1.55, Radius: 2.8 },
+                  { Position: { X: 0, Y: 5.8 }, Mobility: 0.86, Delay: 0.82, Acceleration: 1.60, Radius: 3.0 },
+                ],
+                Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -30, Default: 0, Maximum: 30 } },
+              },
+              {
+                Id: 'PhysicsRstMedkit',
+                Input: [{ Source: { Id: 'ParamRstAnim' }, Weight: 48, Type: 'X', Reflect: true }],
+                Output: [{ Destination: { Id: 'ParamRstMedPhys' }, VertexIndex: 2, Scale: 1.12, Weight: 100, Type: 'Angle', Reflect: false }],
+                Vertices: [
+                  { Position: { X: 0, Y: 0 }, Mobility: 1, Delay: 1, Acceleration: 1, Radius: 0 },
+                  { Position: { X: 0, Y: 3.2 }, Mobility: 0.85, Delay: 0.76, Acceleration: 1.45, Radius: 3.2 },
+                  { Position: { X: 0, Y: 6.6 }, Mobility: 0.82, Delay: 0.86, Acceleration: 1.50, Radius: 3.4 },
+                ],
+                Normalization: { Position: { Minimum: -10, Default: 0, Maximum: 10 }, Angle: { Minimum: -30, Default: 0, Maximum: 30 } },
+              },
+            ],
+          },
+          expressions: {
+            Smile: {
+              FadeInTime: 0.2, FadeOutTime: 0.2,
+              Parameters: [
+                { Id: 'ParamEyeLOpen', Value: 0.75, Blend: 'Multiply' },
+                { Id: 'ParamEyeROpen', Value: 0.75, Blend: 'Multiply' },
+              ],
+            },
+          },
+        });
+        const f9v = (id) => mf9.vals[mf9.idx(id)];
+        assert.equal(cf9._isFix9Rig(), true, 'Fix9 (含 ParamCelAnim/ParamRstAnim) 正确识别');
+        const ep9 = cf9.edgePeekLayout();
+        assert.ok(ep9 && Math.abs(ep9.leftContactFrac - 120 / 288) < 1e-6 && Math.abs(ep9.rightContactFrac - 163 / 288) < 1e-6 && ep9.tiltDeg === 0,
+          'Fix9 门框探头布局锁齐 X=480/652 且 0° 垂直贴边');
+        assert.ok(Math.abs(ep9.tuckFracLeft - 11 / 288) < 1e-6 && Math.abs(ep9.tuckFracRight - 19.5 / 288) < 1e-6 && ep9.tuckFracLeft < ep9.tuckFracRight,
+          'Fix9 左半藏独立校准为 11/288（避免遮眼），右半藏保持 19.5/288 不变');
+        const dpSrc9 = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'desk-pet.js'), 'utf8');
+        assert.ok(dpSrc9.includes('tuckFracLeft') && dpSrc9.includes('tuckFracRight'), 'desk-pet.js 按左右独立读取 tuckFracLeft / tuckFracRight');
+
+        // 0) 模块级 evalHermite 与深度冻结关键帧表 FIX10_CEL_KEYS / FIX10_RST_KEYS 单元、边界与零内联防回归断言
+        assert.equal(typeof L2D.evalHermite, 'function', 'evalHermite 已提取至模块级并导出');
+        assert.ok(Array.isArray(L2D.FIX10_CEL_KEYS) && Object.isFrozen(L2D.FIX10_CEL_KEYS) && L2D.FIX10_CEL_KEYS.every((k) => Object.isFrozen(k)),
+          'FIX10_CEL_KEYS 深度冻结');
+        assert.ok(Array.isArray(L2D.FIX10_RST_KEYS) && Object.isFrozen(L2D.FIX10_RST_KEYS) && L2D.FIX10_RST_KEYS.every((k) => Object.isFrozen(k)),
+          'FIX10_RST_KEYS 深度冻结');
+        assert.equal(L2D.evalHermite(null, 0.5), 0, 'evalHermite(null) 安全返回 0');
+        assert.equal(L2D.evalHermite(undefined, 0.5), 0, 'evalHermite(undefined) 安全返回 0');
+        assert.equal(L2D.evalHermite([], 0.5), 0, 'evalHermite([]) 安全返回 0');
+        assert.deepEqual(
+          [L2D.evalHermite([[0.5, 1.5, 0]], 0), L2D.evalHermite([[0.5, 1.5, 0]], 0.5), L2D.evalHermite([[0.5, 1.5, 0]], 1), L2D.evalHermite([[0.5, 1.5, 0]], NaN)],
+          [1.5, 1.5, 1.5, 1.5],
+          'evalHermite 单节点表全输入稳定返回该节点值',
+        );
+        const hermiteSample = [[0, 0, 0], [1, 10, 0]];
+        assert.equal(L2D.evalHermite(hermiteSample, NaN), 0, 'evalHermite(NaN) 守卫返回首节点安全值而非误落尾节点');
+        assert.equal(L2D.evalHermite(hermiteSample, -Infinity), 0, 'evalHermite(-Infinity) 夹紧首节点');
+        assert.equal(L2D.evalHermite(hermiteSample, Infinity), 10, 'evalHermite(+Infinity) 夹紧尾节点');
+        assert.equal(L2D.evalHermite(hermiteSample, -1), 0, 'evalHermite 低于首节点夹紧');
+        assert.equal(L2D.evalHermite(hermiteSample, 2), 10, 'evalHermite 高于尾节点夹紧');
+        for (const [label, tbl] of [['FIX10_CEL_KEYS', L2D.FIX10_CEL_KEYS], ['FIX10_RST_KEYS', L2D.FIX10_RST_KEYS]]) {
+          const eps = 1e-6;
+          for (let i = 0; i < tbl.length; i++) {
+            const [kt, kv, ks] = tbl[i];
+            if (i > 0) assert.ok(kt > tbl[i - 1][0], `${label}[${i}] 时间戳严格单调递增`);
+            assert.ok(Math.abs(L2D.evalHermite(tbl, kt) - kv) < 1e-12, `${label}[${i}] 节点值精确命中`);
+            if (i > 0) {
+              const sL = (L2D.evalHermite(tbl, kt) - L2D.evalHermite(tbl, kt - eps)) / eps;
+              assert.ok(Math.abs(sL - ks) < 1e-4, `${label}[${i}] 左导数 C1 连续 (got=${sL}, exp=${ks})`);
+            }
+            if (i < tbl.length - 1) {
+              const sR = (L2D.evalHermite(tbl, kt + eps) - L2D.evalHermite(tbl, kt)) / eps;
+              assert.ok(Math.abs(sR - ks) < 1e-4, `${label}[${i}] 右导数 C1 连续 (got=${sR}, exp=${ks})`);
+            }
+          }
+        }
+        const l2dSrc9 = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'pet-live2d.js'), 'utf8');
+        assert.equal((l2dSrc9.match(/function evalHermite\s*\(/g) || []).length, 1, 'pet-live2d.js 模块级仅定义一次 evalHermite');
+        assert.ok(!/const\s+(?:evalHermite|celKeys|rstKeys)\s*=/.test(l2dSrc9), 'pet-live2d.js 热路径无内联 evalHermite/celKeys/rstKeys 重复分配');
+
+        // 1) Fix9/Fix10 celebrate: 全程锁定 pose=8（原躯干零换图），ParamCelAnim 真 C1 Hermite 连续 60fps 起落 + PhysicsCelSign 物理滞后弹性 + 眼神追随 + 0px 靴漂
+        let tf9 = 110000;
+        let celMax = 0, celMaxStep = 0, celMaxAccel = 0, celPrev = 0, celPrevStep = 0, celMaxShift = 0, celSmile = false, celPhysPeak = 0, celGazePeak = 0;
+        let celPrevBreath = null, celMaxBreathJump = 0;
+        const celPoses = new Set();
+        for (let ms = 0; ms <= 3584; ms += 16) {
+          cf9.step(tf9 + ms, { state: 'idle', action: 'celebrate', actionSerial: 401 });
+          const p = f9v('ParamActPose'), cv = f9v('ParamCelAnim'), br = f9v('ParamBreath');
+          celPoses.add(p);
+          if (ms > 0) {
+            const st = cv - celPrev;
+            celMaxStep = Math.max(celMaxStep, Math.abs(st));
+            if (ms > 16) celMaxAccel = Math.max(celMaxAccel, Math.abs(st - celPrevStep));
+            celPrevStep = st;
+            if (celPrevBreath != null) celMaxBreathJump = Math.max(celMaxBreathJump, Math.abs(br - celPrevBreath));
+          }
+          celPrev = cv;
+          celPrevBreath = br;
+          celMax = Math.max(celMax, cv);
+          celPhysPeak = Math.max(celPhysPeak, Math.abs(f9v('ParamCelSignPhys')));
+          if (ms >= 200 && ms <= 500) celGazePeak = Math.max(celGazePeak, f9v('ParamEyeBallX'));
+          if (ms >= 1500 && ms <= 2350 && cv >= 1.95 && f9v('ParamEyeLOpen') === 0 && cf9.activeExprKey === 'Smile') celSmile = true;
+          celMaxShift = Math.max(celMaxShift, Math.abs(cf9.actTx), Math.abs(cf9.actTy), Math.abs(cf9.actRad), Math.abs(cf9.actSx - 1), Math.abs(cf9.actSy - 1));
+        }
+        assert.deepEqual(Array.from(celPoses), [8], 'Fix9/Fix10 celebrate 全程保持 pose=8（零躯干换图跳跃）');
+        assert.ok(celMax >= 2.0 && celPrev < 0.05 && celMaxStep < 0.09 && celMaxAccel < 0.025, `Fix9/Fix10 celebrate ParamCelAnim 真 C1 连续平滑起落（max=${celMax.toFixed(2)}, end=${celPrev.toFixed(3)}, maxStep=${celMaxStep.toFixed(3)}, maxAccel=${celMaxAccel.toFixed(4)}）`);
+        assert.ok(celMaxBreathJump < 0.02, `Fix10 celebrate 呼吸曲线全程 C0 连续无跳变（maxBreathJump=${celMaxBreathJump.toFixed(4)}）`);
+        assert.ok(celPhysPeak > 0.02, `Fix10 celebrate PhysicsCelSign 原生手腕弹性物理生效（peak=${celPhysPeak.toFixed(3)}）`);
+        assert.ok(celGazePeak > 0.10, `Fix10 celebrate 举牌前视线自然微追随右臂（gazeX=${celGazePeak.toFixed(3)}）`);
+        assert.equal(celSmile, true, 'Fix9/Fix10 celebrate 稳举期保持纯黑 Smile 闭眼');
+        assert.ok(celMaxShift < 1e-6, `Fix9/Fix10 celebrate 全程 0px 靴漂（maxShift=${celMaxShift}）`);
+        cf9.step(tf9 + 3700, { state: 'idle', action: 'celebrate', actionSerial: 402, reducedMotion: true });
+        assert.equal(f9v('ParamCelAnim'), 2.0, 'Fix9/Fix10 celebrate reducedMotion 定格举牌 ParamCelAnim=2.0');
+
+        // 2) Fix9/Fix10 restock: 全程锁定 pose=13（原躯干零换图），ParamRstAnim 真 C1 Hermite 连续 60fps 0 -> 2.0 -> 0，PhysicsRstMedkit 提手重力摆生效且稳态贴胸收敛不脱手，VFX 仅在贴胸稳态起落
+        tf9 += 4000;
+        let rstMax = 0, rstMaxStep = 0, rstMaxAccel = 0, rstPrev = 0, rstPrevStep = 0, rstMaxShift = 0, rstSmile = false, rstMaxVfx = 0, rstEarlyVfx = 0, rstPhysPeak = 0, rstPhysHoldMax = 0, rstGazePeak = 0;
+        let rstPrevBreath = null, rstMaxBreathJump = 0;
+        const rstPoses = new Set();
+        for (let ms = 0; ms <= 3984; ms += 16) {
+          cf9.step(tf9 + ms, { state: 'idle', action: 'restock', actionSerial: 403 });
+          const p = f9v('ParamActPose'), rv = f9v('ParamRstAnim'), vfx = f9v('ParamRestockVfx'), br = f9v('ParamBreath');
+          rstPoses.add(p);
+          if (ms > 0) {
+            const st = rv - rstPrev;
+            rstMaxStep = Math.max(rstMaxStep, Math.abs(st));
+            if (ms > 16) rstMaxAccel = Math.max(rstMaxAccel, Math.abs(st - rstPrevStep));
+            rstPrevStep = st;
+            if (rstPrevBreath != null) rstMaxBreathJump = Math.max(rstMaxBreathJump, Math.abs(br - rstPrevBreath));
+          }
+          rstPrev = rv;
+          rstPrevBreath = br;
+          rstMax = Math.max(rstMax, rv);
+          rstMaxVfx = Math.max(rstMaxVfx, vfx);
+          const mp = Math.abs(f9v('ParamRstMedPhys'));
+          rstPhysPeak = Math.max(rstPhysPeak, mp);
+          if (ms >= 2100 && ms <= 2650) rstPhysHoldMax = Math.max(rstPhysHoldMax, mp);
+          if (ms >= 400 && ms <= 900) rstGazePeak = Math.max(rstGazePeak, f9v('ParamEyeBallX'));
+          if (rv < 1.90) rstEarlyVfx = Math.max(rstEarlyVfx, vfx);
+          if (ms >= 1800 && ms <= 2550 && rv >= 1.95 && vfx > 0.9 && f9v('ParamEyeLOpen') === 0 && cf9.activeExprKey === 'Smile') rstSmile = true;
+          rstMaxShift = Math.max(rstMaxShift, Math.abs(cf9.actTx), Math.abs(cf9.actTy), Math.abs(cf9.actRad), Math.abs(cf9.actSx - 1), Math.abs(cf9.actSy - 1));
+        }
+        assert.deepEqual(Array.from(rstPoses), [13], 'Fix9/Fix10 restock 全程保持 pose=13（零躯干换图跳跃）');
+        assert.ok(rstMax >= 1.99 && rstPrev < 0.05 && rstMaxStep < 0.08 && rstMaxAccel < 0.025, `Fix9/Fix10 restock ParamRstAnim 真 C1 连续平滑起落（max=${rstMax.toFixed(2)}, end=${rstPrev.toFixed(3)}, maxStep=${rstMaxStep.toFixed(3)}, maxAccel=${rstMaxAccel.toFixed(4)}）`);
+        assert.ok(rstMaxBreathJump < 0.025, `Fix10 restock 呼吸曲线全程 C0 连续无跳变（maxBreathJump=${rstMaxBreathJump.toFixed(4)}）`);
+        assert.ok(rstPhysPeak > 0.02, `Fix10 restock PhysicsRstMedkit 原生提手重力物理生效（peak=${rstPhysPeak.toFixed(3)}）`);
+        assert.ok(rstPhysHoldMax < 0.03, `Fix10 restock 双手贴胸稳态时药包物理收敛防滑脱（holdMax=${rstPhysHoldMax.toFixed(4)}）`);
+        assert.ok(rstGazePeak > 0.15, `Fix10 restock 单手取出阶段视线自然追随药包（gazeX=${rstGazePeak.toFixed(3)}）`);
+        assert.ok(rstMaxVfx > 0.99 && rstEarlyVfx === 0, `Fix9/Fix10 restock VFX 仅在贴胸就位后平滑起落（max=${rstMaxVfx.toFixed(3)}, early=${rstEarlyVfx}）`);
+        assert.equal(rstSmile, true, 'Fix9/Fix10 restock 贴胸治愈保持纯黑 Smile 闭眼');
+        assert.ok(rstMaxShift < 1e-6, `Fix9/Fix10 restock 全程 0px 靴漂（maxShift=${rstMaxShift}）`);
+        cf9.step(tf9 + 4100, { state: 'idle', action: 'restock', actionSerial: 404, reducedMotion: true });
+        assert.equal(f9v('ParamRstAnim'), 2.0, 'Fix9/Fix10 restock reducedMotion 定格贴胸 ParamRstAnim=2.0');
+        assert.equal(f9v('ParamRestockVfx'), 1, 'Fix9/Fix10 restock reducedMotion 保持绿十字 VFX 可见');
+
+        // 3) Live2dView actionClips 调度逻辑：桌面居中启用片段并锁齐中立待机（零重影）、贴边 miniEdge 100% 保留门框探头、
+        //    桌前 deskBlend>0.03 先退回中立全身再播片段、片段失败自动无感回落 Fix10 原生动画
+        const fakeCanvas = { width: 1152, height: 896 };
+        const clipView = new L2D.Live2dView(fakeCanvas);
+        clipView.gl = { isContextLost: () => false };
+        clipView.model = mf9;
+        clipView.ctrl = cf9;
+        clipView.status = 'ready';
+        const makeMockVideo = (durSec) => {
+          const v = {
+            muted: true, playsInline: true, loop: false, paused: true, ended: false, seeking: false,
+            readyState: 4, videoWidth: 1152, videoHeight: 896, duration: durSec, currentTime: 0, playbackRate: 1,
+            playCalls: 0, pauseCalls: 0,
+            play() { this.paused = false; this.playCalls++; return Promise.resolve(); },
+            pause() { this.paused = true; this.pauseCalls++; },
+            removeAttribute() {}, load() {},
+          };
+          return v;
+        };
+        const vCel = makeMockVideo(8.833);
+        const vRst = makeMockVideo(9.708);
+        clipView.actionClips.set('celebrate', { key: 'celebrate', mime: 'video/webm', url: '', video: vCel, img: null, tex: null, durationMs: 8833, stillMs: 4500, naturalDurationMs: 8833, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('restock', { key: 'restock', mime: 'video/webm', url: '', video: vRst, img: null, tex: null, durationMs: 9708, stillMs: 5800, naturalDurationMs: 9708, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        assert.equal(clipView.hasActionClip('celebrate'), true);
+        assert.deepEqual(clipView.actionClipDurations(), { celebrate: 8833, restock: 9708 });
+
+        // 桌面居中触发 celebrate：启动视频播放、entry 80ms 平滑淡入、peak mix=1、exit 120ms 平滑淡出、Live2D 保持 pose=0 中立
+        let tc = 200000;
+        clipView.step(tc, { state: 'idle', action: 'celebrate', actionSerial: 501 });
+        assert.equal(vCel.playCalls, 1, 'celebrate 片段触发播放');
+        assert.equal(f9v('ParamActPose'), 0, '片段期间 Live2D 保持中立待机 pose=0，不与原生手臂重影');
+        clipView.step(tc + 40, { state: 'idle', action: 'celebrate', actionSerial: 501 });
+        const midEnter = clipView.activeClipInfo();
+        assert.ok(midEnter && midEnter.mix > 0.3 && midEnter.mix < 0.7, `entry 40ms 处于平滑叠化（mix=${midEnter?.mix}）`);
+        clipView.step(tc + 2000, { state: 'idle', action: 'celebrate', actionSerial: 501 });
+        assert.equal(clipView.activeClipInfo().mix, 1, '中段完全切换至透明视频片段');
+        clipView.step(tc + 8773, { state: 'idle', action: 'celebrate', actionSerial: 501 });
+        const midExit = clipView.activeClipInfo();
+        assert.ok(midExit && midExit.mix > 0.2 && midExit.mix < 0.8, `exit 最后 120ms 平滑叠化回 Live2D（mix=${midExit?.mix}）`);
+
+        // reducedMotion 定格到 stillMs（4.5s）并暂停视频
+        clipView.step(tc + 2100, { state: 'idle', action: 'celebrate', actionSerial: 501, reducedMotion: true });
+        assert.equal(vCel.paused, true, 'reducedMotion 暂停视频');
+        assert.ok(Math.abs(vCel.currentTime - 4.5) < 0.01, `reducedMotion 定格 stillMs=4.5s（实得 ${vCel.currentTime}）`);
+        assert.equal(clipView.activeClipInfo().mix, 1);
+
+        // 极简贴边（left/right）期间绝不劫持门框探头：自动暂停片段并交给 Live2D 原生贴边
+        clipView.step(tc + 2200, { state: 'idle', action: 'celebrate', actionSerial: 502, miniEdge: 'left', peeking: false });
+        assert.equal(clipView.activeClipInfo(), null, '左贴边半藏不启用居中全身视频片段');
+        assert.equal(vCel.paused, true, '切入贴边时立即暂停视频');
+
+        // 从桌前近景（deskTarget=1, deskBlend=0.8 及原 0.02 死区）触发 restock：先以中立待机收回镜头并上报 isClipPending()，不触发原生 pose=13 闪现
+        cf9.deskTarget = 1;
+        cf9.deskBlend = 0.8;
+        cf9.deskPose = 1;
+        cf9.deskTween = null;
+        clipView.step(tc + 2300, { state: 'idle', action: 'restock', actionSerial: 503 });
+        assert.equal(clipView.activeClipInfo(), null, 'deskBlend>0.01 尚未切入视频');
+        assert.equal(clipView.isClipPending(), true, 'deskBlend 收回期间 isClipPending() 为 true，防止提前消耗动作时长');
+        assert.equal(f9v('ParamActPose'), 0, '桌前收回过渡帧保持 pose=0 不闪现原生药包');
+        // 模拟接近尾声（0.02 处于原 0.02..0.03 死区）
+        cf9.deskTween = { from: 0.02, to: 0, start: tc + 2350, dur: 100, leadMs: 0 };
+        cf9.deskBlend = 0.02;
+        cf9.deskPose = 0;
+        clipView.step(tc + 2350, { state: 'idle', action: 'restock', actionSerial: 503 });
+        assert.equal(clipView.activeClipInfo(), null, 'deskBlend=0.02 与双通道阈值对齐，不落入离屏丢帧死区');
+        assert.equal(clipView.isClipPending(), true, 'deskBlend=0.02 期间维持 isClipPending()');
+        // 超过 1500ms 安全上限自动释放 pending，防异常模型永久挂起
+        cf9.deskTween = { from: 0.5, to: 0, start: tc + 3900, dur: 1000, leadMs: 0 };
+        cf9.deskBlend = 0.5;
+        clipView.step(tc + 3900, { state: 'idle', action: 'restock', actionSerial: 503 });
+        assert.equal(clipView.isClipPending(), false, '超过 1500ms 安全上限自动解除 pending');
+        cf9.deskTween = null;
+        cf9.deskTarget = 0;
+        cf9.deskBlend = 0;
+        cf9.deskPose = 0;
+        clipView.step(tc + 3950, { state: 'idle', action: 'restock', actionSerial: 503 });
+        assert.equal(clipView.activeClipInfo()?.action, 'restock', '镜头收回后立即切入 restock 视频片段');
+        assert.equal(clipView.isClipPending(), false, '切入视频后 isClipPending() 归 false');
+
+        // 视线极度偏移（AX≈±23°）切入片段：快速柔和回中，48ms 内 |lookX| < 0.15 消除 80ms 叠化双头重影
+        cf9.lookX = 1.0;
+        cf9.lookY = 0.5;
+        cf9.lastAt = tc + 4000;
+        for (const dtStep of [16, 32, 48]) {
+          clipView.step(tc + 4000 + dtStep, { state: 'idle', action: 'celebrate', actionSerial: 505, look: { x: 2, y: 1 } });
+        }
+        assert.ok(Math.abs(cf9.lookX) < 0.15 && Math.abs(cf9.lookY) < 0.1, `偏头切入片段 48ms 内迅速回中防双头重影（lookX=${cf9.lookX.toFixed(3)}, lookY=${cf9.lookY.toFixed(3)}）`);
+
+        // 重复触发 + readyState=0 延迟就绪 + video.ended=true 恢复重播
+        vCel.ended = true;
+        vCel.paused = true;
+        vCel.currentTime = 8.833;
+        vCel.readyState = 0;
+        vCel.playCalls = 0;
+        clipView.step(tc + 5000, { state: 'idle', action: 'celebrate', actionSerial: 506 });
+        assert.equal(vCel.playCalls, 0, 'readyState=0 时不提前标记 startedPlay');
+        vCel.readyState = 4;
+        clipView.step(tc + 5030, { state: 'idle', action: 'celebrate', actionSerial: 506 });
+        assert.equal(vCel.playCalls, 1, 'readyState 就绪后自动复位并起播');
+        assert.ok(vCel.currentTime < 0.1, `重播复位 currentTime（实得 ${vCel.currentTime}）`);
+        assert.equal(vCel.paused, false, '重播后处于播放态');
+        vCel.ended = true;
+        vCel.paused = true;
+        vCel.currentTime = 8.833;
+        clipView.step(tc + 5200, { state: 'idle', action: 'celebrate', actionSerial: 506 });
+        assert.equal(vCel.playCalls, 2, '播至 ended 后仍可自动复位并续播');
+        assert.ok(Math.abs(vCel.currentTime - 0.2) < 0.05, `ended 恢复后精确对齐目标时间（实得 ${vCel.currentTime}）`);
+
+        // 页面隐藏/恢复（setPageHidden）：隐藏期间暂停解码并冻结片段时钟，恢复后从断点续播不跳帧
+        clipView.setPageHidden(true, tc + 5500);
+        assert.equal(vCel.paused, true, '窗口隐藏时暂停视频解码');
+        clipView.setPageHidden(false, tc + 10500);
+        clipView.step(tc + 10550, { state: 'idle', action: 'celebrate', actionSerial: 506 });
+        const afterHide = clipView.activeClipInfo();
+        assert.ok(afterHide && afterHide.elapsedMs >= 500 && afterHide.elapsedMs < 700, `隐藏 5s 后恢复不跳时（elapsedMs=${afterHide?.elapsedMs}）`);
+
+        // WebGL context lost 保护：立即暂停活跃片段、清空失效 GL 句柄并回调 onStatus；_releaseModelResources 释放 Blob URL
+        const lostListeners = {};
+        let statusLog = null;
+        const lostView = new L2D.Live2dView({ width: 1152, height: 896, addEventListener: (e, fn) => { lostListeners[e] = fn; }, removeEventListener() {} });
+        lostView.gl = { isContextLost: () => false, deleteTexture() {}, deleteBuffer() {} };
+        lostView.mainProg = {};
+        lostView.posBuf = {};
+        lostView.model = mf9;
+        lostView.ctrl = cf9;
+        lostView.status = 'ready';
+        lostView._onStatus = (st, err) => { statusLog = { st, err }; };
+        const vLost = makeMockVideo(8.833);
+        lostView.actionClips.set('celebrate', { key: 'celebrate', mime: 'video/webm', url: 'blob:mock-clip-1', video: vLost, img: null, tex: {}, durationMs: 8833, stillMs: 4500, naturalDurationMs: 8833, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        lostView.step(tc + 11000, { state: 'idle', action: 'celebrate', actionSerial: 507 });
+        assert.equal(vLost.paused, false);
+        let prevented = false;
+        lostListeners.webglcontextlost({ preventDefault() { prevented = true; } });
+        assert.equal(prevented, true, 'webglcontextlost 调用 preventDefault 允许后续恢复');
+        assert.equal(vLost.paused, true, 'WebGL 上下文丢失立即暂停活跃视频片段');
+        assert.equal(lostView.gl, null, 'WebGL 上下文丢失清空失效 gl/shader/buffer 句柄，确保恢复时完整重建');
+        assert.equal(lostView.mainProg, null);
+        assert.equal(statusLog?.st, 'error');
+        const origRevoke = globalThis.URL?.revokeObjectURL;
+        const revokedUrls = [];
+        if (globalThis.URL) globalThis.URL.revokeObjectURL = (u) => revokedUrls.push(u);
+        try {
+          lostView._releaseModelResources();
+          assert.deepEqual(revokedUrls, ['blob:mock-clip-1'], '_releaseModelResources 完整撤销 Blob URL 防内存泄漏');
+        } finally {
+          if (globalThis.URL && origRevoke) globalThis.URL.revokeObjectURL = origRevoke;
+        }
+
+        // 片段解码失败（failed=true）时自动无感回落 Fix10 原生 Hermite 动画
+        clipView.actionClips.get('restock').failed = true;
+        clipView.step(tc + 12000, { state: 'idle', action: 'restock', actionSerial: 504 });
+        assert.equal(clipView.activeClipInfo(), null, '片段失败后 activeClipInfo 归空');
+        assert.equal(f9v('ParamActPose'), 13, '片段失败后自动回落 Fix10 原生 restock 动作');
+
+        // desk-pet.js 接线回归：退场余量 Math.ceil+1、isClipPending 保时、overrideImageKey 不抢占 actionClips、visibilitychange 暂停片段、胸口两段式交互与待机小动作池
+        const dpSrcClip = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'desk-pet.js'), 'utf8');
+        assert.ok(dpSrcClip.includes('Math.ceil(ms / 100) + 1'), 'desk-pet.js 使用 Math.ceil+1 保全退场叠化不提前硬切');
+        assert.ok(dpSrcClip.includes('live2dView.isClipPending?.()'), 'desk-pet.js 在桌前收回期间保留动作时长');
+        assert.ok(dpSrcClip.includes('live2dView.hasActionClip?.(action)'), 'desk-pet.js overrideImageKey 不覆盖 Live2D actionClips');
+        assert.ok(dpSrcClip.includes('live2dView?.setPageHidden?.'), 'desk-pet.js visibilitychange 同步暂停/恢复片段');
+        assert.ok(dpSrcClip.includes("const LIVE2D_FIDGET_CLIPS = ['warmup', 'armsCrossedPeek', 'sneakPhone', 'flexBicep']"), 'desk-pet.js 注册 4 条自主待机动作片段（含 flexBicep）');
+        assert.ok(dpSrcClip.includes('function triggerChestTouch') && dpSrcClip.includes('function inChestZone'), 'desk-pet.js 具备两段式胸口点击交互与胸口热区判定');
+        assert.ok(dpSrcClip.includes('live2dView.workClipBottomShow(') && dpSrcClip.includes('bottomWorkBadgeLeft'), 'desk-pet.js 支持贴底边工作笔电齐平任务栏与左侧胶囊避让');
+        assert.ok(dpSrcClip.includes('!edgeWorkClip') && dpSrcClip.includes('wantBottomWork !== bottomWorkBadgeLeft') && dpSrcClip.includes('wantSideWork !== sideWorkLayoutActive'), 'desk-pet.js 保护底边与左右屏边工作笔电不被悬停挥手打断并在动作结束后恢复布局');
+        assert.ok(dpSrcClip.includes("if (edgeOf() !== 'bottom') peek(true)") && dpSrcClip.includes("edgeOf() === 'bottom' || !hovering"), 'desk-pet.js 贴底边悬停路过不自动蹦出探头，关闭气泡时即时缩回');
+        assert.ok(dpSrcClip.includes('if (customProfile?.length)') && dpSrcClip.includes('const [bx0, by0, bx1, by1] = bodyBox();'), 'desk-pet.js 自定义/Live2D 命中判定收紧至真实身体轮廓，透明空边透传不误触发');
+
+        // 悬空电脑三段循环工作片段（work1 / work2 / think）：桌面与贴底边播放、directSwap 无闪屏切换、贴左边保门框探头、reducedMotion 定格
+        const vWork1 = makeMockVideo(6.0);
+        const vWork2 = makeMockVideo(4.058);
+        const vThink = makeMockVideo(4.324);
+        clipView.actionClips.set('work1', { key: 'work1', mime: 'video/webm', url: '', video: vWork1, img: null, tex: null, durationMs: 6000, stillMs: 2375, naturalDurationMs: 6000, loop: true, bottomShow: 0.615, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('work2', { key: 'work2', mime: 'video/webm', url: '', video: vWork2, img: null, tex: null, durationMs: 4058, stillMs: 1096, naturalDurationMs: 4058, loop: true, bottomShow: 0.615, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('think', { key: 'think', mime: 'video/webm', url: '', video: vThink, img: null, tex: null, durationMs: 4324, stillMs: 971, naturalDurationMs: 4324, loop: true, bottomShow: 0.615, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        assert.equal(clipView.hasWorkStateClip(), true, '注册 work1/work2/think 后 hasWorkStateClip 为 true');
+        assert.equal(clipView.workClipBottomShow({ phase: 'thinking', tasks: 1 }), 0.615);
+        assert.equal(clipView.workClipBottomShow({ phase: 'tool', tasks: 1 }), 0.615);
+        assert.equal(clipView.workClipBottomShow({ phase: 'tool', tasks: 2, subagents: 1 }), 0.615);
+        clipView.step(tc + 15000, { state: 'work', phase: 'tool', tasks: 1 });
+        clipView.step(tc + 15100, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(clipView.activeClipInfo()?.action, 'work1', '单任务工作态播放 work1 循环片段');
+        assert.equal(vWork1.loop, true, 'work1 开启原生循环播放');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'work1 100ms 进场满不透明度');
+        assert.equal(f9v('ParamActPose'), 0, 'work1 播放时底层锁中立站姿');
+        assert.equal(f9v('ParamWorkMode'), 0, 'work1 播放时不闪现旧打击垫');
+        // 模拟循环结尾回卷 seek 瞬间 readyState 从 4 跌到 1（且 seeking=true）：保留已上传 GPU 纹理，mix 恒保持 1 绝不闪回无电脑待机
+        const w1Entry = clipView.actionClips.get('work1');
+        w1Entry.tex = { mock: 'w1Tex' };
+        w1Entry.hasFrame = true;
+        w1Entry.uploaded = true;
+        vWork1.readyState = 1;
+        vWork1.seeking = true;
+        clipView.step(tc + 15150, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(clipView.activeClipInfo()?.mix, 1, '循环回卷 seek 期间 readyState 跌至 1 仍保持 mix=1 不闪回待机');
+        assert.equal(w1Entry.ready, true, '循环片段保留已上传 GPU 纹理缓存 ready=true');
+        vWork1.readyState = 4;
+        vWork1.seeking = false;
+        // work1 -> work2 首次直切若 work2 尚未解码首帧（readyState=1）：holdAction 兜底继续展示 work1 纹理，mix=1 不闪烁
+        vWork2.readyState = 1;
+        vWork2.seeking = true;
+        clipView.step(tc + 15200, { state: 'work', phase: 'tool', tasks: 2, subagents: 1 });
+        assert.equal(clipView.activeClipInfo()?.action, 'work2', '多任务切到 work2');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'work1 -> work2 目标未首帧就绪时 holdAction 兜底维持 mix=1 不闪烁');
+        assert.equal(clipView._clipPlay.holdAction, 'work1', '目标首帧未就绪时 holdAction 锁定旧工作片段纹理');
+        vWork2.readyState = 4;
+        vWork2.seeking = false;
+        clipView.step(tc + 15220, { state: 'work', phase: 'tool', tasks: 2, subagents: 1 });
+        assert.equal(clipView._clipPlay.holdAction, '', 'work2 首帧就绪后释放 holdAction');
+        assert.equal(vWork1.paused, true, '切走 work1 时自动暂停旧视频');
+        assert.equal(vWork2.loop, true, 'work2 开启原生循环播放');
+        clipView.step(tc + 15300, { state: 'work', phase: 'thinking', tasks: 1 });
+        assert.equal(clipView.activeClipInfo()?.action, 'think', '思考态切到 think');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'work2 -> think 走 directSwap 首帧满不透明度');
+        // 贴底边（任务栏）与贴左右屏边均启用完整工作循环片段（播片段时底层锁中立防探头重影）；空闲贴左右边仍保护原生门框探头，贴顶边仍隔离
+        clipView.step(tc + 15400, { state: 'work', phase: 'tool', tasks: 1, miniEdge: 'bottom' });
+        assert.equal(clipView.activeClipInfo()?.action, 'work1', '贴底边任务栏模式继续播放悬空电脑工作循环');
+        clipView.step(tc + 15450, { state: 'work', phase: 'tool', tasks: 1, miniEdge: 'left' });
+        assert.equal(clipView.activeClipInfo()?.action, 'work1', '贴左边工作态完整启用悬空电脑 work1 循环');
+        assert.equal(f9v('ParamActPose'), 0, '贴左边播放 work1 片段时底层锁中立站姿零探头重影');
+        clipView.step(tc + 15475, { state: 'work', phase: 'thinking', tasks: 1, miniEdge: 'right' });
+        assert.equal(clipView.activeClipInfo()?.action, 'think', '贴右边思考态完整启用 think 循环');
+        assert.equal(f9v('ParamActPose'), 0, '贴右边播放 think 片段时底层锁中立站姿');
+        clipView.step(tc + 15500, { state: 'idle', miniEdge: 'left' });
+        assert.equal(clipView.activeClipInfo(), null, '贴左边回到空闲自动退出工作视频');
+        assert.equal(f9v('ParamActPose'), 11, '贴左边空闲仍保持原生左门框探头 11');
+        clipView.step(tc + 15525, { state: 'idle', miniEdge: 'right' });
+        assert.equal(clipView.activeClipInfo(), null, '贴右边回到空闲不播视频');
+        assert.equal(f9v('ParamActPose'), 12, '贴右边空闲仍保持原生右门框探头 12');
+        clipView.step(tc + 15550, { state: 'work', phase: 'tool', tasks: 1, miniEdge: 'top' });
+        assert.equal(clipView.activeClipInfo(), null, '贴顶边仍保持倒挂极简隔离，不播工作视频');
+        // reducedMotion 停在 think stillMs
+        clipView.step(tc + 15600, { state: 'work', phase: 'thinking', tasks: 1, reducedMotion: true });
+        assert.equal(clipView.activeClipInfo()?.action, 'think');
+        assert.equal(clipView.activeClipInfo()?.mix, 1);
+        assert.ok(Math.abs(vThink.currentTime - 0.971) < 0.05, 'reducedMotion 定格 think 峰值帧');
+        clipView.step(tc + 15700, { state: 'idle' });
+        assert.equal(clipView.activeClipInfo(), null, '切回 idle 后干净退出工作循环');
+
+        // 新增 5 条自定义动作片段（胸口两段式 + 3 条待机小动作）在 Controller + Live2dView 的播放、队列续排与键鼠打断回归
+        const vChestG = makeMockVideo(3.5);
+        const vChestE = makeMockVideo(3.333);
+        const vWarm = makeMockVideo(3.567);
+        clipView.actionClips.set('chestGuard', { key: 'chestGuard', mime: 'video/webm', url: '', video: vChestG, img: null, tex: null, durationMs: 3500, stillMs: 2096, naturalDurationMs: 3500, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('chestEndure', { key: 'chestEndure', mime: 'video/webm', url: '', video: vChestE, img: null, tex: null, durationMs: 3333, stillMs: 1633, naturalDurationMs: 3333, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('warmup', { key: 'warmup', mime: 'video/webm', url: '', video: vWarm, img: null, tex: null, durationMs: 3567, stillMs: 1617, naturalDurationMs: 3567, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        const dursAll = clipView.actionClipDurations();
+        assert.equal(dursAll.chestGuard, 3500);
+        assert.equal(dursAll.chestEndure, 3333);
+        assert.equal(dursAll.warmup, 3567);
+        clipView.step(tc + 13000, { state: 'idle', action: 'chestGuard', actionSerial: 601 });
+        clipView.step(tc + 13100, { state: 'idle', action: 'chestGuard', actionSerial: 601 });
+        assert.equal(clipView.activeClipInfo()?.action, 'chestGuard', 'Live2dView 正常播放自定义 chestGuard 动作片段');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'chestGuard 100ms 进入满不透明度');
+
+        const Pet = globalThis.PulsePet;
+        const cChest = new Pet.Controller('squirrel');
+        cChest.dur = { chestGuard: 36, chestEndure: 35, warmup: 37, armsCrossedPeek: 40, sneakPhone: 42 };
+        cChest.fidgets = ['warmup', 'armsCrossedPeek', 'sneakPhone', 'lookaround', 'wave'];
+        cChest.trigger('warmup');
+        assert.equal(cChest.isFidgetAction('warmup'), true, 'warmup 属于随机待机小动作');
+        cChest.noteInput(tc + 14000);
+        assert.equal(cChest.action, null, '真实键鼠输入立即打断待机动作片段 warmup');
+        cChest.trigger('chestGuard');
+        cChest.queue.push('chestEndure');
+        cChest.noteInput(tc + 14100);
+        assert.equal(cChest.action, 'chestGuard', '显式点击触发的 chestGuard 不被键鼠输入误打断');
+        for (let i = 0; i < 36; i++) cChest.tick({ state: 'idle', quota: 80, mood: 'ok', tasks: 0, mini: false, fidget: false }, tc + 14200 + i * 100);
+        assert.equal(cChest.action, 'chestEndure', 'chestGuard 播完后队列顺滑衔接到 chestEndure，不回零帧打断');
+
+        // Batch-6A 互动扩展：贴底边解锁点胸与左右肩推背（贴左边仍保护门框探头）、双膝 QTE 连续直切、最高优先级跪地认错压制工作态与原谅起身
+        const vShL = makeMockVideo(2.5);
+        const vKneeL = makeMockVideo(3.0);
+        const vKneelApol = makeMockVideo(5.25);
+        const vKneelForg = makeMockVideo(3.0);
+        clipView.actionClips.set('shoulderL', { key: 'shoulderL', mime: 'video/webm', url: '', video: vShL, img: null, tex: null, durationMs: 2500, stillMs: 1000, naturalDurationMs: 2500, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('kneeDropL', { key: 'kneeDropL', mime: 'video/webm', url: '', video: vKneeL, img: null, tex: null, durationMs: 3000, stillMs: 1200, naturalDurationMs: 3000, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('kneelApologize', { key: 'kneelApologize', mime: 'video/webm', url: '', video: vKneelApol, img: null, tex: null, durationMs: 5250, stillMs: 2000, naturalDurationMs: 5250, loop: true, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        clipView.actionClips.set('kneelForgive', { key: 'kneelForgive', mime: 'video/webm', url: '', video: vKneelForg, img: null, tex: null, durationMs: 3000, stillMs: 1200, naturalDurationMs: 3000, ready: true, failed: false, lastFrameTime: -1, uploaded: false });
+        assert.equal(clipView.allowsBottomActionClip('chestGuard'), true, '贴底边放行 chestGuard');
+        assert.equal(clipView.allowsBottomActionClip('shoulderL'), true, '贴底边放行 shoulderL');
+        assert.equal(clipView.allowsBottomActionClip('kneelApologize'), false, '贴底边不放行全身跪地动作');
+        clipView.step(tc + 16000, { state: 'work', phase: 'tool', tasks: 1, action: 'chestGuard', actionSerial: 701, miniEdge: 'bottom' });
+        clipView.step(tc + 16100, { state: 'work', phase: 'tool', tasks: 1, action: 'chestGuard', actionSerial: 701, miniEdge: 'bottom' });
+        assert.equal(clipView.activeClipInfo()?.action, 'chestGuard', '贴底边任务栏模式可直接触发点胸动作');
+        clipView.step(tc + 16200, { state: 'idle', action: 'shoulderL', actionSerial: 702, miniEdge: 'bottom' });
+        clipView.step(tc + 16300, { state: 'idle', action: 'shoulderL', actionSerial: 702, miniEdge: 'bottom' });
+        assert.equal(clipView.activeClipInfo()?.action, 'shoulderL', '贴底边任务栏模式可直接触发左肩推背动作');
+        clipView.step(tc + 16400, { state: 'idle', action: 'shoulderL', actionSerial: 702, miniEdge: 'left' });
+        assert.equal(clipView.activeClipInfo(), null, '贴左边门框模式不播左肩动作片段');
+        assert.equal(f9v('ParamActPose'), 11, '贴左边门框模式保持原生探头');
+        // 单膝跪地 -> 2 秒追击直切双膝跪地最高优先级循环（压制多任务工作态）-> 点头顶原谅直切 kneelForgive 起身
+        clipView.step(tc + 17000, { state: 'idle', action: 'kneeDropL', actionSerial: 703 });
+        clipView.step(tc + 17100, { state: 'idle', action: 'kneeDropL', actionSerial: 703 });
+        const klEntry = clipView.actionClips.get('kneeDropL');
+        klEntry.tex = { mock: 'klTex' };
+        klEntry.hasFrame = true;
+        vKneelApol.readyState = 1;
+        vKneelApol.seeking = true;
+        clipView.step(tc + 17200, { state: 'work', phase: 'tool', tasks: 2, subagents: 1, action: 'kneelApologize', actionSerial: 704 });
+        assert.equal(clipView.activeClipInfo()?.action, 'kneelApologize', '双膝跪地认错压制多任务工作态（最高播放优先级）');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'kneeDropL -> kneelApologize 走 directSwap + holdAction 首帧满不透明度不闪站姿');
+        assert.equal(clipView._clipPlay.holdAction, 'kneeDropL', '目标首帧未就绪时保持 kneeDropL 纹理');
+        vKneelApol.readyState = 4;
+        vKneelApol.seeking = false;
+        clipView.step(tc + 17250, { state: 'work', phase: 'tool', tasks: 2, subagents: 1, action: 'kneelApologize', actionSerial: 704 });
+        assert.equal(vKneelApol.loop, true, 'kneelApologize 开启原生无限循环');
+        assert.equal(clipView._clipPlay.holdAction, '', 'kneelApologize 首帧就绪后释放 holdAction');
+        const kaEntry = clipView.actionClips.get('kneelApologize');
+        kaEntry.tex = { mock: 'kaTex' };
+        kaEntry.hasFrame = true;
+        clipView.step(tc + 17300, { state: 'work', phase: 'tool', tasks: 2, action: 'kneelForgive', actionSerial: 705 });
+        assert.equal(clipView.activeClipInfo()?.action, 'kneelForgive', '原谅后直切 kneelForgive 松气起身');
+        assert.equal(clipView.activeClipInfo()?.mix, 1, 'kneelApologize -> kneelForgive 首帧 directSwap 满不透明度无闪回');
+        clipView.step(tc + 20240, { state: 'idle', action: 'kneelForgive', actionSerial: 705 });
+        assert.ok(clipView.activeClipInfo().mix < 0.8 && clipView.activeClipInfo().mix > 0.1, 'kneelForgive 结尾 120ms 保持平滑退场叠化融入待机');
+
+        // Controller 无限时长双膝跪地永不自动过期校验 + desk-pet.js 源码关键接线断言
+        const cKneel = new Pet.Controller('squirrel');
+        cKneel.dur = { kneelApologize: Infinity, kneelForgive: 31 };
+        cKneel.trigger('kneelApologize');
+        for (let i = 0; i < 200; i++) cKneel.tick({ state: 'work', quota: 80, mood: 'ok', tasks: 2, mini: false, fidget: true }, tc + 21000 + i * 100);
+        assert.equal(cKneel.action, 'kneelApologize', 'kneelApologize 设为 Infinity 后永不自动过期，持续锁定直到原谅');
+        assert.ok(Pet.LABELS.kneelApologize && Pet.LABELS.kneelForgive && Pet.LABELS.shoulderL && Pet.LABELS.groinGuard && Pet.LABELS.kneeDropL, 'pet-engine.js LABELS 补齐 Batch-6A 动作中文标签');
+        const dpSrcBatch6 = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'desk-pet.js'), 'utf8');
+        assert.ok(dpSrcBatch6.includes('function enterKneelApologize') && dpSrcBatch6.includes('function forgiveKneel') && dpSrcBatch6.includes('function inKneelHeadZone'), 'desk-pet.js 具备双膝跪地最高优先级锁定与低位头顶原谅起身');
+        assert.ok(dpSrcBatch6.includes('function triggerKneeDoubleClick') && dpSrcBatch6.includes('function inKneeZone') && dpSrcBatch6.includes('KNEE_QTE_MS'), 'desk-pet.js 具备左右膝盖独立双击 2 秒追击 QTE');
+        assert.ok(dpSrcBatch6.includes('function inShoulderZone') && dpSrcBatch6.includes('function inGroinZone') && dpSrcBatch6.includes('BOTTOM_INTERACT_CLIPS'), 'desk-pet.js 具备左右肩推背、护裆拒绝热区与贴底边上半身互动解锁');
+
+        // Stage A 引擎级无缝衔接回归：呼吸相位对齐 0.30 + 零跳变续播 + Hub-and-Spoke 声明式桥梁路由 + 苹果级中途打断 + 状态级片段 + 拉链/摸头/工作三联接线
+        const brModel = makeModel(true, 20, FIX9_EXTRA);
+        const brCtrl = new L2D.Live2dController(brModel, { config: { model: '', mode: 'full', eyeBlink: true, breath: true }, expressions: {}, motions: {} });
+        const brVal = (id) => brModel.vals[brModel.idx(id)];
+        const brView = new L2D.Live2dView(fakeCanvas);
+        brView.gl = { isContextLost: () => false };
+        brView.model = brModel;
+        brView.ctrl = brCtrl;
+        brView.status = 'ready';
+        const mkClip = (key, durMs, extra = {}) => ({
+          key, mime: 'video/webm', url: '', video: makeMockVideo(durMs / 1000), img: null, tex: { mock: key },
+          durationMs: durMs, stillMs: Math.round(durMs * 0.5), naturalDurationMs: durMs,
+          ready: true, failed: false, lastFrameTime: -1, uploaded: true, hasFrame: true, ...extra,
+        });
+        for (const [k, d, ex] of [
+          ['celebrate', 2600, {}],
+          ['warmup', 3567, {}],
+          ['shoulderL', 2500, {}],
+          ['work1', 6000, { loop: true, bottomShow: 0.587 }],
+          ['work2', 4058, { loop: true, bottomShow: 0.587 }],
+          ['think', 4324, { loop: true, bottomShow: 0.587 }],
+          ['workIn', 1400, { bottomShow: 0.587 }],
+          ['workOut', 1400, { bottomShow: 0.587 }],
+          ['workToThink', 1200, { bottomShow: 0.587 }],
+          ['thinkToWork', 1200, { bottomShow: 0.587 }],
+          ['thinkOut', 1400, { bottomShow: 0.587 }],
+          ['workError', 3400, { bottomShow: 0.587 }],
+          ['workWait', 3400, { bottomShow: 0.587 }],
+          ['kneeDropL', 3000, {}],
+          ['kneeDropLToApologize', 1200, {}],
+          ['kneelApologize', 5250, { loop: true }],
+          ['kneelForgive', 3000, {}],
+          ['chestGuard', 3500, {}],
+          ['chestGuardToEndure', 2000, {}],
+          ['chestEndure', 3300, {}],
+          ['zipperResist', 3000, {}],
+          ['zipperResistToReveal', 2000, {}],
+          ['zipperReveal', 3400, {}],
+          ['headPat', 2800, {}],
+          ['sleepIn', 2000, {}],
+          ['sleepOut', 2000, {}],
+          ['tight', 3000, { loop: true }],
+          ['empty', 3000, { loop: true }],
+          ['doze', 3000, { loop: true }],
+        ]) brView.actionClips.set(k, mkClip(k, d, ex));
+
+        // 1) 呼吸相位对齐：从吸气高点（ParamBreath > 0.85）切入 celebrate，片段期间锁死 0.30 且保持睁眼，退回 idle 首帧平滑延续 0.30 无垂直跳变
+        let tb = 300000;
+        for (let i = 0; i <= 50; i++) { tb += 16; brView.step(tb, { state: 'idle' }); }
+        assert.ok(brVal('ParamBreath') > 0.8, `预热 800ms 处于吸气高点（实得 ${brVal('ParamBreath').toFixed(3)}）`);
+        brCtrl.eyeOpen = 0.2;
+        tb += 16; brView.step(tb, { state: 'idle', action: 'celebrate', actionSerial: 901 });
+        for (let i = 0; i < 8; i++) { tb += 16; brView.step(tb, { state: 'idle', action: 'celebrate', actionSerial: 901 }); }
+        assert.ok(Math.abs(brVal('ParamBreath') - 0.30) < 0.01, `动作片段期间底层呼吸精确锁定至 0.30 锚点（实得 ${brVal('ParamBreath').toFixed(4)}）`);
+        assert.equal(brCtrl.eyeOpen, 1, '动作片段期间保持睁眼防止 120ms 退场叠化与随机眨眼重影');
+        tb += 2380; brView.step(tb, { state: 'idle', action: 'celebrate', actionSerial: 901 });
+        assert.ok(Math.abs(brVal('ParamBreath') - 0.30) < 0.005, '退场叠化窗口底层呼吸稳锁 0.30');
+        tb += 200; brView.step(tb, { state: 'idle' });
+        assert.ok(Math.abs(brVal('ParamBreath') - 0.30) < 0.03, `退场回 Live2D idle 首帧无缝从 0.30 延续自然呼吸无跳变（实得 ${brVal('ParamBreath').toFixed(4)}）`);
+
+        // 2) Hub-and-Spoke 工作桥梁队列：idle -> [workIn] -> work1 -> [workToThink] -> think -> [thinkToWork] -> work1 -> [workOut 1.6x] -> shoulderL -> [workIn] -> work1
+        tb += 32; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'workIn', 'idle -> work1 自动注入 workIn 掏电脑桥梁');
+        assert.equal(brView.activeClipInfo()?.bridge, true);
+        assert.equal(brView.isClipPending(), true, '桥梁播放期间 isClipPending 为 true');
+        tb += 1300; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.mix, 1, 'workIn 末尾衔接 work1 不淡出到无电脑待机');
+        tb += 120; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'work1', 'workIn 结束后直切 work1 循环');
+        assert.equal(brView.activeClipInfo()?.mix, 1);
+
+        tb += 500; brView.step(tb, { state: 'work', phase: 'thinking', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'workToThink', 'work1 -> think 自动注入 workToThink 桥梁');
+        tb += 1250; brView.step(tb, { state: 'work', phase: 'thinking', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'think', 'workToThink 结束后直切 think');
+
+        tb += 400; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'thinkToWork', 'think -> work1 自动注入 thinkToWork 桥梁');
+        tb += 1250; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'work1', 'thinkToWork 结束后直切 work1');
+
+        // 工作位直接切 workError / workWait（同锚点 07 零桥梁直切）且支持底边 bottomShow=0.587
+        tb += 200; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'workError', actionSerial: 902 });
+        assert.equal(brView.activeClipInfo()?.action, 'workError', 'work1 -> workError 同锚点 07 零桥梁直切');
+        assert.equal(brView.activeClipInfo()?.mix, 1);
+        assert.equal(brView.workClipBottomShow({ action: 'workError' }), 0.587);
+        assert.equal(brView.allowsBottomActionClip('workError'), true);
+        assert.equal(brView.allowsBottomActionClip('workWait'), true);
+        assert.equal(brView.allowsBottomActionClip('headPat'), true);
+        assert.equal(brView.allowsBottomActionClip('zipperResistToReveal'), true);
+        tb += 200; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'work1', 'workError 结束后平滑回 work1');
+
+        // 工作态中途被推肩打断：自动 1.6x 快播 workOut 收电脑回 01 -> 直切 shoulderL -> 结束后若仍在工作自动播 workIn 回 work1
+        tb += 300; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'shoulderL', actionSerial: 903 });
+        assert.equal(brView.activeClipInfo()?.action, 'workOut', '工作态点击推肩自动先播 workOut 收起笔电');
+        assert.equal(brView.actionClips.get('workOut').video.playbackRate, 1.6, '打断收电脑自动以 1.6x 干脆快播');
+        assert.equal(brView.isClipPending(), true, '收电脑桥梁期间保住 shoulderL 动作时长');
+        tb += 900; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'shoulderL', actionSerial: 903 });
+        assert.equal(brView.activeClipInfo()?.action, 'shoulderL', 'workOut 1.6x 播完后直切 shoulderL');
+        assert.equal(brView.activeClipInfo()?.mix, 1, 'workOut -> shoulderL 零闪回直切');
+
+        // 3) 苹果级中途打断机制：前半程短程平滑淡回 01（55..90ms）；后半程最高 3.2x 加速收束至末帧 01
+        tb += 100; brView.step(tb, { state: 'idle' }); // reset cleanly
+        brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 910 });
+        tb += 600; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 910 }); // 17% 前半程
+        tb += 16; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 911 });
+        assert.equal(brView.activeClipInfo()?.action, 'warmup', '前半程中途打断不瞬切，先短程平滑回 01');
+        assert.equal(brView.activeClipInfo()?.windDown, true);
+        assert.equal(brView.isClipPending(), true);
+        tb += 100; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 911 });
+        assert.equal(brView.activeClipInfo()?.action, 'shoulderL', '短程回正完成后立即启动新动作 shoulderL');
+
+        brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 912 });
+        tb += 2800; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 912 }); // 78% 后半程，余 767ms
+        tb += 16; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 913 });
+        assert.equal(brView.activeClipInfo()?.action, 'warmup', '后半程中途打断加速收束至末帧 01');
+        assert.equal(brView.activeClipInfo()?.windDown, true);
+        assert.ok(brView.actionClips.get('warmup').video.playbackRate >= 1.8 && brView.actionClips.get('warmup').video.playbackRate <= 3.2, '后半程收束倍率落在 1.8x..3.2x');
+        tb += 320; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 913 });
+        assert.equal(brView.activeClipInfo()?.action, 'shoulderL', '后半程加速落稳 01 后无缝衔接 shoulderL');
+
+        // 4) 站姿 <-> 趴地深睡桥梁（sleepIn / sleepOut）底层同步切换 Live2D sleep 姿态 + Stage C 状态级片段路由（tight/empty/doze）
+        brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
+        tb += 100; brView.step(tb, { state: 'sleep' });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepIn', '进入深睡自动注入 sleepIn 桥梁');
+        tb += 1900; brView.step(tb, { state: 'sleep' });
+        assert.equal(brVal('ParamSleepMode'), 1, 'sleepIn 退场最后 140ms 底层 Live2D 已切入趴地深睡防站姿闪回');
+        tb += 150; brView.step(tb, { state: 'sleep' });
+        assert.equal(brView.activeClipInfo(), null, 'sleepIn 完成后落稳 Live2D 真实深睡');
+        assert.equal(brView._poseAnchor, '18');
+        tb += 200; brView.step(tb, { state: 'idle' });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepOut', '离睡自动注入 sleepOut 爬起桥梁');
+        assert.equal(brVal('ParamSleepMode'), 1, 'sleepOut 入场首 100ms 底层保持深睡无缝叠化');
+        tb += 1920; brView.step(tb, { state: 'idle' });
+        assert.equal(brVal('ParamSleepMode'), 0, 'sleepOut 退场窗底层回站姿并锁呼吸 0.30');
+        assert.ok(Math.abs(brVal('ParamBreath') - 0.30) < 0.01);
+        tb += 150; brView.step(tb, { state: 'idle' });
+        assert.equal(brView._poseAnchor, '01');
+
+        assert.equal(brView._resolveStateClipKey({ state: 'doze' }), 'doze', 'Stage C 支持状态级 doze 透明片段');
+        assert.equal(brView._resolveStateClipKey({ state: 'idle', mood: 'empty' }), 'empty', 'Stage C 支持状态级 empty 透明片段');
+        assert.equal(brView._resolveStateClipKey({ state: 'idle', mood: 'tight', nervous: true }), 'tight', 'Stage C 支持状态级 tight 透明片段');
+
+        // 4b) flop / wake 原生动作持续吸收（含 wake 跨过 45% 不自毁 + 真实 Controller.rouse() 唤醒走 sleepOut 不跳站姿）
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'flop', actionSerial: 915 });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepIn', 'flop 触发时无感吸收为 sleepIn 桥梁');
+        tb += 650; brView.step(tb, { state: 'sleep', action: '' });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepIn', 'flop 到期转 sleep 持续续播 sleepIn 不重启');
+        assert.ok((brView.activeClipInfo()?.elapsedMs || 0) >= 600, 'sleepIn 进度连续未重置');
+        tb += 1400; brView.step(tb, { state: 'sleep' });
+        assert.equal(brView._poseAnchor, '18');
+        // 真实 App 中 isClipPending() 会让 wake 在整个 sleepOut 期间保持激活（跨过 45% / 900ms 绝不可中途自毁）
+        tb += 100; brView.step(tb, { state: 'idle', action: 'wake', actionSerial: 916 });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepOut', '深睡 wake 无感吸收为 sleepOut 桥梁');
+        tb += 1000; brView.step(tb, { state: 'idle', action: 'wake', actionSerial: 916 });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepOut', 'wake 持续激活跨过 45% 锚点更新后仍持续播完 sleepOut 不中途自毁');
+        tb += 1050; brView.step(tb, { state: 'idle', action: 'wake', actionSerial: 916 });
+        assert.equal(brView.activeClipInfo(), null, 'sleepOut 完成后同 serial wake 静默落回 idle 不重播原生揉眼');
+        assert.equal(brView._poseAnchor, '01');
+
+        // 真实 Controller.rouse() 在无 startle 片段时从 18 唤醒也会先播 sleepOut（绝不因 reqAction && !actionClip 硬切）
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'sleep' });
+        tb += 2050; brView.step(tb, { state: 'sleep' });
+        assert.equal(brView._poseAnchor, '18');
+        const cRouse = new Pet.Controller('squirrel');
+        cRouse.drowse = 'asleep';
+        cRouse.rouse();
+        assert.equal(cRouse.action, 'startle');
+        tb += 16; brView.step(tb, { state: cRouse.stateOf({ state: 'idle' }), action: cRouse.action, actionSerial: cRouse.serial });
+        assert.equal(brView.activeClipInfo()?.action, 'sleepOut', '无 startle 片段时从深睡惊醒仍先播 sleepOut 爬起不硬切');
+
+        // 4c) 工作态被无片段原生动作（poke）打断仍先播 1.6x workOut 收笔电；待机片段被 noteInput(action='') 打断也走苹果式平滑收束
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        tb += 1450; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'work1');
+        tb += 100; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'poke', actionSerial: 918 });
+        assert.equal(brView.activeClipInfo()?.action, 'workOut', '工作态被原生 poke 打断也先 1.6x 收起笔电，不硬切横跳');
+        assert.equal(brView.actionClips.get('workOut').video.playbackRate, 1.6);
+
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 919 });
+        tb += 1000; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 919 });
+        tb += 16; brView.step(tb, { state: 'idle', action: '' });
+        assert.equal(brView.activeClipInfo()?.action, 'warmup', '待机小动作中途被 noteInput 清空时走苹果式平滑回正不 1 帧硬切');
+        assert.equal(brView.activeClipInfo()?.windDown, true);
+
+        // 4d) 多步桥梁尾队列变更即时裁切（idle->think 中途改 work1 不再多余播 workToThink）+ 起步早打断 01 桥梁 55-85ms 瞬收不白等 2.2s
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'work', phase: 'thinking', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'workIn');
+        assert.equal(brView._bridgeQueue.length, 2, 'idle -> think 初始排入 [workIn, workToThink]');
+        tb += 500; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView._bridgeQueue.length, 1, '中途目标改为 work1 立即裁掉过期尾桥 workToThink');
+        tb += 950; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'work1', 'workIn 完成后直接进入 work1，不再多播 workToThink');
+
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        tb += 150; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'shoulderL', actionSerial: 924 });
+        assert.equal(brView.activeClipInfo()?.windDown, true, 'workIn 起步 150ms 被 shoulderL 打断直接转短程淡回 01，不等 2.2s');
+        assert.equal(brView._bridgeQueue.length, 0);
+        tb += 100; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1, action: 'shoulderL', actionSerial: 924 });
+        assert.equal(brView.activeClipInfo()?.action, 'shoulderL', '起步早打断 ~100ms 内即无缝启动 shoulderL');
+
+        // 4e) 后半程 accel windDown 末尾平滑叠化（不 1.0 -> 0.0 硬断）
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 925 });
+        tb += 2800; brView.step(tb, { state: 'idle', action: 'warmup', actionSerial: 925 });
+        tb += 16; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 926 });
+        assert.equal(brView.activeClipInfo()?.windDown, true);
+        tb += 215; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 926 });
+        const accTailMix = brView.activeClipInfo()?.mix ?? 1;
+        assert.ok(accTailMix < 0.95 && accTailMix > 0.01, `后半程 accel 收束末尾平滑叠化（实得 mix=${accTailMix}）`);
+
+        // hardBypass（拖拽）立即清空进行中的桥梁队列不阻塞交互
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'work', phase: 'tool', tasks: 1 });
+        assert.equal(brView.activeClipInfo()?.action, 'workIn');
+        tb += 200; brView.step(tb, { state: 'work', action: 'drag', actionSerial: 917 });
+        assert.equal(brView.activeClipInfo(), null, 'drag hardBypass 立即打断并清空工作桥梁');
+        assert.equal(brView._bridgeQueue.length, 0);
+
+        // 旧包无桥梁片段时 100% 向下兼容（resolveBridgeSequence 返回空数组）
+        const legacyView = new L2D.Live2dView(fakeCanvas);
+        legacyView.actionClips.set('work1', mkClip('work1', 6000, { loop: true }));
+        assert.deepEqual(legacyView.resolveBridgeSequence('01', '07'), []);
+        assert.deepEqual(legacyView.resolveBridgeSequence('07', '01'), []);
+        assert.deepEqual(legacyView.resolveBridgeSequence('01', '18'), []);
+
+        // 5) 双膝追击/摸胸/拉链自动桥梁 & desk-pet / pet-engine 新接线断言
+        brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'kneeDropL', actionSerial: 920 });
+        tb += 500; brView.step(tb, { state: 'idle', action: 'kneelApologize', actionSerial: 921 });
+        assert.equal(brView.activeClipInfo()?.action, 'kneeDropLToApologize', 'kneeDropL -> kneelApologize 自动路由 11->09 专用过渡桥梁');
+        tb += 1250; brView.step(tb, { state: 'idle', action: 'kneelApologize', actionSerial: 921 });
+        assert.equal(brView.activeClipInfo()?.action, 'kneelApologize', '桥梁完成后零闪回直切 kneelApologize');
+
+        // 拉链锚点契约（与 chestGuard/chestGuardToEndure/chestEndure 对称）：
+        // 1) 播中二击（<=72%）：zipperResist (01->13->01) 峰值 13 直切 zipperResistToReveal (13->14->01) 零闪回；
+        // 2) 窗口内延迟二击：从站姿 01 触发独立 zipperReveal (01->14->01) 平滑叠化入场无硬切，且中途可平滑打断。
+        assert.deepEqual(L2D.CLIP_ANCHORS.zipperResist, { start: '01', end: '01', mid: '13', group: 'zipper' });
+        assert.deepEqual(L2D.CLIP_ANCHORS.zipperResistToReveal, { start: '13', end: '01', group: 'zipper', bridge: true });
+        assert.deepEqual(L2D.CLIP_ANCHORS.zipperReveal, { start: '01', end: '01', mid: '14', group: 'zipper' });
+        assert.equal(L2D.CLIP_BRIDGES['13->14'], undefined, '13->14 已由单一拼接桥 zipperResistToReveal (13->01) 承担，移除冗余路由');
+
+        brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 922 });
+        tb += 500; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 922 });
+        tb += 16; brView.step(tb, { state: 'idle', action: 'zipperResistToReveal', actionSerial: 923 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperResistToReveal', '播中二击从 zipperResist 峰值 13 直切 zipperResistToReveal (13->01)');
+        assert.equal(brView.activeClipInfo()?.mix, 1, '同组 directSwap 零闪回直切 zipperResistToReveal');
+        assert.equal(brView._bridgeQueue.length, 0, '单一拼接桥直播无需再排额外桥梁');
+        tb += 1000; brView.step(tb, { state: 'idle', action: 'zipperResistToReveal', actionSerial: 923 });
+        assert.equal(brView._poseAnchor, '01', 'zipperResistToReveal 过半后落稳 01 锚点');
+        tb += 940; brView.step(tb, { state: 'idle', action: 'zipperResistToReveal', actionSerial: 923 });
+        const zrExitMix = brView.activeClipInfo()?.mix ?? 1;
+        assert.ok(zrExitMix < 0.99 && zrExitMix > 0, `zipperResistToReveal 末 120ms 平滑退回站姿 01（实得 mix=${zrExitMix}）`);
+        tb += 120; brView.step(tb, { state: 'idle', action: '' });
+        assert.equal(brView.activeClipInfo(), null, 'zipperResistToReveal 完成后干净落回 Live2D 01');
+        assert.equal(brView._poseAnchor, '01');
+
+        // 延迟二击（12s 窗口内回到 01 后再点拉链）：独立播放 zipperReveal (01->14->01) 无硬切
+        tb += 200; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 924 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal', '站姿 01 延迟二击直接播独立 zipperReveal (01->01)');
+        assert.equal(brView._bridgeQueue.length, 0, '01 -> zipperReveal 锚点一致不注入冗余桥梁');
+        assert.equal(brView.activeClipInfo()?.mix, 0, '从站姿 01 入场走 80ms 平滑叠化而非硬切');
+        tb += 100; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 924 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal');
+        assert.equal(brView.activeClipInfo()?.mix, 1, 'zipperReveal 100ms 后进入满不透明度');
+        tb += 400; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 924 });
+        tb += 16; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: 925 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal', 'zipperReveal (01->01) 前半程被打断同样走苹果式平滑退场');
+        assert.equal(brView.activeClipInfo()?.windDown, true);
+
+        // 晚段续排：
+        // (a) 若在前段尚未退至 mix=0 时直切（例如 2900ms 尾窗），保持 directSwap mix=1；
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 926 });
+        tb += 2900; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 926 });
+        tb += 120; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 927 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal', 'zipperResist 晚段收尾续排直接进入 zipperReveal');
+        assert.equal(brView.activeClipInfo()?.mix, 1);
+
+        // (b) 真实 60fps + 10Hz Controller 时序：zipperResist 播满 3000ms 退至 mix=0（clipExited=true 回站姿 01）后 100ms 才出队 zipperReveal，
+        // 必须走 80ms 平滑淡入而非从 mix=0 一帧硬跳 mix=1，且不残留旧纹理 holdAction
+        brView.resetTransitions();
+        tb += 100; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 928 });
+        tb += 3020; brView.step(tb, { state: 'idle', action: 'zipperResist', actionSerial: 928 });
+        assert.equal(brView.activeClipInfo()?.mix, 0, 'zipperResist 满时长后已平滑退至 mix=0 回到站姿 01');
+        tb += 80; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 929 });
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal', '已退场后队列切入 zipperReveal');
+        assert.equal(brView.activeClipInfo()?.mix, 0, 'clipExited 后切入 zipperReveal 走 80ms 平滑淡入，禁止 0->1 单帧硬跳');
+        assert.equal(brView._clipPlay?.directSwap, false);
+        assert.equal(brView._clipPlay?.holdAction, '');
+        tb += 100; brView.step(tb, { state: 'idle', action: 'zipperReveal', actionSerial: 929 });
+        assert.equal(brView.activeClipInfo()?.mix, 1, 'zipperReveal 100ms 后达满不透明度');
+
+        // 桥梁直切片段（zipperResistToReveal 13->01 / chestGuardToEndure 19->01）前半程（含 <160ms 起手与 25% 中段）被其他动作或 noteInput(action='') 打断：
+        // 必须走苹果式平滑退场 windDown 而非 1 帧硬断回站姿 01
+        for (const [startAct, bridgeAct, s1, s2, s3] of [
+          ['zipperResist', 'zipperResistToReveal', 930, 931, 932],
+          ['chestGuard', 'chestGuardToEndure', 933, 934, 935],
+        ]) {
+          brView.resetTransitions();
+          tb += 100; brView.step(tb, { state: 'idle', action: startAct, actionSerial: s1 });
+          tb += 500; brView.step(tb, { state: 'idle', action: startAct, actionSerial: s1 });
+          tb += 16; brView.step(tb, { state: 'idle', action: bridgeAct, actionSerial: s2 });
+          tb += 500; brView.step(tb, { state: 'idle', action: bridgeAct, actionSerial: s2 }); // 25% < 45%
+          tb += 16; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: s3 });
+          assert.equal(brView.activeClipInfo()?.action, bridgeAct, `${bridgeAct} 前半程(25%)被 shoulderL 打断先平滑 windDown 不 1 帧硬切`);
+          assert.equal(brView.activeClipInfo()?.windDown, true);
+          tb += 100; brView.step(tb, { state: 'idle', action: 'shoulderL', actionSerial: s3 });
+          assert.equal(brView.activeClipInfo()?.action, 'shoulderL', `${bridgeAct} windDown 完成后无缝衔接 shoulderL`);
+
+          // 起手 50ms（<160ms）被 noteInput(action='') 打断同样走 fade windDown
+          brView.resetTransitions();
+          tb += 100; brView.step(tb, { state: 'idle', action: startAct, actionSerial: s1 + 10 });
+          tb += 500; brView.step(tb, { state: 'idle', action: startAct, actionSerial: s1 + 10 });
+          tb += 16; brView.step(tb, { state: 'idle', action: bridgeAct, actionSerial: s2 + 10 });
+          tb += 50; brView.step(tb, { state: 'idle', action: bridgeAct, actionSerial: s2 + 10 });
+          tb += 16; brView.step(tb, { state: 'idle', action: '' });
+          assert.equal(brView.activeClipInfo()?.action, bridgeAct, `${bridgeAct} 起手 50ms 被清空动作时走 fade windDown 不 1 帧闪失`);
+          assert.equal(brView.activeClipInfo()?.windDown, true);
+        }
+
+        // 真实执行 renderer/desk-pet.js 中的 triggerZipperTouch / triggerChestTouch（接真实 Controller + Live2dView）：
+        // 覆盖：首击/播中<=72%直切/三击续排/12s窗口延迟二击/超窗复位/>72%晚段续排/workOut未播完时连点防 01->13/19 硬切/残缺片段包降级
+        const extractFnSrc = (src, name) => {
+          const start = src.indexOf(`function ${name}(`);
+          assert.ok(start >= 0, `desk-pet.js 缺少 ${name}`);
+          let depth = 0, i = src.indexOf('{', start);
+          for (; i < src.length; i++) {
+            if (src[i] === '{') depth++;
+            else if (src[i] === '}') { if (--depth === 0) return src.slice(start, i + 1); }
+          }
+          throw new Error(`无法解析 ${name} 函数体`);
+        };
+        const vm = require('node:vm');
+        const makeTouchHarness = (viewInst) => {
+          const c = new Pet.Controller('squirrel');
+          c.dur = {};
+          for (const [k, ms] of Object.entries(viewInst.actionClipDurations())) {
+            c.dur[k] = Math.max(6, Math.ceil(ms / 100) + 1);
+          }
+          const sandbox = {
+            live2dView: viewInst,
+            ctl: c,
+            ZIPPER_YIELD_MS: 12000,
+            CHEST_YIELD_MS: 15000,
+            zipperYieldUntil: 0,
+            chestYieldUntil: 0,
+            canZipperTouch: () => Boolean(viewInst.hasActionClip('zipperResist') || viewInst.hasActionClip('zipperReveal')),
+            canChestTouch: () => Boolean(viewInst.hasActionClip('chestGuard')),
+            Math,
+            Date,
+          };
+          const code = [
+            extractFnSrc(dpSrcBatch6, 'triggerZipperTouch'),
+            extractFnSrc(dpSrcBatch6, 'triggerChestTouch'),
+            '({ triggerZipperTouch, triggerChestTouch, getZipperUntil: () => zipperYieldUntil, getChestUntil: () => chestYieldUntil, resetYields: () => { zipperYieldUntil = 0; chestYieldUntil = 0; } })',
+          ].join('\n');
+          return { ctl: c, ...vm.runInNewContext(code, sandbox) };
+        };
+
+        const hFull = makeTouchHarness(brView);
+        const stepHarness = (stateOpts, nowMs) => brView.step(nowMs, { ...stateOpts, action: hFull.ctl.action || '', actionSerial: hFull.ctl.serial });
+        brView.resetTransitions();
+        let tz = 600000;
+        // (1) 首击 -> zipperResist
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResist', '真实 triggerZipperTouch 首击触发 zipperResist');
+        stepHarness({ state: 'idle' }, tz);
+        tz += 500; stepHarness({ state: 'idle' }, tz);
+        // (2) 播中 <=72% 二击 -> 直切 zipperResistToReveal (13->01)
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResistToReveal', '真实 triggerZipperTouch 播中二击直切 zipperResistToReveal');
+        assert.deepEqual([...hFull.ctl.queue], []);
+        stepHarness({ state: 'idle' }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'zipperResistToReveal');
+        assert.equal(brView.activeClipInfo()?.mix, 1);
+        // (3) 播中三击（在 zipperResistToReveal 期间）-> 续排 zipperReveal，yield 窗口覆盖剩余时长 + reveal + 12s
+        tz += 400; stepHarness({ state: 'idle' }, tz);
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.deepEqual([...hFull.ctl.queue], ['zipperReveal'], 'zipperResistToReveal 期间三击续排 zipperReveal');
+        assert.ok(hFull.getZipperUntil() >= tz + 1600 + 3400 + 12000 - 20, '三击 yield 窗口包含桥梁剩余时长');
+        // 播完桥梁退至 mix=0，再由 Controller 出队 zipperReveal -> 平滑 0->1 入场
+        tz += 1650; stepHarness({ state: 'idle' }, tz);
+        assert.equal(brView.activeClipInfo()?.mix, 0);
+        for (let i = 0; i < 22 && hFull.ctl.action === 'zipperResistToReveal'; i++) {
+          hFull.ctl.tick({ state: 'idle', quota: 80, mood: 'ok', tasks: 0, mini: false, fidget: false }, tz + i * 100);
+        }
+        assert.equal(hFull.ctl.action, 'zipperReveal', '桥梁到期后 Controller 自动出队 zipperReveal');
+        tz += 50; stepHarness({ state: 'idle' }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'zipperReveal');
+        assert.equal(brView.activeClipInfo()?.mix, 0, '桥梁退场后出队 zipperReveal 走 80ms 平滑入场');
+        // (4) 播完回到空闲 01，在 12s 窗口内延迟再点 -> 直接播独立 zipperReveal (01->01)
+        hFull.ctl.action = null; hFull.ctl.queue = [];
+        tz += 4000; brView.resetTransitions(); stepHarness({ state: 'idle' }, tz);
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperReveal', '12s 窗口内回站姿 01 后延迟点击触发独立 zipperReveal');
+        stepHarness({ state: 'idle' }, tz);
+        assert.equal(brView._bridgeQueue.length, 0);
+        assert.equal(brView.activeClipInfo()?.mix, 0);
+        // (5) 超过 12s 窗口后点击 -> 复位回首段 zipperResist
+        hFull.ctl.action = null; hFull.ctl.queue = [];
+        tz = hFull.getZipperUntil() + 100; brView.resetTransitions(); stepHarness({ state: 'idle' }, tz);
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResist', '超过 12s 窗口后点击复位回首段 zipperResist');
+        stepHarness({ state: 'idle' }, tz);
+        // (6) 晚段 >72% 点击 zipperResist -> 不直切桥梁，队列续排 zipperReveal
+        tz += 2500; stepHarness({ state: 'idle' }, tz); // 83% > 72%
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResist', '>72% 晚段不打断 zipperResist');
+        assert.deepEqual([...hFull.ctl.queue], ['zipperReveal'], '>72% 晚段队列续排 zipperReveal');
+        // (7) 工作态 workOut 桥梁尚未收完时连点两次拉链 / 摸胸：绝不可抢切 zipperResistToReveal (13) 或 chestGuardToEndure (19) 导致 01->13/19 硬跳！
+        hFull.ctl.action = null; hFull.ctl.queue = []; hFull.resetYields();
+        brView.resetTransitions();
+        tz += 100; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        tz += 1450; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'work1');
+        tz += 100;
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResist');
+        stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'workOut', '工作态首击拉链先播 workOut 收电脑');
+        tz += 150; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(hFull.triggerZipperTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'zipperResist', 'workOut 期间二次点击绝不可在 01 之前抢切 zipperResistToReveal');
+        assert.deepEqual([...hFull.ctl.queue], ['zipperReveal'], 'workOut 期间二次点击安全排队 zipperReveal');
+        tz += 800; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'zipperResist', 'workOut 回到 01 后先正常播 zipperResist（零 01->13 硬跳）');
+
+        hFull.ctl.action = null; hFull.ctl.queue = []; hFull.resetYields();
+        brView.resetTransitions();
+        tz += 100; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        tz += 1450; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        tz += 100;
+        assert.equal(hFull.triggerChestTouch(tz), true);
+        stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(brView.activeClipInfo()?.action, 'workOut');
+        tz += 150; stepHarness({ state: 'work', phase: 'tool', tasks: 1 }, tz);
+        assert.equal(hFull.triggerChestTouch(tz), true);
+        assert.equal(hFull.ctl.action, 'chestGuard', 'workOut 期间二次点胸绝不可抢切 chestGuardToEndure 导致 01->19 硬跳');
+        assert.deepEqual([...hFull.ctl.queue], ['chestEndure']);
+
+        // (8) 残缺片段包组合兼容：仅 zipperReveal / 无桥梁包 / 无 zipperReveal 包
+        const partialView = new L2D.Live2dView(fakeCanvas);
+        partialView.gl = { isContextLost: () => false };
+        partialView.model = brModel;
+        partialView.ctrl = brCtrl;
+        partialView.status = 'ready';
+        partialView.actionClips.set('zipperReveal', mkClip('zipperReveal', 3400, {}));
+        const hRevealOnly = makeTouchHarness(partialView);
+        assert.equal(hRevealOnly.triggerZipperTouch(700000), true);
+        assert.equal(hRevealOnly.ctl.action, 'zipperReveal', '仅挂载 zipperReveal 时首击直出 zipperReveal');
+        partialView.actionClips.set('zipperResist', mkClip('zipperResist', 3000, {}));
+        const hNoBridge = makeTouchHarness(partialView);
+        assert.equal(hNoBridge.triggerZipperTouch(710000), true);
+        assert.equal(hNoBridge.ctl.action, 'zipperResist');
+        partialView.step(710000, { state: 'idle', action: 'zipperResist', actionSerial: hNoBridge.ctl.serial });
+        partialView.step(710500, { state: 'idle', action: 'zipperResist', actionSerial: hNoBridge.ctl.serial });
+        assert.equal(hNoBridge.triggerZipperTouch(710500), true);
+        assert.equal(hNoBridge.ctl.action, 'zipperResist', '无桥梁包播中再点不中断 zipperResist');
+        assert.deepEqual([...hNoBridge.ctl.queue], ['zipperReveal'], '无桥梁包播中再点自动排队 zipperReveal');
+
+        assert.ok(Pet.LABELS.workIn && Pet.LABELS.workOut && Pet.LABELS.workError && Pet.LABELS.workWait && Pet.LABELS.headPat && Pet.LABELS.flexBicep && Pet.LABELS.sleepIn && Pet.LABELS.sleepOut && Pet.LABELS.zipperResistToReveal, 'pet-engine.js LABELS 补齐全部新动作与桥梁中文标签');
+        assert.ok(dpSrcBatch6.includes('function inHeadPatZone') && dpSrcBatch6.includes('function inZipperZone') && dpSrcBatch6.includes('function triggerZipperTouch'), 'desk-pet.js 具备摸头与中线拉链两段式单击热区');
+        assert.ok(dpSrcBatch6.includes("ctl.trigger('zipperResistToReveal')") && !dpSrcBatch6.includes("ctl.trigger(hasReveal ? 'zipperReveal' : 'zipperResistToReveal')"), 'desk-pet.js 播中拉链二击直切 zipperResistToReveal 过渡桥梁');
+        assert.ok(dpSrcBatch6.includes("live2dView.hasActionClip?.('workError')") && dpSrcBatch6.includes("live2dView.hasActionClip?.('workWait')"), 'desk-pet.js 接入 workError 红叉牌与 workWait 黄问号牌告警');
+        assert.ok(dpSrcBatch6.includes('kneeDropLToApologize') && dpSrcBatch6.includes('chestGuardToEndure'), 'desk-pet.js 接入双膝追击与两段摸胸专用过渡桥梁');
+        assert.ok(dpSrcBatch6.includes('function wantsBottomWorkLayout') && dpSrcBatch6.includes('function wantsSideWorkLayout') && dpSrcBatch6.includes("'work1', 'work2', 'think'") && dpSrcBatch6.includes('function runWithSleepOutWake'), 'desk-pet.js 具备底边与左右屏边工作态布局切换及深睡唤醒无缝 sleepOut 接线');
+        assert.ok(dpSrcBatch6.includes('function workFidgetCandidates') && dpSrcBatch6.includes('function stepWorkFidget'), 'desk-pet.js 具备持续工作态摸鱼彩蛋候选筛选与调度函数');
+
+        // 方案 A：持续工作态摸鱼彩蛋（work1/work2/think + keepsWorkLaptop=true 直达过渡，45~90s 低频轮换触发并全程保留悬空笔电）
+        {
+          const wfView = new L2D.Live2dView(fakeCanvas);
+          wfView.gl = { isContextLost: () => false };
+          wfView.model = brModel;
+          wfView.ctrl = brCtrl;
+          wfView.status = 'ready';
+          wfView.workLaptopTex = { tex: {}, w: 720, h: 1280 };
+          wfView.actionClips.set('work1', mkClip('work1', 4000, { loop: true, bottomShow: 0.587 }));
+          wfView.actionClips.set('work2', mkClip('work2', 4000, { loop: true, bottomShow: 0.587 }));
+          wfView.actionClips.set('think', mkClip('think', 4000, { loop: true, bottomShow: 0.587 }));
+          wfView.actionClips.set('workIn', mkClip('workIn', 1400, { bottomShow: 0.587 }));
+          wfView.actionClips.set('workOut', mkClip('workOut', 1400, { bottomShow: 0.587 }));
+          wfView.actionClips.set('sneakPhone', mkClip('sneakPhone', 3000, { stillMs: 1400 }));
+          wfView.actionClips.set('armsCrossedPeek', mkClip('armsCrossedPeek', 2800, { stillMs: 1400 }));
+          wfView.actionClips.set('warmup', mkClip('warmup', 2900, { stillMs: 1450 }));
+          wfView.actionClips.set('flexBicep', mkClip('flexBicep', 3000, { stillMs: 1500 }));
+          for (const [pair, extra] of [
+            ['work1->sneakPhone', { keepsWorkLaptop: true }],
+            ['work1->armsCrossedPeek', { keepsWorkLaptop: true }],
+            ['work1->warmup', { keepsWorkLaptop: false }],
+            ['work2->flexBicep', { keepsWorkLaptop: true }],
+          ]) {
+            const tr = mkClip(`tr:${pair}`, 1200, { isTransition: true, ...extra });
+            wfView._transitionClipsByKey.set(tr.key, tr);
+            wfView.actionTransitions.set(pair, tr);
+          }
+
+          const wfCtl = new Pet.Controller('squirrel');
+          wfCtl.dur = {};
+          for (const [k, ms] of Object.entries(wfView.actionClipDurations())) {
+            wfCtl.dur[k] = Math.max(6, Math.ceil(ms / 100) + 1);
+          }
+          const wfState = {
+            view: { mode: 'work', asking: 0, fidget: true, mini: null },
+            reduced: { matches: false },
+            kneelLocked: false,
+            hovering: false,
+            dragging: false,
+            press: null,
+            sideWork: false,
+          };
+          const wfSandbox = {
+            WORK_FIDGET_CLIPS: ['sneakPhone', 'armsCrossedPeek', 'warmup', 'flexBicep'],
+            WORK_FIDGET_BASE_CLIPS: new Set(['work1', 'work2', 'think']),
+            WORK_FIDGET_MIN_MS: 45000,
+            WORK_FIDGET_MAX_MS: 90000,
+            workFidgetNextAt: 0,
+            workFidgetIdx: 0,
+            live2dView: wfView,
+            ctl: wfCtl,
+            get view() { return wfState.view; },
+            get reduced() { return wfState.reduced; },
+            get kneelLocked() { return wfState.kneelLocked; },
+            get hovering() { return wfState.hovering; },
+            get dragging() { return wfState.dragging; },
+            get press() { return wfState.press; },
+            custom: () => true,
+            themed: () => false,
+            edgeOf: () => (wfState.view?.mini ? wfState.view.mini.edge || 'right' : ''),
+            wantsSideWorkLayout: () => wfState.sideWork,
+            Math: { floor: Math.floor, random: () => 0.5 },
+          };
+          const wfHarness = vm.runInNewContext([
+            extractFnSrc(dpSrcBatch6, 'workFidgetCandidates'),
+            extractFnSrc(dpSrcBatch6, 'stepWorkFidget'),
+            '({ workFidgetCandidates, stepWorkFidget, getNextAt: () => workFidgetNextAt, reset: () => { workFidgetNextAt = 0; workFidgetIdx = 0; } })',
+          ].join('\n'), wfSandbox);
+
+          // 1) 候选筛选：严格只保留 keepsWorkLaptop=true 的直达过渡目标
+          assert.deepEqual([...wfHarness.workFidgetCandidates('work1')], ['sneakPhone', 'armsCrossedPeek'], 'work1 仅纳入 keepsWorkLaptop=true 的摸鱼彩蛋候选（排除非保笔电 warmup）');
+          assert.deepEqual([...wfHarness.workFidgetCandidates('work2')], ['flexBicep'], 'work2 精确筛选 flexBicep');
+          assert.deepEqual([...wfHarness.workFidgetCandidates('think')], [], '无 keepsWorkLaptop=true 直达过渡的 think 返回空候选');
+
+          // 2) 进入 work1 稳态循环 -> 45~90s 内不触发，到期触发 sneakPhone -> 全程保持悬空笔电 -> 无缝返回 work1
+          let tw = 800000;
+          wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: '', actionSerial: 0 });
+          tw += 1450; wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: '', actionSerial: 0 });
+          assert.equal(wfView.activeClipInfo()?.action, 'work1', '先稳态进入 work1 循环');
+          assert.equal(wfHarness.stepWorkFidget(tw, false), '', '首次进入持续工作只排程不立即触发');
+          const scheduledAt = wfHarness.getNextAt();
+          assert.ok(scheduledAt >= tw + 45000 && scheduledAt <= tw + 90000, `workFidgetNextAt 落在 45~90s 区间内（实得 ${scheduledAt - tw}ms）`);
+          assert.equal(wfHarness.stepWorkFidget(scheduledAt - 1000, false), '', '未到 45~90s 排程点前不触发');
+          assert.equal(wfHarness.stepWorkFidget(scheduledAt, false), 'sneakPhone', '到期触发首个 Rule 1 摸鱼彩蛋 sneakPhone');
+          assert.equal(wfCtl.action, 'sneakPhone');
+          assert.equal(wfHarness.getNextAt(), 0, '触发后清零下次计时，待回到稳态工作再重新计时');
+
+          tw = scheduledAt;
+          wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: wfCtl.action, actionSerial: wfCtl.serial });
+          assert.equal(wfView.activeClipInfo()?.action, 'tr:work1->sneakPhone', '切入 work1->sneakPhone 直达过渡桥而非 workOut');
+          assert.equal(wfView.activeClipInfo()?.directTransition, true);
+          assert.equal(wfView.activeClipInfo()?.keepsWorkLaptop, true);
+          assert.equal(wfView.isWorkLaptopActive(), true, '直达过渡桥期间保持悬空笔电激活');
+          tw += 1250; wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: wfCtl.action, actionSerial: wfCtl.serial });
+          assert.equal(wfView.activeClipInfo()?.action, 'sneakPhone', '直达过渡结束后无缝接入 sneakPhone 峰值收尾');
+          assert.equal(wfView.activeClipInfo()?.seekStartMs, 1400, '从 sneakPhone 峰值 stillMs 起播收尾');
+          assert.equal(wfView.isWorkLaptopActive(), true, 'sneakPhone 收尾期间全程保留悬空笔电叠图');
+          assert.equal(wfView.activeClipInfo()?.workLaptopOverlay, true);
+          tw += 1700; wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: wfCtl.action, actionSerial: wfCtl.serial });
+          assert.equal(wfView.activeClipInfo()?.exited, true, 'sneakPhone 收尾自然播完');
+          wfCtl.action = null; wfCtl.at = 0;
+          tw += 16; wfView.step(tw, { state: 'work', phase: 'tool', tasks: 1, action: '', actionSerial: wfCtl.serial });
+          assert.equal(wfView.activeClipInfo()?.action, 'work1', '摸鱼结束后不走 workIn 直接无缝切回 work1');
+          assert.equal(wfView.isWorkLaptopActive(), false, '回到自带笔电的 work1 后自动撤销独立笔电叠图');
+
+          // 3) 下一轮稳态工作按轮询切换 armsCrossedPeek（不连播同一彩蛋）
+          assert.equal(wfHarness.stepWorkFidget(tw, false), '');
+          const nextScheduled = wfHarness.getNextAt();
+          assert.equal(wfHarness.stepWorkFidget(nextScheduled, false), 'armsCrossedPeek', '第二轮稳态工作轮换触发 armsCrossedPeek');
+          wfCtl.action = null; wfCtl.at = 0;
+
+          // 4) 安全守卫：底边任务栏 / 顶边 / 关闭 fidget / 悬停 / 键鼠忙碌 / 跪地锁定 / 有提问均禁止并重置计时；左右贴边工作态放行
+          wfHarness.stepWorkFidget(tw + 100, false);
+          assert.ok(wfHarness.getNextAt() > 0);
+          wfState.view.mini = { edge: 'bottom' };
+          assert.equal(wfHarness.stepWorkFidget(tw + 999999, false), '', '贴底边任务栏不触发全身摸鱼彩蛋');
+          assert.equal(wfHarness.getNextAt(), 0, '底边模式静默重置计时');
+          wfState.view.mini = { edge: 'right' }; wfState.sideWork = true;
+          assert.equal(wfHarness.stepWorkFidget(tw + 200, false), '', '贴右边完整工作态允许排程摸鱼彩蛋');
+          assert.ok(wfHarness.getNextAt() > 0);
+          wfState.hovering = true;
+          assert.equal(wfHarness.stepWorkFidget(tw + 999999, false), '', '鼠标悬停时静默重置不打扰用户');
+          assert.equal(wfHarness.getNextAt(), 0);
+          wfState.hovering = false; wfState.view.mini = null; wfState.sideWork = false;
+          wfHarness.stepWorkFidget(tw + 300, false);
+          assert.equal(wfHarness.stepWorkFidget(tw + 999999, true), '', '用户正在打字/键鼠互动时静默重置不抢戏');
+          assert.equal(wfHarness.getNextAt(), 0);
+          wfState.view.fidget = false;
+          assert.equal(wfHarness.stepWorkFidget(tw + 400, false), '', '用户关闭随机小动作时永不排程');
+          assert.equal(wfHarness.getNextAt(), 0);
+        }
+      }
+    }
+
+    // 5) reducedMotion: zero body transform, frozen pose visible
+    ctrl.step(6000, { state: 'idle', action: 'celebrate', actionSerial: 6, reducedMotion: true });
+    assert.equal(m.vals[m.idx('ParamActPose')], 8);
+    assert.equal(ctrl.actTx, 0);
+    assert.equal(ctrl.actTy, 0);
+    assert.equal(ctrl.actRad, 0);
+    assert.equal(ctrl.actSx, 1);
+    assert.equal(ctrl.actSy, 1);
+
+    // 6) legacy model without ParamActPose: completely unaffected (hasNativeActions=false, zero transform)
+    const legacy = makeModel(false);
+    const lctrl = new L2D.Live2dController(legacy, { FileReferences: {} }, { scale: 1, eyeBlink: false }, { expressions: {}, motions: {} });
+    assert.equal(lctrl.hasNativeActions(), false);
+    lctrl.step(1000, { state: 'idle', action: 'startle', actionSerial: 1 });
+    lctrl.step(1170, { state: 'idle', action: 'startle', actionSerial: 1 });
+    assert.equal(lctrl.actTy, 0, '无 ParamActPose 的旧模型不叠加全身位移动画');
   });
 
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 临时目录删不掉不影响结果 */ }

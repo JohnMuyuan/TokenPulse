@@ -11,8 +11,8 @@ import { maybeWeeklySummary } from "../core/weekly-summary";
 import { destroyTrayPanel, hideTrayPanel, pushTrayPanel, resizeTrayPanel, setupTrayPanel, toggleTrayPanel, trayPanelData, type TrayPanelAgent } from "./tray-panel";
 import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
 import { importPetSound, listPetSounds, petSoundData, removePetSound } from "../core/pet-sound-file";
-import { accountKey, normalizeDeskPet } from "../core/desk-pet-model";
-import { importLive2dCore, importPetPack, listPetPacks, live2dCoreStatus, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetPack } from "../core/pet-pack";
+import { accountKey, normalizeDeskPet, parseGrip } from "../core/desk-pet-model";
+import { importLive2dCore, importPetPack, listPetPacks, live2dCoreStatus, petLive2dClip, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetPack } from "../core/pet-pack";
 import { deskPackData, importDeskPack, listDeskPacks, removeDeskPack } from "../core/desk-pack";
 import fsSync from "fs";
 import fs from "fs/promises";
@@ -1593,7 +1593,7 @@ if (!app.requestSingleInstanceLock()) {
     // 桌宠（0.3.61）：宠物窗口、点开的卡片、「桌宠」设置页
     ipcMain.handle("desk-pet:ready", () => deskPetReady());
     ipcMain.on("desk-pet:hit", (_event, on: unknown) => deskPetHit(on === true));
-    ipcMain.on("desk-pet:drag", (_event, phase: unknown) => { if (phase === "start" || phase === "end") deskPetDrag(phase); });
+    ipcMain.on("desk-pet:drag", (_event, phase: unknown, grip: unknown) => { if (phase === "start" || phase === "end") deskPetDrag(phase, parseGrip(grip)); });
     ipcMain.on("desk-pet:click", () => deskPetClick());
     ipcMain.on("desk-pet:menu", () => deskPetMenu());
     ipcMain.handle("desk-pet:bubble-data", () => deskPetBubbleData());
@@ -1622,6 +1622,7 @@ if (!app.requestSingleInstanceLock()) {
       catch (error) { return { ok: false as const, error: importError(error) }; }
     });
     ipcMain.handle("desk-pet:live2d-data", (_event, id: unknown) => petLive2dData(id));
+    ipcMain.handle("desk-pet:live2d-clip", (_event, id: unknown, relPath: unknown) => petLive2dClip(id, relPath));
     ipcMain.handle("desk-pet:live2d-core-status", () => live2dCoreStatus());
     ipcMain.handle("desk-pet:live2d-core-script", (_event, id?: unknown) => petLive2dCoreScript(id));
     ipcMain.handle("desk-pet:import-live2d-core", async () => {

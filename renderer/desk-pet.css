@@ -31,7 +31,9 @@ body.dp-body { position: relative; }
 .dp-stage img { object-fit: contain; object-position: 50% 100%; image-rendering: auto; -webkit-user-drag: none; pointer-events: none; }
 /* 主题包宠物：SVG 在它的 Shadow DOM 里，按主题坐标摆，可能比舞台大（头顶的特效）；鼠标事件同样交给外面的 stage */
 .dp-stage .dp-svg { position: relative; overflow: visible; pointer-events: none; transform-origin: 50% 86%; }
-.dp-stage #dp-canvas, .dp-stage #dp-img, .dp-stage .dp-live2d { transform-origin: 50% 86%; }
+.dp-stage #dp-canvas, .dp-stage #dp-img, .dp-stage #dp-anim, .dp-stage .dp-live2d { transform-origin: 50% 86%; }
+/* 动作图逐帧播放画布（pet-frames.js）：和 <img> 一样平滑缩放、不拦截鼠标 */
+.dp-stage #dp-anim { image-rendering: auto; pointer-events: none; }
 .dp-stage .dp-live2d { image-rendering: auto; pointer-events: none; }
 .dp-stage .dp-live2d.is-offscreen { position: absolute; left: 0; top: 0; opacity: 0; pointer-events: none; }
 /* 高清平滑极简键鼠互动桌面叠加层：平滑抗锯齿渲染，不拦截点击（点击仍落到 stage 上） */
@@ -49,11 +51,6 @@ body.mini.dragging .dp-stage { transition: none; animation: none; }
 body.mini[data-edge="right"] .dp-hint { left: auto; right: 4px; transform: translateY(4px); }
 body.mini[data-edge="left"] .dp-hint { left: 4px; transform: translateY(4px); }
 body.mini.hover[data-edge="right"] .dp-hint, body.mini.hover[data-edge="left"] .dp-hint { transform: none; }
-/* 标签在舞台里，跟着翻 / 倒过来：放到露出来的那头，字再翻回来 */
-body.mini .dp-badge { right: auto; left: -4px; }
-body.mini[data-edge="left"] .dp-badge { transform: scaleX(-1); }
-body.mini[data-edge="top"] .dp-badge, body.mini[data-edge="bottom"] .dp-badge { left: auto; right: -4px; bottom: auto; top: 2px; }
-body.mini[data-edge="top"] .dp-badge { transform: rotate(180deg); }
 
 .dp-hint {
   position: absolute; left: 50%; bottom: 120px; max-width: calc(100% - 8px); box-sizing: border-box;
@@ -65,49 +62,74 @@ body.mini[data-edge="top"] .dp-badge { transform: rotate(180deg); }
 body.hover .dp-hint { opacity: 1; transform: translate(-50%, 0); }
 body.dragging .dp-hint, body.talking .dp-hint { opacity: 0; }
 
-/* 自定义宠物画不出额度：右下角一个小标签写剩余和任务数；开启键鼠互动桌面时挪到左上角清净区，不被鼠标/键盘与右上角 AI 徽标遮挡 */
+/* 自定义宠物画不出额度：默认居中浮在舞台正上方留白区，不遮挡五官、耳朵、头发与键鼠桌面；悬停提示或对话气泡打开时自动淡出避让 */
 .dp-badge {
-  position: absolute; right: -4px; bottom: 2px; padding: 0 6px; border: 1px solid var(--dp-line); border-radius: 999px;
-  background: var(--dp-surface); color: var(--dp-accent); font-size: 11px; font-weight: 650; line-height: 17px;
-  box-shadow: var(--dp-shadow); font-variant-numeric: tabular-nums; pointer-events: none; z-index: 4;
+  position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%);
+  max-width: calc(100vw - 8px); box-sizing: border-box; overflow: hidden; white-space: nowrap;
+  padding: 1px 7px; border: 1px solid var(--dp-line); border-radius: 999px;
+  background: var(--dp-surface); color: var(--dp-accent); font-size: 10.5px; font-weight: 650; line-height: 16px;
+  box-shadow: 0 2px 6px -2px #11182738; font-variant-numeric: tabular-nums;
+  transition: opacity .15s; pointer-events: none; z-index: 4;
 }
-body:not(.mini) .dp-stage[data-desk]:not([data-desk=""]):not([data-desk="hidden"]) .dp-badge {
-  top: 4px; left: -4px; right: auto; bottom: auto;
-}
+:root[data-theme="dark"] .dp-badge { box-shadow: 0 2px 8px -2px #000a; }
+body:not(.mini).hover:not(.dragging):not(.talking) .dp-badge,
+body:not(.mini).talking .dp-badge { opacity: 0; }
 .dp-badge.tight { color: var(--dp-warn); }
 .dp-badge.empty { color: var(--dp-danger); }
 .dp-badge.multi {
-  display: inline-flex; align-items: center; gap: 5px; padding: 3px 6px; border-radius: 8px;
-  color: var(--dp-text); line-height: 12px;
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px;
+  color: var(--dp-text); line-height: 15px;
 }
-.dp-pool-list { display: grid; gap: 2px; }
+.dp-pool-list { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .dp-pool-row {
-  display: grid; grid-template-columns: 34px 24px 26px; align-items: center; gap: 4px;
+  display: inline-flex; align-items: center; gap: 3px; min-width: 0;
   font-size: 9.5px; font-weight: 700; color: var(--dp-accent);
 }
+.dp-pool-row + .dp-pool-row { padding-left: 5px; border-left: 1px solid var(--dp-line); }
 .dp-pool-row.tight { color: var(--dp-warn); }
 .dp-pool-row.empty { color: var(--dp-danger); }
-.dp-pool-name { overflow: hidden; color: var(--dp-muted); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.dp-pool-pct { text-align: right; font-variant-numeric: tabular-nums; }
+.dp-pool-name { max-width: 44px; overflow: hidden; color: var(--dp-muted); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.dp-pool-pct { flex: none; text-align: right; font-variant-numeric: tabular-nums; }
 .dp-pool-tasks {
-  padding-left: 5px; border-left: 1px solid var(--dp-line); color: var(--dp-muted);
-  font-size: 10px; font-weight: 650; line-height: 14px; font-variant-numeric: tabular-nums;
+  flex: none; padding-left: 5px; border-left: 1px solid var(--dp-line); color: var(--dp-muted);
+  font-size: 9.5px; font-weight: 650; line-height: 13px; font-variant-numeric: tabular-nums;
 }
 .dp-bar {
-  appearance: none; display: block; width: 24px; height: 4px; border: 0 solid; border-radius: 999px;
+  appearance: none; flex: none; display: block; width: 18px; height: 4px; border: 0 solid; border-radius: 999px;
   background: var(--dp-bar-track); overflow: clip;
   --progress-bar-fill: var(--dp-accent);
   --dp-bar-transition: inline-size .2s;
 }
+.dp-badge.multi.has-tasks .dp-bar { width: 14px; }
 .dp-pool-row.tight .dp-bar { --progress-bar-fill: var(--dp-warn); }
 .dp-pool-row.empty .dp-bar { --progress-bar-fill: var(--dp-danger); }
 .dp-bar::-webkit-progress-bar { background: transparent; }
 .dp-bar::-webkit-progress-value { background: var(--progress-bar-fill); border-radius: 999px; transition: var(--dp-bar-transition); }
 .dp-bar::-moz-progress-bar { background: var(--progress-bar-fill); border-radius: 999px; transition: var(--dp-bar-transition); }
+/* 紧凑缩放（1x 等 <=1.25x）：给状态胶囊与脚底留出干净的上下呼吸空间，不贴边裁切也不擦碰发顶 */
+body[data-compact="1"]:not(.mini) .dp-stage { bottom: 1px; }
+body[data-compact="1"]:not(.mini) .dp-badge {
+  bottom: calc(100% + 5px); padding: 0 6px; font-size: 9.5px; line-height: 15px;
+}
+body[data-compact="1"]:not(.mini) .dp-badge.multi { padding: 1px 6px; gap: 4px; line-height: 14px; }
+body[data-compact="1"]:not(.mini) .dp-pool-row { font-size: 9px; }
+body[data-compact="1"]:not(.mini) .dp-pool-tasks { font-size: 9px; }
+
+/* 极简贴边模式：状态胶囊独立挂在 body 下保持 0° 水平，由 desk-pet.js 贴在宠物一侧并严格夹在窗口边界内，不倾斜、不裁角、不压五官 */
+body.mini .dp-badge {
+  left: 4px; right: auto; top: 4px; bottom: auto;
+  max-width: calc(100vw - 8px); transform: none;
+  transition: opacity .15s, left .28s cubic-bezier(.3, 1.4, .6, 1), top .28s cubic-bezier(.3, 1.4, .6, 1);
+}
+body.mini.dragging .dp-badge { transition: none; }
+body.mini .dp-badge.multi { padding: 2px 6px; border-radius: 8px; gap: 4px; line-height: 12px; }
+body.mini .dp-pool-list { display: grid; gap: 1px; }
+body.mini .dp-pool-row { display: grid; grid-template-columns: 32px 24px; gap: 2px; font-size: 9px; }
+body.mini .dp-pool-row + .dp-pool-row { padding-left: 0; border-left: 0; }
 body.mini .dp-badge.multi .dp-bar { display: none; }
-body.mini .dp-pool-row { grid-template-columns: 34px 26px; gap: 3px; }
+body.mini .dp-pool-tasks { padding-left: 4px; font-size: 9px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .dp-hint, body.mini .dp-stage { transition: none; animation: none; }
+  .dp-hint, .dp-badge, body.mini .dp-badge, body.mini .dp-stage, body.mini[data-edge="top"] .dp-stage { transition: none; animation: none; }
   .dp-bar { --dp-bar-transition: none; }
 }

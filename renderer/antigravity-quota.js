@@ -141,6 +141,15 @@
     if (!quota?.running) out.push(last(acc)?.at ? 'Antigravity 现在没有开着，下面是最后一次查到的额度。打开 Antigravity 后会自动更新。' : '打开 Antigravity 后才能查到额度：额度仅读取本机运行中的 Antigravity。');
     else if (last(acc) && !last(acc).ok) out.push([last(acc).error || '查询失败', '下面是之前查到的额度。']);
     else if (last(acc)?.ok && stale(acc)) out.push('超过 15 分钟没有查到新的额度，数字可能已经变了。');
+    if (acc?.shareMode === 'solo') {
+      const soloOff = (insight(acc)?.groups || []).reduce(
+        (max, g) => Math.max(max, g.five?.shared?.soloObservedOffPoints || 0, g.week?.shared?.soloObservedOffPoints || 0),
+        0,
+      );
+      if (soloOff >= 15) {
+        out.push(`检测到近 30 天有约 +${soloOff.toFixed(1)}% 额度在本机无请求时段上涨；当前为「仅本机独享」不会扣除外部涨幅，如有他端或家庭组共用建议切换为「自动防偏移」。`);
+      }
+    }
     return out;
   }
   const refresh = async targetId => {
@@ -482,7 +491,7 @@
       metric('5 小时整窗折算', fiveCap?.fullTokens ? amount(fiveCap.fullTokens) : '—', {
         unit: fiveCap?.fullTokens ? 'Tokens' : '',
         sub: fiveCap?.fullCostUsd != null
-          ? `${money(fiveCap.fullCostUsd)} · 约剩 ${tokens(fiveCap.remainingTokens || 0)}`
+          ? `${money(fiveCap.fullCostUsd)} · 约剩 ${tokens(fiveCap.remainingTokens || 0)}${fiveCap.basisModel ? ` · 按 ${fiveCap.basisModel} 折算` : ''}`
           : !done && group.used > 0 && group.used < 2
             ? '已用不到 2%，暂不折算整窗容量'
             : fiveShared && fiveShared.externalUsedPct >= 0.5 && !(fiveLocal?.tokens > 0)
@@ -493,7 +502,7 @@
       metric('周额度整窗折算', weekCap?.fullTokens ? amount(weekCap.fullTokens) : '—', {
         unit: weekCap?.fullTokens ? 'Tokens' : '',
         sub: weekCap?.fullCostUsd != null
-          ? `${money(weekCap.fullCostUsd)} · 约剩 ${tokens(weekCap.remainingTokens || 0)}`
+          ? `${money(weekCap.fullCostUsd)} · 约剩 ${tokens(weekCap.remainingTokens || 0)}${weekCap.basisModel ? ` · 按 ${weekCap.basisModel} 折算` : ''}`
           : week && !ended(week) && week.used > 0 && week.used < 2
             ? '已用不到 2%，暂不折算整窗容量'
             : weekShared && weekShared.externalUsedPct >= 0.5 && !(weekLocal?.tokens > 0)
@@ -1103,6 +1112,7 @@
                 el('span', { class: 'num', text: ` ${money(cap.fullCostUsd)}` }),
                 cap.remainingTokens != null ? el('span', { text: ' · 当前窗口约剩' }) : null,
                 cap.remainingTokens != null ? el('span', { class: 'num', text: ` ${tokens(cap.remainingTokens)} Tokens` }) : null,
+                cap.basisModel ? el('span', { text: ` · 以 ${cap.basisModel} 折算` }) : null,
               ]
             : [el('span', { text: '当前还没有足够的额度变化与本机请求对照，先显示各模型按标价的相对比例。' })]),
         ]), { '--agy-color': COLORS[idx % COLORS.length] });

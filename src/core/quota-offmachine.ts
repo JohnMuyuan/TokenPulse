@@ -268,14 +268,60 @@ export function cleanCapacity(kind: AccountKind, samples: QuotaSample[], rows: R
     measured.push({ at: final.at, point, weight: clean.points, plan: clean.plan, priced: clean.priced });
   }
   const recent = active ? recentQuotaWindows(measured.filter(item => item.plan === active?.plan), window, now) : [];
-  const current = active && recent.length ? {
-    tokens: quotaCapacityEstimate(recent.map(item => ({ value: item.point.capacityTokens, weight: item.weight })), window),
-    costUsd: quotaCapacityEstimate(recent.map(item => ({ value: item.priced ? item.point.capacityCostUsd : 0, weight: item.weight })), window),
-    confidence: recent.at(-1)!.point.current ? recent.at(-1)!.point.confidence : "low" as const,
-    offPoints: active.offPoints,
-    suspectedPoints: active.suspectedPoints,
-    basis: recent.length > 1 || !recent[0].point.current ? "recent" as const : "current" as const,
-  } : undefined;
+  let current: {
+    tokens: number;
+    costUsd: number;
+    confidence: ReturnType<typeof confidenceOf>;
+    offPoints: number;
+    suspectedPoints: number;
+    basis: "recent" | "current";
+  } | undefined;
+  if (active && recent.length) {
+    const rawTokens = quotaCapacityEstimate(recent.map(item => ({ value: item.point.capacityTokens, weight: item.weight })), window);
+    const costUsd = quotaCapacityEstimate(recent.map(item => ({ value: item.priced ? item.point.capacityCostUsd : 0, weight: item.weight })), window);
+    let tokens = rawTokens;
+    // 美元底池已稳态时，用近 14/30 天同套餐干净窗口的稳态单价（$/Token）反推 Token 容量，
+    // 避免单次会话缓存命中率骤降造成 Claude / ChatGPT / Grok 的 Token 容量出现 2–6 倍跳动。
+    if (costUsd > 0 && recent.every(item => item.priced)) {
+      const samePlanPriced = measured.filter(
+        item =>
+          item.plan === active?.plan &&
+          item.priced &&
+          item.point.tokens > 0 &&
+          item.point.costUsd > 0 &&
+          item.point.capacityCostUsd >= costUsd * 0.4 &&
+          item.point.capacityCostUsd <= costUsd * 2.5,
+      );
+      const dayMs = 86400000;
+      const within14 = samePlanPriced.filter(item => item.at >= now - 14 * dayMs);
+      const within30 = samePlanPriced.filter(item => item.at >= now - 30 * dayMs);
+      const ratePool =
+        window === "five"
+          ? (within14.length >= 2 ? within14 : within30.length >= 2 ? within30 : samePlanPriced)
+          : (within30.length >= 2 ? within30 : samePlanPriced);
+      if (ratePool.length >= 2) {
+        const ratePairs = ratePool.map(item => [item.point.costUsd / item.point.tokens, Math.min(item.weight, 20)] as [number, number]);
+        const medRate = weightedMedian(ratePairs);
+        if (medRate > 0) {
+          const inlierRates = ratePairs.filter(([r]) => r >= medRate * 0.45 && r <= medRate * 2.2);
+          const useRates = inlierRates.length ? inlierRates : ratePairs;
+          const sumW = useRates.reduce((s, [, w]) => s + w, 0);
+          const steadyRate = sumW > 0 ? useRates.reduce((s, [r, w]) => s + r * w, 0) / sumW : medRate;
+          if (steadyRate > 0) {
+            tokens = costUsd / steadyRate;
+          }
+        }
+      }
+    }
+    current = {
+      tokens,
+      costUsd,
+      confidence: recent.at(-1)!.point.current ? recent.at(-1)!.point.confidence : "low" as const,
+      offPoints: active.offPoints,
+      suspectedPoints: active.suspectedPoints,
+      basis: recent.length > 1 || !recent[0].point.current ? "recent" as const : "current" as const,
+    };
+  }
   return { history, current };
 }
 

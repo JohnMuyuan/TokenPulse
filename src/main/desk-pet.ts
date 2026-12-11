@@ -25,7 +25,7 @@ import { invalidateAntigravitySwarmCache, noteAntigravityFileChanged } from "../
 import { listPetSounds } from "../core/pet-sound-file";
 import { accountIdOf } from "../core/accounts";
 import { authFile, claudeProfileFile, readCliAccounts } from "../core/credentials";
-import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
+import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, gripOffset, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetGrip, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
 import { deskPackData, listDeskPacks } from "../core/desk-pack";
 import { live2dCoreStatus, petPackImages } from "../core/pet-pack";
 import { DeskPetInputMonitor, type DeskPetInputEvent } from "./desk-pet-input";
@@ -98,12 +98,13 @@ let scanTimer: NodeJS.Timeout | null = null, cursorTimer: NodeJS.Timeout | null 
 let listening = false, interactive = false, bubbleShown = false, bubbleReady = false, bubbleWantOpen = false, menuOpen = false;
 /** 盯着会话目录的 watcher；soonTimer 是文件变了以后那次扫描；scanGen 每次 stopTimers 加一，旧的扫描循环看到就不再排下一次。 */
 let watchers: fs.FSWatcher[] = [], soonTimer: NodeJS.Timeout | null = null, scanGen = 0;
-let lastView = "", lastCursor = "", lastQuota: { id: string; quota: number; mood: PetMood } | null = null, lastKind = "", lastDeskStyle = "";
+let lastView = "", lastCursor = "", lastQuota: { id: string; quota: number; mood: PetMood } | null = null, lastKind = "", lastDeskStyle = "", lastMode: "idle" | "work" | "sleep" | "" = "";
 /** 最近一次有任务的是哪家（任务做完十分钟后不在 activity 里了，靠它记住「最近用的」）。 */
 let lastUsedKind: PetAccountKind | null = null;
 let bubbleBox = { width: 236, height: 120 }, bubbleView: BubbleView = "quota", bubbleOpened = 0, bubbleHiddenAt = 0;
 let bubblePlace: BubblePlace | null = null;
-let drag: { dx: number; dy: number; size: { width: number; height: number }; at: { x: number; y: number; width: number; height: number }; trail: DragSample[] } | null = null;
+// to / t0：拎着的地方在开头一小段时间里从按下的位置挪到 grip（被拎起来的后领）
+let drag: { dx: number; dy: number; to: { dx: number; dy: number } | null; t0: number; size: { width: number; height: number }; at: { x: number; y: number; width: number; height: number }; trail: DragSample[] } | null = null;
 /** 上次发给宠物窗口的「电脑多久没人动」（秒）。 */
 let lastIdle = -1;
 /** 独立的键鼠与置顶守卫监听（Windows 上开启键鼠桌面或置顶时共用单个轻量原生子进程）。 */
@@ -129,6 +130,10 @@ function handleInputEvent(event: DeskPetInputEvent) {
   if (event.type === "password") autoPasswordActive = event.active;
   if (event.type === "key" || (event.type === "mouse" && (event.left || event.right)) || event.type === "mousedelta") {
     lastRawInputAt = Date.now();
+    if (!OFFSCREEN() && pet && !pet.isDestroyed() && lastMode === "sleep") {
+      if (lastIdle !== 0) { lastIdle = 0; pet.webContents.send("desk-pet-idle", 0); }
+      pushDeskPet(true);
+    }
   }
   if (!pet || pet.isDestroyed() || !options) return;
   const prefs = options.prefs();
@@ -217,7 +222,7 @@ export function setupDeskPet(next: Options) {
 function workAreaFor(anchor: { x: number; y: number } | null) {
   return (anchor ? screen.getDisplayNearestPoint(anchor) : screen.getPrimaryDisplay()).workArea;
 }
-function spriteSize() { const scale = options?.prefs().deskPetScale ?? 2; return { width: GRID.width * scale, height: GRID.height * scale }; }
+function spriteSize() { const scale = options?.prefs().deskPetScale ?? 2; return { width: Math.round(GRID.width * scale), height: Math.round(GRID.height * scale) }; }
 
 function placePet() {
   if (!options || !pet || pet.isDestroyed()) return;
@@ -379,11 +384,20 @@ function startTimers() {
     if (!pet || pet.isDestroyed() || !pet.isVisible() || drag) return;
     const now = Date.now();
     if (!lastInside && now - movedAt > 400 && ++tick % 3) return;
-    // 睡眠序列要知道电脑多久没人动（键盘鼠标都算）；一秒看一次，变了才发。测试时（屏幕外）由测试自己发
-    if (!OFFSCREEN() && now - idleAt >= 1000) { idleAt = now; const idle = effectiveIdleSeconds(now); if (idle !== lastIdle) { lastIdle = idle; pet.webContents.send("desk-pet-idle", idle); } }
     const point = screen.getCursorScreenPoint(), bounds = pet.getBounds(), sprite = spriteSize();
+    const hadCursor = Number.isFinite(lastScreenCursor.x) && Number.isFinite(lastScreenCursor.y);
     const cursorMoved = point.x !== lastScreenCursor.x || point.y !== lastScreenCursor.y;
     if (cursorMoved) lastScreenCursor = { x: point.x, y: point.y, at: now };
+    // 睡眠序列要知道电脑多久没人动（键盘鼠标都算）；一秒看一次，变了才发。测试时（屏幕外）由测试自己发。
+    // 若当前处于 sleep 且用户刚动回来（idle 归零或回落），立刻 pushDeskPet(true) 让 view.mode 离睡，避免醒后等待 scanTimer 期间闪回睡觉。
+    const wakeCheck = lastMode === "sleep" && hadCursor && cursorMoved;
+    if (!OFFSCREEN() && (now - idleAt >= 1000 || wakeCheck)) {
+      if (now - idleAt >= 1000) idleAt = now;
+      const idle = effectiveIdleSeconds(now);
+      const prevIdle = lastIdle;
+      if (idle !== lastIdle) { lastIdle = idle; pet.webContents.send("desk-pet-idle", idle); }
+      if (lastMode === "sleep" && (idle === 0 || (prevIdle >= 0 && idle < prevIdle))) pushDeskPet(true);
+    }
     const rel: { x: number; y: number; cx?: number; cy?: number; mx?: number; my?: number } = { x: Math.round(point.x - (bounds.x + bounds.width / 2)), y: Math.round(point.y - (bounds.y + bounds.height - sprite.height * 0.55)) };
     // 键鼠互动桌面开着时，把光标在当前屏幕上的归一化坐标（0~1，右移增大）顺路带给宠物窗口，驱动小鼠标同向移动
     const prefsNow = options?.prefs();
@@ -420,7 +434,7 @@ function stopTimers() {
   lastScreenCursor = { x: Number.NaN, y: Number.NaN, at: 0 };
   virtualMouse = { mx: 0.5, my: 0.5 };
   lastRawInputAt = 0;
-  drag = null; lastIdle = -1;
+  drag = null; lastIdle = -1; lastMode = "";
 }
 
 function idleSeconds() { try { return powerMonitor.getSystemIdleTime(); } catch { return 0; } }
@@ -503,6 +517,7 @@ export function pushDeskPet(force = false) {
     pet.webContents.send("desk-pet-desk-pack", DESK_PACK_ID.test(view.deskStyle) ? deskPackData(view.deskStyle) : null);
   }
   const json = JSON.stringify(view);
+  lastMode = view.mode;
   if (!force && json === lastView) return;
   lastView = json;
   pet.webContents.send("desk-pet-state", view);
@@ -519,6 +534,7 @@ export function deskPetReady() {
   const view = deskPetView();
   lastKind = view?.pet ?? "";
   lastDeskStyle = view?.deskStyle ?? "";
+  lastMode = view?.mode ?? "";
   if (view) lastView = JSON.stringify(view);
   return {
     view,
@@ -539,7 +555,9 @@ export function deskPetHit(on: boolean) {
   pet.setIgnoreMouseEvents(!on);
 }
 
-export function deskPetDrag(phase: "start" | "end") {
+const GRIP_MS = 180;
+
+export function deskPetDrag(phase: "start" | "end", grip: PetGrip | null = null) {
   if (!pet || pet.isDestroyed() || !options) return;
   if (phase === "start") {
     if (drag) return;
@@ -557,13 +575,21 @@ export function deskPetDrag(phase: "start" | "end") {
       if (prefs.deskPetEdge === "left" || prefs.deskPetEdge === "right") dx = Math.round(size.width / 2);
       else dy = size.height - Math.round(spriteSize().height * 0.4);
     }
-    drag = { dx, dy, size, at: { x: bounds.x, y: bounds.y, ...size }, trail: [{ x: bounds.x, y: bounds.y, t: Date.now() }] };
+    const to = grip ? gripOffset(size, spriteSize(), grip) : null;
+    drag = { dx, dy, to, t0: Date.now(), size, at: { x: bounds.x, y: bounds.y, ...size }, trail: [{ x: bounds.x, y: bounds.y, t: Date.now() }] };
     syncTopmostHelper(false);
     pet.setIgnoreMouseEvents(false); interactive = true;
     dragTimer = setInterval(() => {
       if (!pet || pet.isDestroyed() || !drag) return;
       const point = screen.getCursorScreenPoint();
-      const x = point.x - drag.dx, y = point.y - drag.dy;
+      let { dx, dy } = drag;
+      if (drag.to) {
+        const k = Math.min(1, (Date.now() - drag.t0) / GRIP_MS), e = 1 - (1 - k) ** 3;
+        dx = Math.round(drag.dx + (drag.to.dx - drag.dx) * e);
+        dy = Math.round(drag.dy + (drag.to.dy - drag.dy) * e);
+        if (k >= 1) { drag.dx = drag.to.dx; drag.dy = drag.to.dy; drag.to = null; }
+      }
+      const x = point.x - dx, y = point.y - dy;
       if (x === drag.at.x && y === drag.at.y) return;
       drag.at = { x, y, ...drag.size };
       drag.trail.push({ x, y, t: Date.now() });
@@ -602,7 +628,7 @@ function settle(at: { x: number; y: number; width: number; height: number }, toE
   options.savePos(anchorOf(at));
   const edge = toEdge ?? (OFFSCREEN() ? null : edgeReached(at, spriteSize(), work));
   if (edge) options.saveMini(true, edge);
-  sendEvent({ type: "landed" });
+  else sendEvent({ type: "landed" });
   placePet();
   syncInputMonitor();
   keepOnTop(false);
@@ -632,7 +658,7 @@ export function setDeskPetMini(on: boolean, edge?: PetEdge) {
   const at = prefs.deskPetPos ?? anchorOf(from);
   const to = on ? miniBounds(at, size, work, side) : petBounds(leaveAnchor(side, at, work), size, work);
   if (!on) { o.saveMini(false); pushDeskPet(true); }
-  const done = () => { o.savePos(anchorOf(to)); if (on) o.saveMini(true, side); sendEvent({ type: "landed" }); placePet(); syncInputMonitor(); pushDeskPet(true); };
+  const done = () => { o.savePos(anchorOf(to)); if (on) o.saveMini(true, side); else sendEvent({ type: "landed" }); placePet(); syncInputMonitor(); pushDeskPet(true); };
   if (OFFSCREEN()) { done(); return; }
   sendEvent({ type: "fly" });
   const start = Date.now(), ms = 520, arc = side === "top" ? 0 : Math.round(size.height * 0.6);

@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light" class="dp-html">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src data:; style-src 'self' 'unsafe-inline'; script-src 'self' blob: 'wasm-unsafe-eval'; img-src 'self' data: blob:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src data:; style-src 'self' 'unsafe-inline'; script-src 'self' blob: 'wasm-unsafe-eval'; img-src 'self' data: blob:; media-src blob: data:;">
   <title>TokenPulse</title>
   <link rel="stylesheet" href="desk-pet.css">
   <script src="tray-panel-theme.js"></script>
@@ -12,6 +12,7 @@
 <div id="dp-stage" class="dp-stage">
   <canvas id="dp-canvas" aria-hidden="true"></canvas>
   <img id="dp-img" alt="" draggable="false" hidden>
+  <canvas id="dp-anim" aria-hidden="true" hidden></canvas>
   <div id="dp-svg" class="dp-svg" aria-hidden="true" hidden></div>
   <canvas id="dp-live2d" class="dp-live2d" aria-hidden="true" hidden></canvas>
   <canvas id="dp-desk" class="dp-desk" aria-hidden="true" hidden></canvas>
@@ -23,6 +24,7 @@
 <script src="pet-puppet.js"></script>
 <script src="pet-live2d.js"></script>
 <script src="pet-desk.js"></script>
+<script src="pet-frames.js"></script>
 <script src="pet-sound.js"></script>
 <script src="desk-pet.js"></script>
 </body>

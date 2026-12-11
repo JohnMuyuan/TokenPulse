@@ -155,7 +155,8 @@ contextBridge.exposeInMainWorld("tokenpulse", {
   deskPet: {
     ready: () => ipcRenderer.invoke("desk-pet:ready"),
     hit: (on: boolean) => ipcRenderer.send("desk-pet:hit", on === true),
-    drag: (phase: "start" | "end") => ipcRenderer.send("desk-pet:drag", phase),
+    /** grip：拖动开始时宠物想被拎着的地方（舞台里的比例坐标 0..1，可略超出），没有就按住哪里拎哪里。 */
+    drag: (phase: "start" | "end", grip?: { x: number; y: number } | null) => ipcRenderer.send("desk-pet:drag", phase, grip ?? null),
     click: () => ipcRenderer.send("desk-pet:click"),
     menu: () => ipcRenderer.send("desk-pet:menu"),
     onState: (handler: (view: unknown) => void) => { const listener = (_event: unknown, view: unknown) => handler(view); ipcRenderer.on("desk-pet-state", listener); return () => ipcRenderer.off("desk-pet-state", listener); },
@@ -176,6 +177,7 @@ contextBridge.exposeInMainWorld("tokenpulse", {
     importPack: () => (demo ? blocked() : ipcRenderer.invoke("desk-pet:import-pack")),
     removePack: (id: string) => (demo ? blocked() : ipcRenderer.invoke("desk-pet:remove-pack", id)),
     live2dData: (id: string) => ipcRenderer.invoke("desk-pet:live2d-data", id),
+    live2dClip: (id: string, relPath: string) => ipcRenderer.invoke("desk-pet:live2d-clip", id, relPath),
     live2dCoreStatus: () => ipcRenderer.invoke("desk-pet:live2d-core-status"),
     live2dCoreScript: (id?: string) => ipcRenderer.invoke("desk-pet:live2d-core-script", id),
     importLive2dCore: () => (demo ? blocked() : ipcRenderer.invoke("desk-pet:import-live2d-core")),

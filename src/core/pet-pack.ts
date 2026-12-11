@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { copyIntoData, dataFile, removeFromData, writeJson } from "./paths";
-import { copyLive2dFiles, findStandaloneModel3, importLive2dCore, live2dCoreStatus, live2dImportWarnings, LIVE2D_PACK_MAX, readLive2dCoreScript, readLive2dModel, readStoredLive2dBundle, readStoredLive2dPreview, removeLive2dCore, verifyStoredLive2d, type Live2dBundle, type Live2dConfig, type Live2dCoreStatus, type Live2dReadPlan } from "./pet-live2d";
+import { copyLive2dFiles, findStandaloneModel3, importLive2dCore, live2dCoreStatus, live2dImportWarnings, LIVE2D_PACK_MAX, readLive2dCoreScript, readLive2dModel, readStoredLive2dBundle, readStoredLive2dClip, readStoredLive2dPreview, removeLive2dCore, verifyStoredLive2d, type Live2dBundle, type Live2dConfig, type Live2dCoreStatus, type Live2dReadPlan } from "./pet-live2d";
 import { normalizeTheme, readThemeFolder, THEME_FILE, themeFiles, themeFileType, type PetTheme } from "./pet-theme";
 import { sanitizeSvg, SVG_FILE_MAX } from "./svg-sanitize";
 
@@ -80,9 +80,13 @@ export type PetDeskRig = {
 };
 export type PetDeskConfig = {
   hands?: PetDeskHandsMode;
+  /** 键鼠整体水平平移（288×224 逻辑坐标，正值向右）；用于把键盘中心对准角色躯干中线。 */
+  offsetX?: number;
   offsetY?: number;
   scale?: number;
   track?: number;
+  /** 鼠标放在画面哪一侧（默认 right）。left：画面左侧、画面左手握——面朝观众的角色用自己的右手用鼠标。 */
+  mouseSide?: "left" | "right";
   pawColor?: string;
   eyeBox?: PetDeskEyeBox;
   rig?: PetDeskRig;
@@ -98,6 +102,7 @@ const clampNum = (v: number, lo: number, hi: number, digits: number) => {
 
 export const PET_FILE_MAX = 5 * 1024 * 1024;
 export const PET_PACK_MAX = 20 * 1024 * 1024;
+export const PET_MANIFEST_MAX = 1024 * 1024;
 export const PET_PACKS_MAX = 20;
 const MIME: Record<ImageType, string> = { png: "image/png", gif: "image/gif", webp: "image/webp", jpeg: "image/jpeg" };
 const ID = /^pet-[a-f0-9]{8}$/;
@@ -131,7 +136,7 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
   const manifest = path.join(dir, "pet.json");
   let stat: fs.Stats;
   try { stat = fs.lstatSync(manifest); } catch { throw new Error("这个文件夹里没有 pet.json"); }
-  if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("pet.json 不是普通文件，或者太大了");
+  if (!stat.isFile() || stat.size > PET_MANIFEST_MAX) throw new Error("pet.json 不是普通文件，或者太大了");
   let raw: Record<string, unknown>;
   // 手写的清单：记事本等编辑器存的 UTF-8 文件开头可能带 BOM（theme.json、desk.json 也是这样处理）
   try { raw = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, "")); } catch { throw new Error("pet.json 不是有效的 JSON"); }
@@ -175,6 +180,10 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
       }
       desk.hands = d.hands as PetDeskHandsMode;
     }
+    if (d.offsetX != null) {
+      const n = Number(d.offsetX);
+      if (Number.isFinite(n)) desk.offsetX = clampNum(n, -64, 64, 1);
+    }
     if (d.offsetY != null) {
       const n = Number(d.offsetY);
       if (Number.isFinite(n)) desk.offsetY = clampNum(n, -96, 24, 1);
@@ -186,6 +195,10 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
     if (d.track != null) {
       const n = Number(d.track);
       if (Number.isFinite(n)) desk.track = clampNum(n, 0, 1, 2);
+    }
+    if (d.mouseSide != null) {
+      if (d.mouseSide !== "left" && d.mouseSide !== "right") throw new Error("desk.mouseSide 只能是 left / right");
+      desk.mouseSide = d.mouseSide;
     }
     if (d.pawColor != null && d.pawColor !== "") {
       if (typeof d.pawColor !== "string" || d.pawColor.trim().length > 48 || !SAFE_COLOR.test(d.pawColor.trim())) {
@@ -281,7 +294,7 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
         throw new Error("pet.json 的 live2d.model 需要指向 .model3.json 文件");
       }
       live2dPlan = readLive2dModel(dir, l2dRaw.model, l2dRaw, { defaultMode, baseBytes: total });
-      if (live2dPlan.totalBytes > LIVE2D_PACK_MAX) throw new Error("整套 Live2D 模型超过 60 MB 上限");
+      if (live2dPlan.totalBytes > LIVE2D_PACK_MAX) throw new Error(`整套 Live2D 模型超过 ${Math.round(LIVE2D_PACK_MAX / (1024 * 1024))} MB 上限`);
       live2d = live2dPlan.config;
     }
   }
@@ -323,7 +336,7 @@ function storedKind(dir: string): Record<string, unknown> | null {
   const manifest = path.join(dir, "pet.json");
   let stat: fs.Stats;
   try { stat = fs.lstatSync(manifest); } catch { return null; }
-  if (!stat.isFile() || stat.size > 512 * 1024) return null;
+  if (!stat.isFile() || stat.size > PET_MANIFEST_MAX) return null;
   try {
     const raw = JSON.parse(fs.readFileSync(manifest, "utf8"));
     return raw && typeof raw === "object" && (raw.kind === "theme" || raw.kind === "live2d") ? raw : null;
@@ -399,7 +412,8 @@ export function importPetPack(dir: string): PetPack & { warning?: string } {
     writeJson(path.join(target, "pet.json"), {
       name: f.name,
       author: f.author,
-      ...(pureLive2d ? { kind: "live2d" as const } : { states }),
+      ...(pureLive2d ? { kind: "live2d" as const } : {}),
+      ...(!pureLive2d || Object.keys(states).length ? { states } : {}),
       ...(desk ? { desk } : {}),
       ...(f.live2dPlan ? { live2d: f.live2dPlan.config } : {}),
     });
@@ -437,7 +451,8 @@ export function listPetPacks(): PetPack[] {
       if (stored?.kind === "live2d") {
         const folder = readPetFolder(dir, { stored: true });
         if (!folder.live2d) continue;
-        packs.push({ id, name: folder.name, author: folder.author, states: {}, kind: "live2d", live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) });
+        const statesMap = Object.fromEntries(Object.entries(folder.files).map(([state, item]) => [state, path.basename(item!.file)]));
+        packs.push({ id, name: folder.name, author: folder.author, states: statesMap, kind: "live2d", live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) });
         continue;
       }
       const folder = readPetFolder(dir, { stored: true });
@@ -482,8 +497,13 @@ export function petPackImages(id: unknown): { id?: string; name: string; images:
     }
     const folder = readPetFolder(dir, { stored: true });
     if (stored?.kind === "live2d" && folder.live2d) {
+      const images: Partial<Record<PetState, string>> = {};
+      for (const [state, item] of Object.entries(folder.files) as [PetState, { file: string; type: ImageType }][]) {
+        images[state] = `data:${MIME[item.type]};base64,${fs.readFileSync(item.file).toString("base64")}`;
+      }
       const preview = readStoredLive2dPreview(dir, folder.live2d);
-      return { id, name: folder.name, kind: "live2d", images: preview ? { idle: preview } : {}, live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) };
+      if (!images.idle && preview) images.idle = preview;
+      return { id, name: folder.name, kind: "live2d", images, live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) };
     }
     const images: Partial<Record<PetState, string>> = {};
     for (const [state, item] of Object.entries(folder.files) as [PetState, { file: string; type: ImageType }][]) images[state] = `data:${MIME[item.type]};base64,${fs.readFileSync(item.file).toString("base64")}`;
@@ -514,6 +534,19 @@ export function petLive2dData(id: unknown): Live2dBundle | null {
     const folder = readPetFolder(dir, { stored: true });
     if (!folder.live2d) return null;
     return readStoredLive2dBundle(dir, folder.live2d);
+  } catch {
+    return null;
+  }
+}
+
+/** 按需读取已导入宠物的单个 Live2D 动作/过渡片段（用于 500+ 过渡包懒加载）。 */
+export function petLive2dClip(id: unknown, relPath: unknown): { path: string; mime: string; data: Uint8Array } | null {
+  if (typeof id !== "string" || !ID.test(id)) return null;
+  try {
+    const dir = path.join(petsDir(), id);
+    const folder = readPetFolder(dir, { stored: true });
+    if (!folder.live2d) return null;
+    return readStoredLive2dClip(dir, folder.live2d, relPath);
   } catch {
     return null;
   }

@@ -37,7 +37,7 @@ import { estimateCost, priceOf } from "../core/model-pricing";
 import { speedSeriesOf, type SpeedSeries } from "../core/pass-speed";
 import { dataFile, readJson, writeJson } from "../core/paths";
 import type { PetAccount, PetQuotaPool, PetQuotaWindow } from "../core/desk-pet-model";
-import { robustRecencyEstimate } from "../core/quota-monitor";
+import { robustRecencyEstimate, weightedMedian } from "../core/quota-monitor";
 import { pressureRule, readPressurePrefs, type PressurePrefs, type PressureRule } from "../core/quota-pressure";
 import { clearRequestLogCaches, queryRequests, type RequestRow } from "../core/request-log";
 
@@ -114,6 +114,8 @@ export type AgyWindowCapacity = {
   confidence: "medium" | "low" | "current" | "insufficient";
   points: number;
   intervals: number;
+  /** 稳态底池折算锚定的主力模型展示名（如 Gemini 4 Neon），切换其他模型或缓存波动时保持主口径稳定。 */
+  basisModel?: string;
 };
 
 export type AgyOffInterval = {
@@ -133,6 +135,8 @@ export type AgySharedBreakdown = {
   coUsedPoints: number;
   localRatePerHour: number | null;
   externalRatePerHour: number | null;
+  /** 仅本机独享模式下，近 30 天仍观测到明显的本机无请求外部额度涨幅（用于界面提示切换自动防偏移）。 */
+  soloObservedOffPoints?: number;
 };
 
 export type AgyWindowInsight = {
@@ -992,6 +996,7 @@ type LocalIntervalSample = {
   tokens: number;
   costUsd: number;
   effectiveCostUsd: number;
+  costByModel: Record<string, number>;
 };
 
 type UncertainIntervalSample = {
@@ -1002,8 +1007,66 @@ type UncertainIntervalSample = {
   tokens: number;
   costUsd: number;
   effectiveCostUsd: number;
+  costByModel: Record<string, number>;
   kind: "gap" | "near";
 };
+
+function accumulateCostByModel(target: Record<string, number>, rows: RequestRow[]) {
+  for (const r of rows) {
+    const c = rowEffectiveCost(r);
+    if (c > 0 && r.model) target[r.model] = (target[r.model] ?? 0) + c;
+  }
+}
+
+function mergeCostByModel(target: Record<string, number>, source: Record<string, number>) {
+  for (const [m, c] of Object.entries(source)) {
+    if (c > 0) target[m] = (target[m] ?? 0) + c;
+  }
+}
+
+function normalizedCostOfMap(
+  costByModel: Record<string, number> | undefined,
+  fallbackCost: number,
+  weights?: Record<string, number>,
+): number {
+  if (!weights || !costByModel) return fallbackCost;
+  let hasCustom = false;
+  for (const k in weights) {
+    if (weights[k] !== 1) {
+      hasCustom = true;
+      break;
+    }
+  }
+  if (!hasCustom) return fallbackCost;
+  let total = 0;
+  let rawSum = 0;
+  for (const [m, c] of Object.entries(costByModel)) {
+    rawSum += c;
+    total += c * (weights[m] ?? 1);
+  }
+  return rawSum > 0 ? total : fallbackCost;
+}
+
+function normalizedCostOfRows(rows: RequestRow[], weights?: Record<string, number>): number {
+  let total = 0;
+  for (const r of rows) {
+    const c = rowEffectiveCost(r);
+    if (c > 0) total += c * (weights?.[r.model] ?? 1);
+  }
+  return total;
+}
+
+function robustWeightedMean(pairs: [number, number][], centerQuantile = 0.5): number {
+  const valid = pairs.filter(([v, w]) => Number.isFinite(v) && v > 0 && Number.isFinite(w) && w > 0);
+  if (!valid.length) return 0;
+  if (valid.length === 1) return valid[0][0];
+  const center = weightedQuantile(valid, centerQuantile);
+  if (!(center > 0)) return 0;
+  const inliers = valid.filter(([v]) => v >= center * 0.55 && v <= center * 1.85);
+  const use = inliers.length ? inliers : valid;
+  const sumW = use.reduce((s, [, w]) => s + w, 0);
+  return sumW > 0 ? use.reduce((s, [v, w]) => s + v * w, 0) / sumW : center;
+}
 
 type SegmentAttribution = {
   localIntervals: LocalIntervalSample[];
@@ -1074,6 +1137,8 @@ function analyzeSegmentIntervals(
       } else {
         const sum = summarizeRows(gapRows);
         const effCost = gapRows.reduce((s, r) => s + rowEffectiveCost(r), 0);
+        const costByModel: Record<string, number> = {};
+        accumulateCostByModel(costByModel, gapRows);
         out.uncertainIntervals.push({
           from: anchor.at,
           to: pt.at,
@@ -1082,6 +1147,7 @@ function analyzeSegmentIntervals(
           tokens: sum.tokens,
           costUsd: sum.costUsd,
           effectiveCostUsd: effCost,
+          costByModel,
           kind: "gap",
         });
       }
@@ -1105,6 +1171,7 @@ function analyzeSegmentIntervals(
           lastLocal.tokens += sum.tokens;
           lastLocal.costUsd += sum.costUsd;
           lastLocal.effectiveCostUsd += tailRows.reduce((s, r) => s + rowEffectiveCost(r), 0);
+          accumulateCostByModel(lastLocal.costByModel, tailRows);
           consumedRowAt = Math.max(consumedRowAt, tailTo);
         }
       } else if (pt.at - anchor.at > LAG_MS) {
@@ -1120,6 +1187,7 @@ function analyzeSegmentIntervals(
             lastLocal.tokens += sum.tokens;
             lastLocal.costUsd += sum.costUsd;
             lastLocal.effectiveCostUsd += trailing.reduce((s, r) => s + rowEffectiveCost(r), 0);
+            accumulateCostByModel(lastLocal.costByModel, trailing);
             consumedRowAt = Math.max(consumedRowAt, trailTo);
           }
         }
@@ -1145,6 +1213,8 @@ function analyzeSegmentIntervals(
     if (part.length > 0) {
       const sum = summarizeRows(part);
       const effCost = part.reduce((s, r) => s + rowEffectiveCost(r), 0);
+      const costByModel: Record<string, number> = {};
+      accumulateCostByModel(costByModel, part);
       consumedRowAt = Math.max(consumedRowAt, rowTo);
       out.localIntervals.push({
         from,
@@ -1153,6 +1223,7 @@ function analyzeSegmentIntervals(
         tokens: sum.tokens,
         costUsd: sum.costUsd,
         effectiveCostUsd: effCost,
+        costByModel,
       });
       continue;
     }
@@ -1185,6 +1256,7 @@ function analyzeSegmentIntervals(
         tokens: 0,
         costUsd: 0,
         effectiveCostUsd: 0,
+        costByModel: {},
         kind: "near",
       });
     }
@@ -1205,6 +1277,363 @@ const DEFAULT_SHARE_CONTEXT: ShareContext = {
   familyPeers: [],
 };
 
+export type AgyPoolSteadyBasis = {
+  anchorModel: string | null;
+  anchorLabel: string | null;
+  steadyUsdPerToken: number | null;
+  modelWeights: Record<string, number>;
+};
+
+const STEADY_WINDOW_MS = 14 * DAY;
+
+/**
+ * 为单个 Antigravity 额度池建立「稳态底池」折算基准：
+ * - 选出近 14 天（不足则 30 天）池内主力交互模型作为展示与折算锚点；
+ * - 计算主力模型的稳态聚合单价（$/Token），避免单次会话缓存命中率骤变导致整窗 Token 剧烈跳动；
+ * - 从近 14 天无外部跳跃的干净 5h 窗口中拟合其他模型相对主力模型的后端配额消耗倍率（如 Carbon ≈ 2× Neon），
+ *   把不同模型窗口归算到同一底池，切换模型不再导致整窗额度忽大忽小。
+ */
+export function buildPoolSteadyBasis(
+  groupRows: RequestRow[],
+  fiveSegments: AgyWindowSegment[],
+  lastModels: AgyModelQuotaItem[] | undefined,
+  groupModels: string[],
+  now: number,
+  _isFamily = false,
+  precomputedFiveAnalyses?: { segment: AgyWindowSegment; attr: SegmentAttribution | null }[],
+): AgyPoolSteadyBasis {
+  const empty: AgyPoolSteadyBasis = { anchorModel: null, anchorLabel: null, steadyUsdPerToken: null, modelWeights: {} };
+  const pricedRows = groupRows.filter((r) => r.tokens > 0 && rowEffectiveCost(r) > 0 && Boolean(r.model));
+  if (!pricedRows.length) return empty;
+
+  const interactive = pricedRows.filter((r) => Boolean(r.effort && EFFORT_SCALE[r.effort]));
+  const basisAll = interactive.length >= 3 ? interactive : pricedRows;
+  const recent14 = basisAll.filter((r) => r.at >= now - STEADY_WINDOW_MS);
+  const anchorSource =
+    recent14.length >= 10 || (recent14.length >= 3 && recent14.length * 2 >= basisAll.length)
+      ? recent14
+      : basisAll;
+
+  const catalogIds = new Set<string>();
+  for (const m of lastModels ?? []) if (m.model) catalogIds.add(m.model);
+  for (const fam of groupModels) {
+    const id = splitModelLabel(fam).model;
+    if (id) catalogIds.add(id);
+  }
+
+  const stats = new Map<string, { tokens: number; cost: number; calls: number; score: number; inCatalog: boolean }>();
+  for (const r of anchorSource) {
+    const rec = stats.get(r.model) ?? { tokens: 0, cost: 0, calls: 0, score: 0, inCatalog: catalogIds.has(r.model) };
+    rec.tokens += r.tokens;
+    rec.cost += rowEffectiveCost(r);
+    rec.calls += r.calls || 1;
+    stats.set(r.model, rec);
+  }
+  let totalScore = 0;
+  for (const rec of stats.values()) {
+    rec.score = Math.sqrt(Math.max(0, rec.tokens) * Math.max(0, rec.cost));
+    totalScore += rec.score;
+  }
+  const ranked = [...stats.entries()].sort((a, b) => b[1].score - a[1].score || b[1].calls - a[1].calls);
+  const catalogRanked = ranked.filter(([, v]) => v.inCatalog);
+  const useCatalog = catalogRanked.length > 0 && totalScore > 0 && catalogRanked[0][1].score >= totalScore * 0.2;
+  const anchorModel = (useCatalog ? catalogRanked[0] : ranked[0])?.[0] ?? null;
+  if (!anchorModel) return empty;
+
+  const matchedLast = (lastModels ?? []).find((m) => m.model === anchorModel);
+  const matchedGroupFam = groupModels.find((f) => splitModelLabel(f).model === anchorModel);
+  const anchorLabel =
+    matchedLast?.family ||
+    (matchedGroupFam ? matchedGroupFam.replace(/\s*\([^)]*\)\s*$/, "").trim() : "") ||
+    modelFamily(anchorModel);
+
+  const anchorAll = basisAll.filter((r) => r.model === anchorModel);
+  const anchor14 = anchorAll.filter((r) => r.at >= now - STEADY_WINDOW_MS);
+  const rateRows =
+    anchor14.length >= 10 || (anchor14.length >= 3 && anchor14.length * 2 >= anchorAll.length)
+      ? anchor14
+      : anchorAll;
+  let steadyUsdPerToken: number | null = null;
+  if (rateRows.length >= 3) {
+    let sumTok = 0;
+    let sumCost = 0;
+    for (const r of rateRows) {
+      sumTok += r.tokens;
+      sumCost += rowEffectiveCost(r);
+    }
+    if (sumTok > 0 && sumCost > 0) {
+      steadyUsdPerToken = sumCost / sumTok;
+    }
+  }
+
+  const modelWeights: Record<string, number> = {};
+  const sortedRows = [...groupRows].sort((a, b) => a.at - b.at);
+  type CleanSeg = {
+    ageDays: number;
+    usedPct: number;
+    totalCost: number;
+    costByModel: Record<string, number>;
+    dominantModel: string;
+    dominantShare: number;
+  };
+  const cleanSegs: CleanSeg[] = [];
+  for (let i = 0; i < fiveSegments.length; i++) {
+    const seg = fiveSegments[i];
+    if (seg.endAt < now - STEADY_WINDOW_MS || seg.points.length < 2) continue;
+    const pre = precomputedFiveAnalyses?.[i];
+    const attr = pre && pre.segment === seg && pre.attr ? pre.attr : analyzeSegmentIntervals(seg, sortedRows, now);
+    const hasGap = attr.uncertainIntervals.some((u) => u.kind === "gap");
+    const nearPts = attr.uncertainIntervals.reduce((s, u) => s + (u.kind === "near" ? u.deltaPct : 0), 0);
+    if (attr.offPoints >= 1 || hasGap || nearPts >= 2) continue;
+    let usedPct = 0;
+    let totalCost = 0;
+    const costByModel: Record<string, number> = {};
+    for (const iv of attr.localIntervals) {
+      usedPct += iv.deltaPct;
+      totalCost += iv.effectiveCostUsd;
+      mergeCostByModel(costByModel, iv.costByModel);
+    }
+    if (usedPct < 3 || totalCost <= 0) continue;
+    let topModel = "";
+    let topCost = 0;
+    for (const [m, c] of Object.entries(costByModel)) {
+      if (c > topCost) {
+        topModel = m;
+        topCost = c;
+      }
+    }
+    if (!topModel) continue;
+    cleanSegs.push({
+      ageDays: Math.max(0, (now - seg.endAt) / DAY),
+      usedPct,
+      totalCost,
+      costByModel,
+      dominantModel: topModel,
+      dominantShare: topCost / totalCost,
+    });
+  }
+
+  const domSegsOf = (model: string, minShare = 0.65) =>
+    cleanSegs.filter((s) => s.dominantModel === model && s.dominantShare >= minShare);
+  const hasSolidEvidence = (list: CleanSeg[]) => {
+    if (!list.length) return false;
+    const sumPct = list.reduce((s, x) => s + x.usedPct, 0);
+    return (list.length >= 2 && sumPct >= 10) || list.some((x) => x.usedPct >= 15);
+  };
+
+  const pureAnchorSegs = domSegsOf(anchorModel, 0.8);
+  const anchorSegs = hasSolidEvidence(pureAnchorSegs) ? pureAnchorSegs : domSegsOf(anchorModel, 0.65);
+  if (hasSolidEvidence(anchorSegs)) {
+    const otherModels = [...new Set(cleanSegs.map((s) => s.dominantModel))].filter(
+      (m) => m !== anchorModel && hasSolidEvidence(domSegsOf(m)),
+    );
+    if (otherModels.length > 0) {
+      const segWeight = (s: CleanSeg) => Math.min(s.usedPct, 20) * Math.pow(0.5, s.ageDays / 5);
+      const weights: Record<string, number> = { [anchorModel]: 1 };
+      for (let iter = 0; iter < 2; iter++) {
+        const anchorBudget = robustWeightedMean(
+          anchorSegs.map((s) => {
+            const normC = normalizedCostOfMap(s.costByModel, s.totalCost, weights);
+            return [(normC / s.usedPct) * 100, segWeight(s)] as [number, number];
+          }),
+          0.5,
+        );
+        if (!(anchorBudget > 0)) break;
+        for (const m of otherModels) {
+          const pureM = domSegsOf(m, 0.8);
+          const mSegs = hasSolidEvidence(pureM) ? pureM : domSegsOf(m, 0.65);
+          const impliedPairs: [number, number][] = [];
+          for (const s of mSegs) {
+            const mCost = s.costByModel[m] ?? 0;
+            if (!(mCost > 0)) continue;
+            let otherCost = 0;
+            for (const [k, c] of Object.entries(s.costByModel)) {
+              if (k !== m) otherCost += c * (weights[k] ?? 1);
+            }
+            const implied = (anchorBudget * (s.usedPct / 100) - otherCost) / mCost;
+            if (Number.isFinite(implied) && implied > 0.2 && implied < 4.5) {
+              impliedPairs.push([implied, segWeight(s)]);
+            }
+          }
+          if (impliedPairs.length) {
+            const fitted = Math.min(2.5, Math.max(0.5, robustWeightedMean(impliedPairs, 0.5)));
+            weights[m] = Math.abs(fitted - 1) < 0.15 ? 1 : Math.round(fitted * 100) / 100;
+          }
+        }
+      }
+      for (const [m, w] of Object.entries(weights)) {
+        if (m !== anchorModel && w !== 1) modelWeights[m] = w;
+      }
+    }
+  }
+
+  return { anchorModel, anchorLabel, steadyUsdPerToken, modelWeights };
+}
+
+/**
+ * 从同一额度池近 30 天配额历史中实测「5 小时涨幅 ÷ 周涨幅」稳态倍率（典型约 4.0×）。
+ * 仅在至少 3 个显著活跃 5h 段观测到稳定倍率（2.0×–6.5×）时返回，避免误用于 1:1 模拟数据或无周池场景。
+ */
+export function observeWeekToFiveRatio(
+  history: AgySample[],
+  groupKeyStr: string,
+  groupTitle: string | undefined,
+  now: number,
+): { ratio: number; count: number } | null {
+  const byReset = new Map<string, { minAt: number; maxAt: number; f0: number; f1: number; w0: number; w1: number }>();
+  for (const s of history) {
+    if (s.at < now - KEEP_MS || s.at > now + 60_000) continue;
+    const g = pickPoolSampleGroup(s.groups, groupKeyStr, groupTitle);
+    if (!g || g.weekUsed == null || !g.resetAt || !g.weekResetAt) continue;
+    const key = `${g.resetAt}|${g.weekResetAt}`;
+    const rec = byReset.get(key);
+    if (!rec) {
+      byReset.set(key, { minAt: s.at, maxAt: s.at, f0: g.used, f1: g.used, w0: g.weekUsed, w1: g.weekUsed });
+    } else {
+      if (s.at < rec.minAt) {
+        rec.minAt = s.at;
+        rec.f0 = g.used;
+        rec.w0 = g.weekUsed;
+      }
+      if (s.at > rec.maxAt) {
+        rec.maxAt = s.at;
+        rec.f1 = g.used;
+        rec.w1 = g.weekUsed;
+      }
+    }
+  }
+  const pairs: [number, number][] = [];
+  for (const rec of byReset.values()) {
+    const df = rec.f1 - rec.f0;
+    const dw = rec.w1 - rec.w0;
+    if (df >= 5 && dw >= 1) {
+      const r = df / dw;
+      if (r >= 2.0 && r <= 6.5) {
+        pairs.push([r, Math.min(df, 25)]);
+      }
+    }
+  }
+  if (pairs.length < 3) return null;
+  const ratio = robustWeightedMean(pairs, 0.5);
+  if (!(ratio >= 2.0 && ratio <= 6.5)) return null;
+  return { ratio: Math.round(ratio * 100) / 100, count: pairs.length };
+}
+
+/**
+ * 单个容量历史点的估算权重：
+ * - 单窗权重封顶 20%（与 quota-offmachine 一致），防止一个高消耗旧窗长期碾压近期新窗；
+ * - 若该窗剔除了显著外部/并发消耗（excludedPct >= 0.5%），按干净占比平方降权，降低残留轻度并发对整窗折算的下拉。
+ */
+function capacityPointWeight(point: AgyCapacityPoint): number {
+  const capped = Math.min(Math.max(0, point.usedPct), 20);
+  const excl = point.excludedPct ?? 0;
+  if (excl < 0.5) return capped;
+  const cleanShare = point.usedPct / Math.max(point.usedPct + excl, 0.1);
+  return capped * cleanShare * cleanShare;
+}
+
+/**
+ * 从近期容量历史点稳健估算整窗容量（Tokens 与等值费用）：
+ * - 先以封顶权重 + 干净占比加权做近期稳健估算；
+ * - 上行体制切换/旧污染保护：外部共用只会把单窗折算拉低，不可能凭空把本机真实消耗拉高。
+ *   当最新连续相容尾部累计已用达到足够比例（5h ≥ 5% / 周 ≥ 2%），且最新窗口的 Token 与等值费用折算同时显著高于旧锚点时，
+ *   改用与最新体制相容的窗口子集重新估算，避免旧污染窗口或旧模型档位把最新健康窗口当成离群点丢弃。
+ */
+export function estimateAgyCapacity(
+  recent: AgyCapacityPoint[],
+  windowKind: "five" | "week",
+  hasCost: boolean,
+): { fullTokens: number; fullCostUsd: number | null } {
+  const decay = windowKind === "week" ? 0.55 : 0.85;
+  const run = (list: AgyCapacityPoint[]) => ({
+    fullTokens: robustRecencyEstimate(
+      list.map((point) => ({ value: point.fullTokens, weight: capacityPointWeight(point) })),
+      decay,
+    ),
+    fullCostUsd: hasCost
+      ? robustRecencyEstimate(
+          list.map((point) => ({ value: point.fullCostUsd, weight: capacityPointWeight(point) })),
+          decay,
+        )
+      : 0,
+  });
+
+  let est = run(recent);
+  const rawLatest = recent[recent.length - 1];
+  const prevLatest = recent.length >= 2 ? recent[recent.length - 2] : undefined;
+  const solidMinPct = windowKind === "week" ? MIN_CAPACITY_PCT : 5;
+  // 若最新窗口才刚起步（如 5h 仅 2% 易受取整抖动偏低），但紧邻前一个实测窗口扎实（≥5%）且折算更高，用前一个扎实窗口作相容锚点
+  const latest =
+    rawLatest &&
+    prevLatest &&
+    rawLatest.usedPct < solidMinPct &&
+    prevLatest.usedPct >= solidMinPct &&
+    (prevLatest.excludedPct ?? 0) < prevLatest.usedPct &&
+    prevLatest.fullTokens > rawLatest.fullTokens * 1.2 &&
+    (!hasCost || (prevLatest.fullCostUsd > 0 && prevLatest.fullCostUsd > rawLatest.fullCostUsd * 1.2))
+      ? prevLatest
+      : rawLatest;
+  if (
+    recent.length >= 2 &&
+    latest &&
+    latest.fullTokens > 0 &&
+    (latest.excludedPct ?? 0) < latest.usedPct &&
+    est.fullTokens > 0
+  ) {
+    const isCompatible = (point: AgyCapacityPoint) => {
+      const tokRatio = point.fullTokens / latest.fullTokens;
+      if (tokRatio < 0.38 || tokRatio > 2.6) return false;
+      if (hasCost && latest.fullCostUsd > 0 && point.fullCostUsd > 0) {
+        const costRatio = point.fullCostUsd / latest.fullCostUsd;
+        if (costRatio < 0.42 || costRatio > 2.4) return false;
+      }
+      return true;
+    };
+    let tailPct = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (!isCompatible(recent[i])) break;
+      tailPct += recent[i].usedPct;
+    }
+    const costShiftedUp =
+      !hasCost ||
+      (latest.fullCostUsd > 0 && est.fullCostUsd > 0 && latest.fullCostUsd > est.fullCostUsd * 1.8);
+    if (tailPct >= solidMinPct && latest.fullTokens > est.fullTokens * 2.0 && costShiftedUp) {
+      const cohort = recent.filter(isCompatible);
+      if (cohort.length) est = run(cohort);
+    } else if (
+      tailPct >= solidMinPct &&
+      hasCost &&
+      latest.fullTokens > est.fullTokens * 2.0 &&
+      latest.fullCostUsd > 0 &&
+      est.fullCostUsd > 0 &&
+      latest.fullCostUsd >= est.fullCostUsd * 1.25
+    ) {
+      // 最新稳健窗口在费用口径未被剔除（非低价 Flash 单点），仅因型号切换略超 Token 2.5× 阈值被误丢时，保留最新窗口参与 Token 加权
+      const weighted = recent
+        .map((point, idx) => ({
+          point,
+          weight: capacityPointWeight(point) * Math.pow(decay, recent.length - 1 - idx),
+        }))
+        .filter((item) => item.point.fullTokens > 0 && item.weight > 0);
+      const anchor = weightedMedian(weighted.map((item) => [item.point.fullTokens, item.weight]));
+      const kept = weighted.filter((item) => {
+        if (item.point === latest) return true;
+        const r = anchor > 0 ? item.point.fullTokens / anchor : 1;
+        return r >= 0.4 && r <= 2.5;
+      });
+      const sumW = kept.reduce((s, item) => s + item.weight, 0);
+      if (sumW > 0) {
+        est.fullTokens = kept.reduce((s, item) => s + item.point.fullTokens * item.weight, 0) / sumW;
+      }
+    }
+  }
+
+  return {
+    fullTokens: Math.round(est.fullTokens),
+    fullCostUsd: hasCost && est.fullCostUsd > 0 ? Math.round(est.fullCostUsd * 100) / 100 : null,
+  };
+}
+
 function buildWindowInsight(
   windowKind: "five" | "week",
   quota: AgyWindowQuota,
@@ -1215,6 +1644,9 @@ function buildWindowInsight(
   groupTitle?: string,
   shareCtx: ShareContext = DEFAULT_SHARE_CONTEXT,
   externalHints?: { from: number; to: number }[],
+  steadyBasis?: AgyPoolSteadyBasis,
+  precomputedSegments?: AgyWindowSegment[],
+  precomputedAnalyses?: { segment: AgyWindowSegment; attr: SegmentAttribution | null }[],
 ): {
   insight: AgyWindowInsight;
   capacityHistory: AgyCapacityPoint[];
@@ -1229,7 +1661,8 @@ function buildWindowInsight(
   const remaining = ended ? 100 : Math.max(0, Math.round((100 - used) * 10) / 10);
 
   const sortedRows = [...groupRows].sort((a, b) => a.at - b.at);
-  const segments = agyWindowSegments(windowKind, groupKeyStr, history, quota, now, groupTitle);
+  const segments = precomputedSegments ?? agyWindowSegments(windowKind, groupKeyStr, history, quota, now, groupTitle);
+  const modelWeights = steadyBasis?.modelWeights;
   const curSeg =
     !ended && resetMs > 0
       ? [...segments].reverse().find((s) => Math.abs(s.resetAt - resetMs) < SAME_WINDOW_MS && !s.endedByReset)
@@ -1246,45 +1679,93 @@ function buildWindowInsight(
   const soloMode = shareCtx.mode === "solo";
 
   // 第 1 步：对所有窗口段提取区间级归因
-  const segAnalyses = segments.map((segment) => ({
-    segment,
-    attr: soloMode ? null : analyzeSegmentIntervals(segment, sortedRows, now),
-  }));
+  const segAnalyses =
+    !soloMode && precomputedAnalyses && precomputedAnalyses.length === segments.length
+      ? precomputedAnalyses
+      : segments.map((segment) => ({
+          segment,
+          attr: soloMode ? null : analyzeSegmentIntervals(segment, sortedRows, now),
+        }));
+
+  // 仅本机独享模式下不做外部扣除，但仍轻量检查近 30 天是否存在反复的无请求外部涨幅，便于界面温和提醒
+  let soloObservedOffPoints: number | undefined;
+  if (soloMode) {
+    let soloOffTotal = 0;
+    let soloOffSegs = 0;
+    for (const { segment } of segAnalyses) {
+      if (segment.endAt < now - KEEP_MS || segment.points.length < 2) continue;
+      const probe = analyzeSegmentIntervals(segment, sortedRows, now);
+      if (probe.offPoints >= 2) soloOffSegs += 1;
+      soloOffTotal += probe.offPoints;
+    }
+    if (soloOffSegs >= 2 && soloOffTotal >= 15) {
+      soloObservedOffPoints = Math.round(soloOffTotal * 10) / 10;
+    }
+  }
 
   // 第 2 步：确定近期独享等效整窗成本基准 B_ref（用于识别「同一时段本机与家庭成员并发使用」导致的单点坍缩）
   const isFamily = shareCtx.familyShared || shareCtx.mode === "family";
   const recentLimit = windowKind === "five" ? RECENT_CAPACITY_FIVE : RECENT_CAPACITY_WEEK;
-  // 家庭组共享模式下连续数个 5 小时窗口都可能被并发污染：扩大参考视野（30 天内最多 30 个 5h 段 / 8 个周段）并用 P80 稳健锚定纯本机独享基线；
-  // 非家庭组 auto 模式保持近窗视野，避免旧用法切换（如 Flash → Argon）被误判成并发外部消耗。
-  const refWindowCount = isFamily
+  const active30Analyses = segAnalyses.filter(
+    ({ segment, attr }) =>
+      segment.endAt >= now - KEEP_MS &&
+      Boolean(attr && (attr.rawUsedPct >= 1 || attr.offPoints >= 1)),
+  );
+  const narrowCount = Math.max(recentLimit + 2, 4);
+  const narrowAnalyses = active30Analyses.slice(-narrowCount);
+  const narrowOffSegs = narrowAnalyses.filter(({ attr }) => (attr?.offPoints ?? 0) >= 2).length;
+  const narrowOffTotal = narrowAnalyses.reduce((sum, { attr }) => sum + (attr?.offPoints ?? 0), 0);
+  // auto 模式下，若近窗内多段出现明确且显著的无本机请求外部涨幅（导致近窗本身被连续污染），自动放宽参考视野到 30 天；
+  // 正常独享账号（无外部跳跃，如纯型号切换 Flash → Argon）或仅偶发单段外部跳跃，仍保持近窗视野，不误判。
+  const autoExternalHeavy =
+    !soloMode &&
+    !isFamily &&
+    ((narrowOffSegs >= 2 && narrowOffTotal >= 15) ||
+      narrowOffSegs >= 3 ||
+      (windowKind === "week" && narrowOffSegs >= 1 && (externalHints?.length ?? 0) >= 2));
+  const wideRef = isFamily || autoExternalHeavy;
+  const refWindowCount = wideRef
     ? (windowKind === "five" ? 30 : 8)
-    : Math.max(recentLimit + 2, 4);
-  const recentAnalyses = segAnalyses
-    .filter(({ segment }) => segment.endAt >= now - KEEP_MS)
-    .slice(-refWindowCount);
+    : narrowCount;
+  const recentAnalyses = active30Analyses.slice(-refWindowCount);
   const solidFloor = windowKind === "week" ? 0.8 : 1.5;
+  const cleanSolidRates: [number, number][] = [];
   const solidRates: [number, number][] = [];
   const allRates: [number, number][] = [];
   if (!soloMode) {
     for (const { attr } of recentAnalyses) {
       if (!attr) continue;
+      const segClean = attr.offPoints < 1;
       for (const iv of attr.localIntervals) {
-        if (iv.deltaPct >= 0.5 && iv.effectiveCostUsd > 0) {
-          const pair: [number, number] = [(iv.effectiveCostUsd / iv.deltaPct) * 100, Math.min(iv.deltaPct, 15)];
+        const normEffCost = normalizedCostOfMap(iv.costByModel, iv.effectiveCostUsd, modelWeights);
+        if (iv.deltaPct >= 0.5 && normEffCost > 0) {
+          const pair: [number, number] = [(normEffCost / iv.deltaPct) * 100, Math.min(iv.deltaPct, 15)];
           allRates.push(pair);
-          if (iv.deltaPct >= solidFloor) solidRates.push(pair);
+          if (iv.deltaPct >= solidFloor) {
+            solidRates.push(pair);
+            if (segClean) cleanSolidRates.push(pair);
+          }
         }
       }
     }
   }
-  const candidateCostRates = solidRates.length >= 3 ? solidRates : allRates;
-  // 家庭组并发只会向下压低 apparentCostRate（分母多了家人的消耗），用偏高分位稳健锚定纯本机独享成本率
+  const useCleanRates = wideRef && cleanSolidRates.length >= 3 && cleanSolidRates.length < solidRates.length * 0.85;
+  const candidateCostRates = useCleanRates
+    ? cleanSolidRates
+    : solidRates.length >= 3
+      ? solidRates
+      : allRates;
+  // 家庭组/他端并发只会向下压低 apparentCostRate（分母多了他端消耗）：
+  // - 已按干净窗口段过滤时取 0.60 分位（避免 P80 把干净段顶部波动误当基线导致正常区间被过度扣除）；
+  // - 未能按干净段过滤的混合池仍用 P80（家庭组/高外部占比）或 P60（常规 auto）稳健锚定。
+  const refQuantile = useCleanRates ? 0.6 : wideRef ? 0.8 : 0.6;
   const soloRefFullCost =
     candidateCostRates.length >= 2
-      ? weightedQuantile(candidateCostRates, isFamily ? 0.8 : 0.6)
+      ? weightedQuantile(candidateCostRates, refQuantile)
       : 0;
 
   const capacityHistory: AgyCapacityPoint[] = [];
+  const normFullCostMap = new WeakMap<AgyCapacityPoint, number>();
   const allExternalIntervals: { from: number; to: number }[] = [];
   let curAttrResult: (SegmentAttribution & { coUsedPoints: number; coUsedIntervals: AgyOffInterval[] }) | undefined;
 
@@ -1309,7 +1790,8 @@ function buildWindowInsight(
       const cRows = sortedRows.filter((r) => r.at >= rowStart && r.at <= endBound);
       const cSum = summarizeRows(cRows);
       if (cSum.tokens <= 0) continue;
-      capacityHistory.push({
+      const segNormCost = normalizedCostOfRows(cRows, modelWeights);
+      const pt: AgyCapacityPoint = {
         at: targetPt.at,
         startAt: rowStart,
         endAt: segment.endAt,
@@ -1321,7 +1803,11 @@ function buildWindowInsight(
         fullCostUsd: Math.round(((cSum.costUsd / usedPct) * 100) * 100) / 100,
         ...(segment.startedByReset ? { startedByReset: segment.startedByReset } : {}),
         ...(segment.endedByReset ? { endedByReset: segment.endedByReset } : {}),
-      });
+      };
+      if (segNormCost > 0) {
+        normFullCostMap.set(pt, Math.round(((segNormCost / usedPct) * 100) * 100) / 100);
+      }
+      capacityHistory.push(pt);
       continue;
     }
 
@@ -1330,6 +1816,7 @@ function buildWindowInsight(
     let cleanPct = 0;
     let cleanTokens = 0;
     let cleanCost = 0;
+    const cleanCostByModel: Record<string, number> = {};
     let coUsedPoints = 0;
     let extraOffPoints = 0;
     const coUsedIntervals: AgyOffInterval[] = [];
@@ -1343,8 +1830,9 @@ function buildWindowInsight(
     }
 
     for (const iv of attr.localIntervals) {
-      const impliedFullCost = iv.deltaPct > 0 && iv.effectiveCostUsd > 0 ? (iv.effectiveCostUsd / iv.deltaPct) * 100 : 0;
-      const rawExpectedPct = soloRefFullCost > 0 ? (iv.effectiveCostUsd / soloRefFullCost) * 100 : 0;
+      const normEffCost = normalizedCostOfMap(iv.costByModel, iv.effectiveCostUsd, modelWeights);
+      const impliedFullCost = iv.deltaPct > 0 && normEffCost > 0 ? (normEffCost / iv.deltaPct) * 100 : 0;
+      const rawExpectedPct = soloRefFullCost > 0 ? (normEffCost / soloRefFullCost) * 100 : 0;
       const overlapsHint =
         windowKind === "week" &&
         Boolean(externalHints?.some((h) => h.from < iv.to && h.to > iv.from));
@@ -1372,11 +1860,13 @@ function buildWindowInsight(
           cleanPct += expectedLocalPct;
           cleanTokens += iv.tokens;
           cleanCost += iv.costUsd;
+          mergeCostByModel(cleanCostByModel, iv.costByModel);
         }
       } else {
         cleanPct += iv.deltaPct;
         cleanTokens += iv.tokens;
         cleanCost += iv.costUsd;
+        mergeCostByModel(cleanCostByModel, iv.costByModel);
       }
     }
 
@@ -1387,8 +1877,9 @@ function buildWindowInsight(
     for (const unc of attr.uncertainIntervals) {
       if (unc.kind === "gap") {
         if (soloRefFullCost > 0) {
-          const expectedLocalPct = (unc.effectiveCostUsd / soloRefFullCost) * 100;
-          const impliedFullCost = unc.deltaPct > 0 && unc.effectiveCostUsd > 0 ? (unc.effectiveCostUsd / unc.deltaPct) * 100 : 0;
+          const uncNormCost = normalizedCostOfMap(unc.costByModel, unc.effectiveCostUsd, modelWeights);
+          const expectedLocalPct = (uncNormCost / soloRefFullCost) * 100;
+          const impliedFullCost = unc.deltaPct > 0 && uncNormCost > 0 ? (uncNormCost / unc.deltaPct) * 100 : 0;
           if ((impliedFullCost === 0 || impliedFullCost < soloRefFullCost * 0.85) && unc.deltaPct - expectedLocalPct >= 0.15) {
             const excessPct = Math.max(0, unc.deltaPct - expectedLocalPct);
             coUsedPoints += excessPct;
@@ -1441,13 +1932,15 @@ function buildWindowInsight(
         cleanPct = targetPt.used;
         cleanTokens = cSum.tokens;
         cleanCost = cSum.costUsd;
+        accumulateCostByModel(cleanCostByModel, cRows);
       }
     }
 
     if (cleanPct < MIN_CAPACITY_PCT || cleanTokens <= 0) continue;
     const excludedPct = Math.round((segOffPoints + coUsedPoints) * 10) / 10;
     const rawUsedPct = Math.round(Math.max(cleanPct + excludedPct, targetPt.used) * 10) / 10;
-    capacityHistory.push({
+    const segNormCost = normalizedCostOfMap(cleanCostByModel, cleanCost, modelWeights);
+    const pt: AgyCapacityPoint = {
       at: targetPt.at,
       startAt: segment.startAt,
       endAt: segment.endAt,
@@ -1460,7 +1953,11 @@ function buildWindowInsight(
       fullCostUsd: Math.round(((cleanCost / cleanPct) * 100) * 100) / 100,
       ...(segment.startedByReset ? { startedByReset: segment.startedByReset } : {}),
       ...(segment.endedByReset ? { endedByReset: segment.endedByReset } : {}),
-    });
+    };
+    if (segNormCost > 0) {
+      normFullCostMap.set(pt, Math.round(((segNormCost / cleanPct) * 100) * 100) / 100);
+    }
+    capacityHistory.push(pt);
   }
 
   const recent = capacityHistory.slice(windowKind === "five" ? -RECENT_CAPACITY_FIVE : -RECENT_CAPACITY_WEEK);
@@ -1481,30 +1978,47 @@ function buildWindowInsight(
       ? curSeg.points[0].used
       : 0;
 
+  let basisModel: string | undefined;
+  const steadyRate = steadyBasis?.steadyUsdPerToken ?? null;
   if (sumPoints >= MIN_CAPACITY_PCT && sumTokens > 0) {
-    const decay = windowKind === "week" ? 0.55 : 0.85;
-    fullTokens = Math.round(
-      robustRecencyEstimate(
-        recent.map((point) => ({ value: point.fullTokens, weight: point.usedPct })),
-        decay,
-      ),
-    );
-    fullCostUsd = sumCost > 0
-      ? Math.round(
-          robustRecencyEstimate(
-            recent.map((point) => ({ value: point.fullCostUsd, weight: point.usedPct })),
-            decay,
-          ) * 100,
-        ) / 100
-      : null;
+    const estPoints =
+      sumCost > 0
+        ? recent.map((point) => {
+            const normCost = normFullCostMap.get(point) ?? point.fullCostUsd;
+            const normTok = steadyRate && steadyRate > 0 && normCost > 0
+              ? Math.round(normCost / steadyRate)
+              : point.fullTokens;
+            return normCost === point.fullCostUsd && normTok === point.fullTokens
+              ? point
+              : { ...point, fullCostUsd: normCost, fullTokens: normTok };
+          })
+        : recent;
+    const est = estimateAgyCapacity(estPoints, windowKind, sumCost > 0);
+    fullCostUsd = est.fullCostUsd;
+    if (steadyRate && steadyRate > 0 && fullCostUsd != null && fullCostUsd > 0) {
+      fullTokens = Math.round(fullCostUsd / steadyRate);
+      basisModel = steadyBasis?.anchorLabel ?? undefined;
+    } else {
+      fullTokens = est.fullTokens;
+    }
     basis = intervals >= 2 && sumPoints >= 5 ? "measured" : "current";
     confidence = intervals >= 3 && sumPoints >= 15 ? "medium" : sumPoints >= 5 ? "low" : "current";
   } else if (!ended && used >= MIN_CAPACITY_PCT && local.tokens > 0) {
     const extNow = !soloMode ? preInitialExt + (curAttrResult ? curAttrResult.offPoints + curAttrResult.coUsedPoints : 0) : 0;
     const netUsed = Math.max(0, used - extNow);
     if (netUsed >= MIN_CAPACITY_PCT) {
-      fullTokens = Math.round((local.tokens / netUsed) * 100);
-      fullCostUsd = local.costUsd > 0 ? Math.round(((local.costUsd / netUsed) * 100) * 100) / 100 : null;
+      const normLocalCost = normalizedCostOfRows(windowRows, modelWeights);
+      fullCostUsd = normLocalCost > 0
+        ? Math.round(((normLocalCost / netUsed) * 100) * 100) / 100
+        : local.costUsd > 0
+          ? Math.round(((local.costUsd / netUsed) * 100) * 100) / 100
+          : null;
+      if (steadyRate && steadyRate > 0 && fullCostUsd != null && fullCostUsd > 0) {
+        fullTokens = Math.round(fullCostUsd / steadyRate);
+        basisModel = steadyBasis?.anchorLabel ?? undefined;
+      } else {
+        fullTokens = Math.round((local.tokens / netUsed) * 100);
+      }
       basis = "current";
       confidence = "current";
       sumPoints = netUsed;
@@ -1535,7 +2049,7 @@ function buildWindowInsight(
     rawOffPoints + rawCoUsedPoints >= 1 &&
     local.tokens > 0
   ) {
-    const localEffCost = windowRows.reduce((s, r) => s + rowEffectiveCost(r), 0);
+    const localEffCost = normalizedCostOfRows(windowRows, modelWeights);
     if (localEffCost > 0) {
       const costImpliedLocalPct = Math.min(used, (localEffCost / fullCostUsd) * 100);
       const preCalExt = Math.min(used, preInitialExt + rawOffPoints + rawCoUsedPoints);
@@ -1604,6 +2118,7 @@ function buildWindowInsight(
     confidence,
     points: Math.round(sumPoints * 10) / 10,
     intervals,
+    ...(basisModel ? { basisModel } : {}),
   };
 
   const shared: AgySharedBreakdown = {
@@ -1616,6 +2131,7 @@ function buildWindowInsight(
     coUsedPoints: Math.round(rawCoUsedPoints * 10) / 10,
     localRatePerHour,
     externalRatePerHour,
+    ...(soloObservedOffPoints != null ? { soloObservedOffPoints } : {}),
   };
 
   return {
@@ -1657,6 +2173,7 @@ function buildModelCapacities(
   lastModels: AgyModelQuotaItem[] | undefined,
   rows30: RequestRow[],
   now = Date.now(),
+  poolWeights?: Map<string, Record<string, number>>,
 ): AgyModelCapacityRow[] {
   type Candidate = { model: string; family: string; effort: string; group: AgyGroupInsight; inCatalog: boolean };
   const candidates = new Map<string, Candidate>();
@@ -1800,10 +2317,12 @@ function buildModelCapacities(
       tokensPerCall = baseSummary.requests > 0 ? Math.round(scaledTotal / baseSummary.requests) : 45_000;
     }
 
+    const burnWeight = poolWeights?.get(cand.group.key)?.[cand.model] ?? 1;
+    const effectiveUsdPerMTokens = usdPerMTokens ? usdPerMTokens * burnWeight : null;
     const fiveBudgetUsd = cand.group.five.capacity.fullCostUsd;
     const fiveDirectTokens = cand.group.five.capacity.fullTokens;
-    const fiveTokens = fiveBudgetUsd != null && usdPerMTokens
-      ? Math.round((fiveBudgetUsd / usdPerMTokens) * 1e6)
+    const fiveTokens = fiveBudgetUsd != null && effectiveUsdPerMTokens
+      ? Math.round((fiveBudgetUsd / effectiveUsdPerMTokens) * 1e6)
       : fiveDirectTokens != null && modelRows.length > 0
         ? Math.round(fiveDirectTokens / ratio)
         : null;
@@ -1813,8 +2332,8 @@ function buildModelCapacities(
     const weekCap = cand.group.week?.capacity;
     const weekBudgetUsd = weekCap?.fullCostUsd ?? null;
     const weekDirectTokens = weekCap?.fullTokens ?? null;
-    const weekTokens = weekBudgetUsd != null && usdPerMTokens
-      ? Math.round((weekBudgetUsd / usdPerMTokens) * 1e6)
+    const weekTokens = weekBudgetUsd != null && effectiveUsdPerMTokens
+      ? Math.round((weekBudgetUsd / effectiveUsdPerMTokens) * 1e6)
       : weekDirectTokens != null && modelRows.length > 0
         ? Math.round(weekDirectTokens / ratio)
         : null;
@@ -1857,8 +2376,11 @@ function buildModelCapacities(
       ? [...refPool].sort((a, b) => b.recentTokens - a.recentTokens || a.usdPerMTokens! - b.usdPerMTokens!)[0]
       : refPool.find((r) => r.effort === "medium" || r.effort === "high") ?? refPool[0];
     if (ref?.usdPerMTokens) {
+      const weights = poolWeights?.get(g.key);
+      const refEff = ref.usdPerMTokens * (weights?.[ref.model] ?? 1);
       for (const row of poolRows) {
-        row.relative = Math.round((ref.usdPerMTokens / row.usdPerMTokens!) * 100) / 100;
+        const rowEff = row.usdPerMTokens! * (weights?.[row.model] ?? 1);
+        row.relative = Math.round((refEff / rowEff) * 100) / 100;
       }
     }
   }
@@ -2539,17 +3061,37 @@ export class AntigravityQuota {
       };
     });
 
+    const poolWeights = new Map<string, Record<string, number>>();
+    const isFamilyCtx = shareCtx.familyShared || shareCtx.mode === "family";
     const groups: AgyGroupInsight[] = lastGroups.map((group) => {
       const gRows = rows30.filter((r) => groupMatchesModel(group, r.model));
+      const fiveQuota: AgyWindowQuota = { used: group.used, resetAt: group.resetAt };
+      const fiveSegments = agyWindowSegments("five", group.key, slot.history, fiveQuota, now, group.title);
+      const sortedGroupRows = [...gRows].sort((a, b) => a.at - b.at);
+      const fiveAnalyses =
+        shareCtx.mode === "solo"
+          ? undefined
+          : fiveSegments.map((segment) => ({
+              segment,
+              attr: analyzeSegmentIntervals(segment, sortedGroupRows, now),
+            }));
+      const steadyBasis = buildPoolSteadyBasis(gRows, fiveSegments, lastModels, group.models, now, isFamilyCtx, fiveAnalyses);
+      if (Object.keys(steadyBasis.modelWeights).length > 0) {
+        poolWeights.set(group.key, steadyBasis.modelWeights);
+      }
       const fiveRes = buildWindowInsight(
         "five",
-        { used: group.used, resetAt: group.resetAt },
+        fiveQuota,
         group.key,
         slot.history,
         gRows,
         now,
         group.title,
         shareCtx,
+        undefined,
+        steadyBasis,
+        fiveSegments,
+        fiveAnalyses,
       );
       const weekQuota =
         group.week ??
@@ -2563,8 +3105,49 @@ export class AntigravityQuota {
           return undefined;
         })();
       const weekRes = weekQuota
-        ? buildWindowInsight("week", weekQuota, group.key, slot.history, gRows, now, group.title, shareCtx, fiveRes.allExternalIntervals)
+        ? buildWindowInsight("week", weekQuota, group.key, slot.history, gRows, now, group.title, shareCtx, fiveRes.allExternalIntervals, steadyBasis)
         : null;
+
+      // 5h ↔ 周跨窗口稳态联动：当历史实测出稳定的「周/5h 倍率」（如 4.0×）且两边均有效时，按各自干净证据权重统一底池，
+      // 避免刚开新窗口或切换模型过渡期出现 5h 与周额度互相矛盾。
+      if (weekRes && fiveRes.insight.capacity.fullCostUsd && weekRes.insight.capacity.fullCostUsd) {
+        const ratioObs = observeWeekToFiveRatio(slot.history, group.key, group.title, now);
+        if (ratioObs) {
+          const fUsd = fiveRes.insight.capacity.fullCostUsd;
+          const wUsd = weekRes.insight.capacity.fullCostUsd;
+          const impliedFiveFromWeek = wUsd / ratioObs.ratio;
+          const spread = Math.max(fUsd / impliedFiveFromWeek, impliedFiveFromWeek / fUsd);
+          if (spread <= 2.5) {
+            const recentFive = fiveRes.capacityHistory.slice(-RECENT_CAPACITY_FIVE);
+            const recentWeek = weekRes.capacityHistory.slice(-RECENT_CAPACITY_WEEK);
+            const fiveEvidence = recentFive.reduce((s, p) => s + capacityPointWeight(p), 0) || fiveRes.insight.capacity.points;
+            const weekScale = Math.min(ratioObs.ratio, 4);
+            const weekEvidence =
+              recentWeek.reduce((s, p) => s + Math.min(capacityPointWeight(p) * weekScale, 40), 0) ||
+              weekRes.insight.capacity.points * weekScale;
+            if (fiveEvidence + weekEvidence > 0) {
+              const steadyFiveUsd = Math.round(((fUsd * fiveEvidence + impliedFiveFromWeek * weekEvidence) / (fiveEvidence + weekEvidence)) * 100) / 100;
+              const steadyWeekUsd = Math.round(steadyFiveUsd * ratioObs.ratio * 100) / 100;
+              const applyAligned = (win: AgyWindowInsight, alignedUsd: number, origUsd: number) => {
+                const cap = win.capacity;
+                const remShare = Math.max(0, 100 - win.used) / 100;
+                cap.fullCostUsd = alignedUsd;
+                cap.remainingCostUsd = Math.round(alignedUsd * remShare * 100) / 100;
+                if (steadyBasis.steadyUsdPerToken && steadyBasis.steadyUsdPerToken > 0) {
+                  cap.fullTokens = Math.round(alignedUsd / steadyBasis.steadyUsdPerToken);
+                  cap.remainingTokens = Math.round(cap.fullTokens * remShare);
+                  if (steadyBasis.anchorLabel) cap.basisModel = steadyBasis.anchorLabel;
+                } else if (cap.fullTokens != null && origUsd > 0) {
+                  cap.fullTokens = Math.round(cap.fullTokens * (alignedUsd / origUsd));
+                  cap.remainingTokens = Math.round(cap.fullTokens * remShare);
+                }
+              };
+              applyAligned(fiveRes.insight, steadyFiveUsd, fUsd);
+              applyAligned(weekRes.insight, steadyWeekUsd, wUsd);
+            }
+          }
+        }
+      }
 
       const rawItems = lastModels.filter(
         (m) => group.models.includes(m.family) || group.models.includes(modelFamily(m.label || m.family)),
@@ -2621,7 +3204,7 @@ export class AntigravityQuota {
     });
 
     const kb = loadKnowledge();
-    const modelCapacities = buildModelCapacities(groups, lastModels, rows30, now);
+    const modelCapacities = buildModelCapacities(groups, lastModels, rows30, now, poolWeights);
 
     const insight: AgyInsight = {
       now,

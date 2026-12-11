@@ -17,12 +17,18 @@
   const U = 4;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
 
   const ACTIVE_HOLD_MS = 2600;
   const TAP_MS = 145;
   const MOUSE_BUSY_MS = 820;
-  const FLOAT_MS = 760;
+  const FLOAT_MS = 1080;
   const FLOAT_REDUCED_MS = 340;
+  const PRIVACY_FADE_MS = 120;
+  const COVER_RAMP_S = 0.34;
   const MAX_FLOATS = 14;
 
   /** 桌面点击命中范围（72×56 像素格坐标，覆盖悬浮键盘 + 右侧小鼠标）。 */
@@ -48,13 +54,22 @@
     padY: 5.5,
   };
   const MOUSE = {
-    baseX: 236,
+    baseX: 240,
     baseY: 195,
     rx: 17,
     ry: 20.5,
-    rangeX: 26, // ±13 逻辑单位（同向右移清晰流畅，又紧邻宠物不拉扯）
+    rangeX: 22, // ±11 逻辑单位（同向右移清晰流畅，满幅移动也与键盘保持安全间隙）
     rangeY: 13,
   };
+
+  /**
+   * 鼠标放在哪一侧（pet.json 的 desk.mouseSide）：
+   * - 'right'（默认）：画面右侧，画面右手握；
+   * - 'left'：画面左侧。键盘本来就转过来朝着宠物，画面左手就是它自己的右手，相当于真人右手用鼠标。
+   *   鼠标以键盘中线为轴镜像到左边；键盘和鼠标整体位置仍由 offsetX / offsetY / scale 决定。
+   */
+  function normMouseSide(side) { return side === 'left' ? 'left' : 'right'; }
+  function mouseBaseX(side) { return normMouseSide(side) === 'left' ? KB.cx * 2 - MOUSE.baseX : MOUSE.baseX; }
 
   function projectKb(u, v, bounceY = 0) {
     const halfH = KB.h / 2 - KB.padY;
@@ -223,7 +238,7 @@
     if (theme === 'dark') {
       return {
         shadow: 'rgba(0, 0, 0, 0.36)',
-        kbRim: '#11151d', kbBodyTop: '#242a36', kbBodyBot: '#1b202b', kbStroke: 'rgba(255,255,255,0.14)',
+        kbRim: '#11151d', kbBodyTop: '#242a36', kbBodyBot: '#1b202b', kbStroke: 'rgba(200, 214, 235, 0.28)',
         kbWell: '#141821',
         keyTop: '#f3f6fb', keySide: '#b8c1d1', keyStroke: '',
         keyActive: '#47d6a0', keyActiveSide: '#1f8f66',
@@ -232,7 +247,7 @@
         mouseLeft: '#47d6a0', mouseRight: '#ff8254',
         wheelWell: '#232833', wheel: '#7d879b', mouseLabel: 'rgba(92, 100, 114, 0.52)',
         floatSide: '#141923', floatTop: '#222938', floatStroke: 'rgba(71, 214, 160, 0.75)', floatText: '#f4f7fb',
-        privacyFill: 'rgba(15, 20, 32, 0.80)', privacyStroke: 'rgba(244, 114, 182, 0.55)', privacyText: '#fbcfe8',
+        privacyFill: 'rgba(14, 19, 32, 0.95)', privacyStroke: 'rgba(244, 114, 182, 0.75)', privacyText: '#fdf2f8',
         aiBg: 'rgba(26, 32, 44, 0.94)', aiStroke: 'rgba(148, 163, 184, 0.45)', aiAccent: '#47d6a0', aiWarn: '#f0b85a', aiDot: '#cbd5e1',
         glow: '#47d6a0',
       };
@@ -248,7 +263,7 @@
       mouseLeft: '#26b984', mouseRight: '#ff7b47',
       wheelWell: '#353a46', wheel: '#8b92a1', mouseLabel: 'rgba(92, 100, 114, 0.48)',
       floatSide: '#c6ccd6', floatTop: '#ffffff', floatStroke: 'rgba(38, 185, 132, 0.65)', floatText: '#1a202c',
-      privacyFill: 'rgba(24, 30, 44, 0.78)', privacyStroke: 'rgba(244, 114, 182, 0.58)', privacyText: '#ffe4ef',
+      privacyFill: 'rgba(18, 24, 38, 0.94)', privacyStroke: 'rgba(244, 114, 182, 0.72)', privacyText: '#fff1f7',
       aiBg: 'rgba(255, 255, 255, 0.95)', aiStroke: 'rgba(71, 85, 105, 0.32)', aiAccent: '#1d9b6e', aiWarn: '#d98e2b', aiDot: '#64748b',
       glow: '#26b984',
     };
@@ -261,12 +276,12 @@
         dp: {
           ...base,
           shadow: 'rgba(4, 7, 14, 0.42)',
-          kbRim: '#080a0f', kbBodyTop: '#242936', kbBodyBot: '#141821', kbStroke: 'rgba(255, 255, 255, 0.16)',
+          kbRim: '#080a0f', kbBodyTop: '#242936', kbBodyBot: '#141821', kbStroke: 'rgba(200, 214, 235, 0.30)',
           kbWell: '#0c0f16',
-          keyTop: '#313849', keySide: '#171c26', keyStroke: 'rgba(255, 255, 255, 0.08)',
+          keyTop: '#313849', keySide: '#171c26', keyStroke: 'rgba(200, 214, 235, 0.14)',
           keyActive: '#38bdf8', keyActiveSide: '#0369a1',
           mouseRim: '#080a0f', mouseTop: '#272d3b', mouseBot: '#161a24', mouseBtnIdle: '#2e3546',
-          mouseStroke: 'rgba(255, 255, 255, 0.18)', mouseSeam: 'rgba(6, 9, 14, 0.76)',
+          mouseStroke: 'rgba(200, 214, 235, 0.32)', mouseSeam: 'rgba(6, 9, 14, 0.76)',
           mouseLeft: '#38bdf8', mouseRight: '#a78bfa',
           wheelWell: '#0d1018', wheel: '#cbd5e1', mouseLabel: 'rgba(226, 232, 240, 0.46)',
           floatSide: '#0e121b', floatTop: '#1e2432', floatStroke: 'rgba(56, 189, 248, 0.78)', floatText: '#f8fafc',
@@ -358,7 +373,7 @@
       }
     }
     const images = pack?.images && typeof pack.images === 'object' ? pack.images : null;
-    return { id: pack?.id || baseId, base: baseId, dp, effects, images };
+    return { id: pack?.id || baseId, base: baseId, theme, dp, effects, images };
   }
 
   function isAnimatedStyle(styleId, deskPack) {
@@ -390,7 +405,11 @@
       this.rightPaw = { x: 204, y: 174, tx: 204, ty: 174, rot: 0, trot: 0, squash: 0 };
       this.leftTap = null;
       this.rightTap = null;
+      this.tapSeq = 0;
+      this.lastLeftKey = null;
+      this.lastRightKey = null;
       this.nativeRest = null; // 外部实时测量到的原生左右手默认位置
+      this.mouseSide = 'right'; // 鼠标在画面哪一侧（见 normMouseSide），由宠物包 desk.mouseSide 设置
 
       this.bodyShiftX = 0;
       this.bodyShiftTarget = 0;
@@ -403,6 +422,7 @@
       this.heldKeys = new Map();
       this.keyPress = new Map();
       this.floats = [];
+      this._fadingFloats = [];
       this.mouseBadges = [];
       this.lastFrameAt = 0;
     }
@@ -411,11 +431,24 @@
       return this.passwordActive || this.manualPrivacy;
     }
 
+    _snapshotFadingFloats(now) {
+      if (!this.floats.length) return;
+      this._fadingFloats = this.floats
+        .filter(item => (now - item.at) < FLOAT_MS)
+        .slice(-MAX_FLOATS)
+        .map(item => ({ ...item, fadeAt: now }));
+    }
+
     setPassword(active, now = Date.now()) {
       const next = Boolean(active);
       if (next === this.passwordActive) return false;
       this.passwordActive = next;
-      if (next) this._clearInputs();
+      if (next) {
+        this._snapshotFadingFloats(now);
+        this._clearInputs();
+      } else if (!this.covering) {
+        this._fadingFloats.length = 0;
+      }
       this.lastFrameAt = now;
       return true;
     }
@@ -424,9 +457,20 @@
       const next = Boolean(active);
       if (next === this.manualPrivacy) return false;
       this.manualPrivacy = next;
-      if (next) this._clearInputs();
+      if (next) {
+        this._snapshotFadingFloats(now);
+        this._clearInputs();
+      } else if (!this.covering) {
+        this._fadingFloats.length = 0;
+      }
       this.lastFrameAt = now;
       return true;
+    }
+
+    clearBubbles() {
+      this.floats.length = 0;
+      this._fadingFloats.length = 0;
+      this.mouseBadges.length = 0;
     }
 
     _clearInputs() {
@@ -437,6 +481,8 @@
       this.keyPress.clear();
       this.leftTap = null;
       this.rightTap = null;
+      this.lastLeftKey = null;
+      this.lastRightKey = null;
     }
 
     resetInput(now = Date.now()) {
@@ -445,7 +491,18 @@
       this.mouseRight = false;
       this.mouseLeftPress = 0;
       this.mouseRightPress = 0;
+      this.mouseClickAt = 0;
       this.activeUntil = 0;
+      this.lastKeyAt = 0;
+      this.lastMouseActiveAt = 0;
+      this.bodyShiftX = 0;
+      this.bodyShiftTarget = 0;
+      this.bodyTilt = 0;
+      this.bodyTiltTarget = 0;
+      this.bodyBob = 0;
+      this.kbBounce = 0;
+      this.coverT = 0;
+      this._fadingFloats.length = 0;
       this._clearInputs();
       this.lastFrameAt = now;
     }
@@ -481,19 +538,29 @@
         this.mouseClickAt = now;
         this.lastMouseActiveAt = now;
         this.activeUntil = Math.max(this.activeUntil, now + ACTIVE_HOLD_MS);
-        this.rightPaw.squash = Math.max(this.rightPaw.squash, 0.72);
+        const mirror = this.mouseSide === 'left';
+        const mousePaw = mirror ? this.leftPaw : this.rightPaw;
+        mousePaw.squash = Math.max(mousePaw.squash, 0.72);
         this.bodyBob = Math.min(1, this.bodyBob + 0.35);
         if (!this.covering) {
-          const mp = this.mousePos();
-          if (lDown) this._pushMouseBadge('LMB', 'left', mp.x - 8, mp.y - 24, now);
-          if (rDown) this._pushMouseBadge('RMB', 'right', mp.x + 8, mp.y - 24, now);
+          // 鼠标在左侧时整只鼠标是镜像的：左键在画面右半边；同时记录点击时鼠标中心坐标供紧凑避手排版使用
+          const mp = this.mousePos(), bs = mirror ? -1 : 1;
+          if (lDown) this._pushMouseBadge('LMB', 'left', mp.x - 8 * bs, mp.y - 24, now, mp.x, mp.y);
+          if (rDown) this._pushMouseBadge('RMB', 'right', mp.x + 8 * bs, mp.y - 24, now, mp.x, mp.y);
         }
       }
       return changed || lDown || rDown;
     }
 
-    _pushMouseBadge(label, side, x, y, now) {
-      this.mouseBadges.push({ label, side, x, y, at: now });
+    _pushMouseBadge(label, side, x, y, now, mx = null, my = null) {
+      const badge = { label, side, x, y, at: now };
+      if (Number.isFinite(mx) && Number.isFinite(my)) {
+        badge.mx = mx;
+        badge.my = my;
+      }
+      const dupIdx = this.mouseBadges.findIndex(item => item.side === side);
+      if (dupIdx >= 0) this.mouseBadges.splice(dupIdx, 1);
+      this.mouseBadges.push(badge);
       if (this.mouseBadges.length > 2) this.mouseBadges.shift();
     }
 
@@ -516,19 +583,22 @@
       this.kbBounce = Math.min(1.0, this.kbBounce + 0.55);
 
       const normX = clamp((kr.cx - KB.cx) / (KB.w * 0.48), -1, 1);
-      const mouseBusy = this.mouseLeft || this.mouseRight || (now - this.lastMouseActiveAt < MOUSE_BUSY_MS);
+      const mouseBusy = this.mouseLeft || this.mouseRight || (this.lastMouseActiveAt > 0 && now - this.lastMouseActiveAt < MOUSE_BUSY_MS);
 
-      this.pressed.push({ row: kr.r, col: clamp(Math.round(ev.col || 0), 0, 8), slot: kr.sIdx, at: now });
+      const rawHand = ev.hand === 'right' ? 'right' : 'left';
+      this.pressed.push({ row: kr.r, col: clamp(Math.round(ev.col || 0), 0, 8), slot: kr.sIdx, key: label, rawHand, at: now });
       if (this.pressed.length > 12) this.pressed.shift();
       this.keyPress.set(slotKey, 1);
 
       // 键盘已 180° 面向宠物：按键帽在画面上的左右区自动选同侧小手（避免双臂交叉），正在用鼠标时由画面左手代敲
+      const mouseOnLeft = this.mouseSide === 'left';
       let useHand = kr.cx < KB.cx ? 'left' : 'right';
-      if (mouseBusy) useHand = 'left';
+      if (mouseBusy) useHand = mouseOnLeft ? 'right' : 'left';
 
       let tx, ty;
       if (useHand === 'left') {
-        tx = clamp(kr.cx, 46, mouseBusy ? 168 : 132);
+        this.lastLeftKey = { x: kr.cx, y: kr.cy, at: now, seq: ++this.tapSeq, key: label, row: kr.r, col: clamp(Math.round(ev.col || 0), 0, 8) };
+        tx = clamp(kr.cx, 46, mouseBusy && !mouseOnLeft ? 168 : 132);
         ty = clamp(kr.cy - 2, 174, 204);
         if (!this.leftTap || now >= this.leftTap.at) {
           this.leftTap = { x: tx, y: ty, at: now };
@@ -540,7 +610,8 @@
           this.leftPaw.squash = 1.0;
         }
       } else {
-        tx = clamp(kr.cx, 122, 196);
+        this.lastRightKey = { x: kr.cx, y: kr.cy, at: now, seq: ++this.tapSeq, key: label, row: kr.r, col: clamp(Math.round(ev.col || 0), 0, 8) };
+        tx = clamp(kr.cx, mouseBusy && mouseOnLeft ? 72 : 122, 196);
         ty = clamp(kr.cy - 2, 174, 204);
         if (!this.rightTap || now >= this.rightTap.at) {
           this.rightTap = { x: tx, y: ty, at: now };
@@ -554,7 +625,7 @@
       }
 
       if (ev.hold === true) {
-        this.heldKeys.set(holdId, { slotKey, hand: useHand, x: tx, y: ty, at: now });
+        this.heldKeys.set(holdId, { slotKey, hand: useHand, key: label, rawHand, x: tx, y: ty, kx: kr.cx, ky: kr.cy, row: kr.r, col: clamp(Math.round(ev.col || 0), 0, 8), at: now });
       }
 
       if (!mouseBusy) {
@@ -563,9 +634,9 @@
       }
 
       const isSpace = label === '␣';
-      const rot = ((this.floats.length % 3) - 1) * 0.055;
+      const rot = ((this.floats.length % 3) - 1) * 0.045;
       this.floats.push({ key: label, isSpace, x: kr.cx, y: 162, rot, at: now });
-      if (this.floats.length > MAX_FLOATS) this.floats.shift();
+      while (this.floats.length > MAX_FLOATS) this.floats.shift();
       return true;
     }
 
@@ -576,12 +647,18 @@
       const kr = keyRect(ev.row, ev.col);
       const holdId = `${kr.r}:${clamp(Math.round(ev.col || 0), 0, 8)}:${label}`;
       if (!this.heldKeys.delete(holdId)) return false;
+      this.lastKeyAt = now;
       this.activeUntil = Math.max(this.activeUntil, now + 900);
       return true;
     }
 
-    isUserActive(now = Date.now()) {
-      return now < this.activeUntil || this.mouseLeft || this.mouseRight || (!this.covering && this.heldKeys.size > 0);
+    isUserActive(now = Date.now(), holdMs = 0) {
+      const h = Number(holdMs) > 0 ? Number(holdMs) : 0;
+      const lastAt = Math.max(this.lastKeyAt, this.lastMouseActiveAt);
+      const timeActive = h > 0
+        ? (lastAt > 0 && now - lastAt < h)
+        : (now < this.activeUntil);
+      return timeActive || this.mouseLeft || this.mouseRight || (!this.covering && this.heldKeys.size > 0);
     }
 
     bodyTransform(scale = 2, now = Date.now(), reducedMotion = false) {
@@ -602,51 +679,70 @@
       const dt = dtMs / 1000;
       this.lastFrameAt = now;
 
-      const mk = 1 - Math.exp(-dt * 24);
+      const mk = reducedMotion ? 1 : (1 - Math.exp(-dt * 24));
       this.smx = lerp(this.smx, this.mx, mk);
       this.smy = lerp(this.smy, this.my, mk);
 
-      const btnRate = 1 - Math.exp(-dt * 26);
+      const btnRate = reducedMotion ? 1 : (1 - Math.exp(-dt * 26));
       this.mouseLeftPress = lerp(this.mouseLeftPress, this.mouseLeft ? 1 : 0, btnRate);
       this.mouseRightPress = lerp(this.mouseRightPress, this.mouseRight ? 1 : 0, btnRate);
       if (this.mouseLeftPress < 0.01 && !this.mouseLeft) this.mouseLeftPress = 0;
       if (this.mouseRightPress < 0.01 && !this.mouseRight) this.mouseRightPress = 0;
 
       const targetCover = this.covering ? 1 : 0;
-      const ck = reducedMotion ? 1 : (1 - Math.exp(-dt * 16));
-      this.coverT = lerp(this.coverT, targetCover, ck);
-      if (Math.abs(this.coverT - targetCover) < 0.015) this.coverT = targetCover;
+      if (reducedMotion) {
+        this.coverT = targetCover;
+      } else {
+        // 340ms 均匀过渡配合 drawKeyboard smoothstep，杜绝进出隐私态单帧 6%+ 键盘暗幕跳变
+        const coverStep = dt / COVER_RAMP_S;
+        if (targetCover > this.coverT) this.coverT = Math.min(1, this.coverT + coverStep);
+        else if (targetCover < this.coverT) this.coverT = Math.max(0, this.coverT - coverStep);
+      }
 
       const hasHeld = !this.covering && this.heldKeys.size > 0;
       if (hasHeld) this.activeUntil = Math.max(this.activeUntil, now + ACTIVE_HOLD_MS);
-      const typingNow = !this.covering && (now - this.lastKeyAt < 340 || hasHeld);
-      const mouseBusy = !this.covering && (this.mouseLeft || this.mouseRight || now - this.lastMouseActiveAt < MOUSE_BUSY_MS);
-      const mouseMovingNow = !this.covering && (this.mouseLeft || this.mouseRight || now - this.lastMouseActiveAt < 280);
+      const typingNow = !this.covering && ((this.lastKeyAt > 0 && now - this.lastKeyAt < 340) || hasHeld);
+      const mouseBusy = !this.covering && (this.mouseLeft || this.mouseRight || (this.lastMouseActiveAt > 0 && now - this.lastMouseActiveAt < MOUSE_BUSY_MS));
+      const mouseMovingNow = !this.covering && (this.mouseLeft || this.mouseRight || (this.lastMouseActiveAt > 0 && now - this.lastMouseActiveAt < 280));
       if (this.covering) {
         this.bodyShiftTarget = 0;
         this.bodyTiltTarget = 0;
       } else if (mouseMovingNow) {
-        // 仅在主动操作鼠标时轻微侧移，保持脑袋端正不歪斜
-        this.bodyShiftTarget = 4.5 + (this.smx - 0.5) * 3.2;
+        // 仅在主动操作鼠标时轻微侧移（朝鼠标那边），保持脑袋端正不歪斜
+        this.bodyShiftTarget = this.mouseSide === 'left' ? -4.5 + (this.smx - 0.5) * 3.2 : 4.5 + (this.smx - 0.5) * 3.2;
         this.bodyTiltTarget = 0;
       } else if (!typingNow) {
         this.bodyShiftTarget = 0;
         this.bodyTiltTarget = 0;
       }
-      const bk = 1 - Math.exp(-dt * 11);
-      this.bodyShiftX = lerp(this.bodyShiftX, this.bodyShiftTarget, bk);
-      this.bodyTilt = lerp(this.bodyTilt, this.bodyTiltTarget, bk);
-      if (Math.abs(this.bodyShiftX) < 0.05 && this.bodyShiftTarget === 0) this.bodyShiftX = 0;
-      if (Math.abs(this.bodyTilt) < 0.05 && this.bodyTiltTarget === 0) this.bodyTilt = 0;
-      this.bodyBob *= Math.exp(-dt * 14);
-      if (this.bodyBob < 0.01) this.bodyBob = 0;
-      this.kbBounce *= Math.exp(-dt * 18);
-      if (this.kbBounce < 0.01) this.kbBounce = 0;
+      if (reducedMotion) {
+        this.bodyShiftX = 0;
+        this.bodyShiftTarget = 0;
+        this.bodyTilt = 0;
+        this.bodyTiltTarget = 0;
+        this.bodyBob = 0;
+        this.kbBounce = 0;
+      } else {
+        const bk = 1 - Math.exp(-dt * 11);
+        this.bodyShiftX = lerp(this.bodyShiftX, this.bodyShiftTarget, bk);
+        this.bodyTilt = lerp(this.bodyTilt, this.bodyTiltTarget, bk);
+        if (Math.abs(this.bodyShiftX) < 0.05 && this.bodyShiftTarget === 0) this.bodyShiftX = 0;
+        if (Math.abs(this.bodyTilt) < 0.05 && this.bodyTiltTarget === 0) this.bodyTilt = 0;
+        this.bodyBob *= Math.exp(-dt * 14);
+        if (this.bodyBob < 0.01) this.bodyBob = 0;
+        this.kbBounce *= Math.exp(-dt * 18);
+        if (this.kbBounce < 0.01) this.kbBounce = 0;
+      }
 
       const floatLife = reducedMotion ? FLOAT_REDUCED_MS : FLOAT_MS;
+      const badgeLife = reducedMotion ? 260 : 520;
       this.pressed = this.pressed.filter(item => now - item.at < TAP_MS);
       this.floats = this.floats.filter(item => now - item.at < floatLife);
-      this.mouseBadges = this.mouseBadges.filter(item => now - item.at < 520);
+      if (reducedMotion) this._fadingFloats.length = 0;
+      else if (this._fadingFloats.length) {
+        this._fadingFloats = this._fadingFloats.filter(item => now - item.fadeAt < PRIVACY_FADE_MS);
+      }
+      this.mouseBadges = this.mouseBadges.filter(item => now - item.at < badgeLife);
 
       const heldSlots = new Set();
       let heldLeft = null, heldRight = null;
@@ -678,13 +774,21 @@
       const leftActive = !this.covering && this.leftTap && now - this.leftTap.at < TAP_MS;
       const rightActive = !this.covering && this.rightTap && now - this.rightTap.at < TAP_MS;
       const rightTyping = !this.covering && ((this.rightTap && now - this.rightTap.at < TAP_MS + 180) || Boolean(heldRight));
-      const rightOnMouse = !rightTyping && mouseBusy;
+      const leftTyping = !this.covering && ((this.leftTap && now - this.leftTap.at < TAP_MS + 180) || Boolean(heldLeft));
+      const mouseOnLeft = this.mouseSide === 'left';
+      const rightOnMouse = !mouseOnLeft && !rightTyping && mouseBusy;
+      const leftOnMouse = mouseOnLeft && !leftTyping && mouseBusy;
+      const clickDrop = Math.max(this.mouseLeftPress, this.mouseRightPress) * 2.4;
 
       // 默认待机时：尽量贴近宠物自己原本的小手位置（Clawd 就在身侧、松鼠/仓鼠在胸前桌沿）！
       const restL = this.nativeRest?.left || { x: 86 + this.bodyShiftX * 1.6, y: 170 };
       const restR = this.nativeRest?.right || { x: 186 + this.bodyShiftX * 1.6, y: 170 };
 
-      if (leftActive) {
+      if (leftOnMouse) {
+        this.leftPaw.tx = mp.x + 1;
+        this.leftPaw.ty = mp.y - 4 + clickDrop;
+        this.leftPaw.trot = -0.08 + (this.smx - 0.5) * 0.16;
+      } else if (leftActive) {
         this.leftPaw.tx = this.leftTap.x;
         this.leftPaw.ty = this.leftTap.y;
         this.leftPaw.trot = -0.34;
@@ -699,7 +803,6 @@
       }
 
       if (rightOnMouse) {
-        const clickDrop = Math.max(this.mouseLeftPress, this.mouseRightPress) * 2.4;
         this.rightPaw.tx = mp.x - 1;
         this.rightPaw.ty = mp.y - 4 + clickDrop;
         this.rightPaw.trot = 0.08 + (this.smx - 0.5) * 0.16;
@@ -724,12 +827,18 @@
       this.rightPaw.x = lerp(this.rightPaw.x, this.rightPaw.tx, pk);
       this.rightPaw.y = lerp(this.rightPaw.y, this.rightPaw.ty, pk);
       this.rightPaw.rot = lerp(this.rightPaw.rot, this.rightPaw.trot, pk);
-      this.leftPaw.squash *= Math.exp(-dt * 15);
-      this.rightPaw.squash *= Math.exp(-dt * 15);
-      if (this.leftPaw.squash < 0.01) this.leftPaw.squash = 0;
-      if (this.rightPaw.squash < 0.01) this.rightPaw.squash = 0;
+      if (reducedMotion) {
+        this.leftPaw.squash = 0;
+        this.rightPaw.squash = 0;
+      } else {
+        this.leftPaw.squash *= Math.exp(-dt * 15);
+        this.rightPaw.squash *= Math.exp(-dt * 15);
+        if (this.leftPaw.squash < 0.01) this.leftPaw.squash = 0;
+        if (this.rightPaw.squash < 0.01) this.rightPaw.squash = 0;
+      }
 
       return this.floats.length > 0
+        || this._fadingFloats.length > 0
         || this.mouseBadges.length > 0
         || decayingKey
         || !!this.leftTap
@@ -751,7 +860,7 @@
 
     mousePos() {
       return {
-        x: Math.round((MOUSE.baseX + (this.smx - 0.5) * MOUSE.rangeX) * 10) / 10,
+        x: Math.round((mouseBaseX(this.mouseSide) + (this.smx - 0.5) * MOUSE.rangeX) * 10) / 10,
         y: Math.round((MOUSE.baseY + (this.smy - 0.5) * MOUSE.rangeY) * 10) / 10,
       };
     }
@@ -802,7 +911,7 @@
     const { dp, effects, images, base } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
     const hoverY = effects.hoverFloat ? (reducedMotion ? -2.6 : -3.0 + Math.sin(now * 0.0032) * 1.5) : 0;
-    const bounce = state.kbBounce * 2.2;
+    const bounce = reducedMotion ? 0 : state.kbBounce * 2.2;
     const cy = KB.cy + bounce + hoverY;
     const halfH = KB.h / 2;
     const rimDrop = effects.slimKeys ? 1.8 : 3.0;
@@ -876,11 +985,13 @@
       trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
       ctx.fill();
 
-      // 金属机身顶缘高光（苹果银铝 / 曜石黑专属细节）
-      if (effects.slimKeys || base === 'obsidian') {
+      // 金属机身顶缘高光（苹果银铝 / 曜石黑 / 深色主题专属细节，增强暗底轮廓分离度）
+      if (effects.slimKeys || base === 'obsidian' || resolved.theme === 'dark') {
         ctx.save();
-        ctx.strokeStyle = effects.slimKeys ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.18)';
-        ctx.lineWidth = 1.0;
+        ctx.strokeStyle = effects.slimKeys
+          ? 'rgba(255, 255, 255, 0.85)'
+          : (base === 'obsidian' ? 'rgba(210, 224, 245, 0.28)' : 'rgba(200, 214, 235, 0.22)');
+        ctx.lineWidth = 1.05;
         ctx.beginPath();
         ctx.moveTo(KB.cx - KB.topHalfW + cornerR + 2, cy - halfH + 1.0);
         ctx.lineTo(KB.cx + KB.topHalfW - cornerR - 2, cy - halfH + 1.0);
@@ -888,7 +999,7 @@
         ctx.restore();
       }
 
-      // 机身边框（电竞 RGB 流光边框 / 未来悬浮发光边框 / 标准描边）
+      // 机身边框（电竞 RGB 流光边框 / 未来悬浮发光边框 / 曜石黑与深色主题清晰冷灰外沿 / 标准描边）
       ctx.save();
       if (effects.rgbBorder) {
         ctx.strokeStyle = makeRgbGradient(ctx, KB.cx - KB.botHalfW, cy, KB.cx + KB.botHalfW, cy, hue, 96, 62);
@@ -900,7 +1011,7 @@
         ctx.lineWidth = 1.5;
       } else {
         ctx.strokeStyle = dp.kbStroke;
-        ctx.lineWidth = 1.4;
+        ctx.lineWidth = (base === 'obsidian' || resolved.theme === 'dark') ? 1.65 : 1.4;
       }
       trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
       ctx.stroke();
@@ -1035,21 +1146,68 @@
       }
     }
 
-    if (state.coverT > 0.08) {
+    if (state.coverT > 0.01) {
+      const coverEase = smoothstep(0, 1, state.coverT);
+      const labelAlpha = smoothstep(0.30, 0.95, state.coverT);
       ctx.save();
-      ctx.globalAlpha = state.coverT;
+      ctx.globalAlpha *= coverEase;
+      // 完整齐平覆盖键盘主体梯形，杜绝半截白键帽露边且绝不越界切到鼠标
       ctx.fillStyle = dp.privacyFill;
-      ctx.strokeStyle = dp.privacyStroke;
-      ctx.lineWidth = 1.4;
-      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW - 2, KB.botHalfW - 2, halfH - 1.5, 6);
+      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
       ctx.fill();
+
+      // 顶部柔和磨砂反光条
+      ctx.save();
+      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
+      ctx.clip();
+      const sheen = ctx.createLinearGradient(KB.cx, cy - halfH, KB.cx, cy + 2);
+      sheen.addColorStop(0, 'rgba(255, 255, 255, 0.10)');
+      sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = sheen;
+      ctx.fillRect(KB.cx - KB.botHalfW, cy - halfH, KB.botHalfW * 2, halfH + 2);
+      ctx.restore();
+
+      ctx.strokeStyle = dp.privacyStroke;
+      ctx.lineWidth = 1.45;
+      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW - 0.6, KB.botHalfW - 0.6, halfH - 0.6, Math.max(2, cornerR - 0.6));
       ctx.stroke();
 
-      ctx.font = '700 10px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
-      ctx.fillStyle = dp.privacyText;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(en ? '🔒 Privacy Mode' : '🔒 隐私保护中', KB.cx, cy + 0.5);
+      // 矢量小锁图标 + 居中粗体文案随暗幕缓入（2x 与 1x 均清晰锐利，无单帧闪跳）
+      if (labelAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha *= labelAlpha;
+        const label = en ? 'Privacy Mode' : '隐私保护中';
+        const fontSize = en ? 11.5 : 12.5;
+        ctx.font = `700 ${fontSize}px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif`;
+        const tw = ctx.measureText(label).width;
+        const iconW = 9.5;
+        const gap = 5.0;
+        const startX = KB.cx - (iconW + gap + tw) / 2;
+        const lockCx = startX + iconW / 2;
+        const lockCy = cy + 0.4;
+
+        ctx.strokeStyle = dp.privacyText;
+        ctx.lineWidth = 1.55;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(lockCx, lockCy - 2.2, 2.5, Math.PI, 0);
+        ctx.stroke();
+
+        ctx.fillStyle = dp.privacyText;
+        roundRect(ctx, lockCx - 4.0, lockCy - 1.8, 8.0, 6.2, 1.5);
+        ctx.fill();
+
+        ctx.fillStyle = dp.privacyFill;
+        ctx.beginPath();
+        ctx.arc(lockCx, lockCy + 1.2, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = dp.privacyText;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, startX + iconW + gap, cy + 0.8);
+        ctx.restore();
+      }
       ctx.restore();
     }
 
@@ -1064,15 +1222,19 @@
 
     const mp = state.mousePos();
     const mx = mp.x;
-    const my = mp.y + state.kbBounce * 1.4 + hoverY;
+    const my = mp.y + (reducedMotion ? 0 : state.kbBounce * 1.4) + hoverY;
     const rx = effects.magicMouse ? 15.2 : MOUSE.rx;
     const ry = effects.magicMouse ? 20.6 : MOUSE.ry;
-    const lPress = state.mouseLeftPress;
-    const rPress = state.mouseRightPress;
+    // 下面按画面左/右半边画键：鼠标在左侧（镜像）时画面左半边是右键
+    const mirrorBtn = state.mouseSide === 'left';
+    const lPress = mirrorBtn ? state.mouseRightPress : state.mouseLeftPress;
+    const rPress = mirrorBtn ? state.mouseLeftPress : state.mouseRightPress;
+    const colL = mirrorBtn ? dp.mouseRight : dp.mouseLeft;
+    const colR = mirrorBtn ? dp.mouseLeft : dp.mouseRight;
 
     ctx.save();
     ctx.translate(mx, my);
-    ctx.rotate(0.04 + (state.smx - 0.5) * 0.08);
+    ctx.rotate(reducedMotion ? 0.04 : 0.04 + (state.smx - 0.5) * 0.08);
 
     // 1. 阴影 / 未来悬浮能量环 / RGB 底光
     if (effects.hoverFloat) {
@@ -1112,12 +1274,12 @@
       ctx.clip();
       ctx.drawImage(customMouseImg, -rx, -ry, rx * 2, ry * 2);
       if (lPress > 0.08) {
-        ctx.fillStyle = dp.mouseLeft;
+        ctx.fillStyle = colL;
         ctx.globalAlpha = 0.42 * lPress;
         ctx.fillRect(-rx - 1, -1, rx + 1, ry + 2);
       }
       if (rPress > 0.08) {
-        ctx.fillStyle = dp.mouseRight;
+        ctx.fillStyle = colR;
         ctx.globalAlpha = 0.42 * rPress;
         ctx.fillRect(0, -1, rx + 1, ry + 2);
       }
@@ -1148,13 +1310,13 @@
     if (effects.magicMouse) {
       // 苹果无缝触控鼠标（Magic Mouse）：极简一体玻璃顶面 + 细腻触控微标，点击时泛出柔光触控区
       if (lPress > 0.08) {
-        ctx.fillStyle = dp.mouseLeft;
+        ctx.fillStyle = colL;
         ctx.globalAlpha = 0.30 * lPress;
         ctx.fillRect(-rx - 2, -1, rx + 2, ry + 3);
         ctx.globalAlpha = 1;
       }
       if (rPress > 0.08) {
-        ctx.fillStyle = dp.mouseRight;
+        ctx.fillStyle = colR;
         ctx.globalAlpha = 0.30 * rPress;
         ctx.fillRect(0, -1, rx + 2, ry + 3);
         ctx.globalAlpha = 1;
@@ -1191,7 +1353,7 @@
       ctx.lineTo(0, ry + 2);
       ctx.lineTo(-rx - 2, ry + 2);
       ctx.closePath();
-      ctx.fillStyle = lPress > 0.08 ? dp.mouseLeft : dp.mouseBtnIdle;
+      ctx.fillStyle = lPress > 0.08 ? colL : dp.mouseBtnIdle;
       ctx.fill();
       if (lPress > 0.08) {
         ctx.fillStyle = `rgba(12, 18, 26, ${(0.18 * lPress).toFixed(3)})`;
@@ -1204,7 +1366,7 @@
       ctx.lineTo(rx + 2, ry + 2);
       ctx.lineTo(0, ry + 2);
       ctx.closePath();
-      ctx.fillStyle = rPress > 0.08 ? dp.mouseRight : dp.mouseBtnIdle;
+      ctx.fillStyle = rPress > 0.08 ? colR : dp.mouseBtnIdle;
       ctx.fill();
       if (rPress > 0.08) {
         ctx.fillStyle = `rgba(12, 18, 26, ${(0.18 * rPress).toFixed(3)})`;
@@ -1256,13 +1418,23 @@
       roundRect(ctx, -1.5, 4.8, 3.0, 6.8, 1.5);
       ctx.fill();
 
+      // 曜石黑掌托上缘微高光，防止深色背景下鼠标轮廓隐身
+      if (resolved.base === 'obsidian') {
+        ctx.strokeStyle = 'rgba(210, 224, 245, 0.24)';
+        ctx.lineWidth = 1.1;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx - 1.2, ry - 1.2, 0, -Math.PI * 0.82, -Math.PI * 0.18);
+        ctx.stroke();
+      }
+
       ctx.font = '800 7px "Segoe UI", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = lPress > 0.15 ? '#ffffff' : dp.mouseLabel;
-      ctx.fillText('L', -6.8, 12.6 + lPress * 0.8);
+      ctx.fillText(mirrorBtn ? 'R' : 'L', -6.8, 12.6 + lPress * 0.8);
       ctx.fillStyle = rPress > 0.15 ? '#ffffff' : dp.mouseLabel;
-      ctx.fillText('R', 6.8, 12.6 + rPress * 0.8);
+      ctx.fillText(mirrorBtn ? 'L' : 'R', 6.8, 12.6 + rPress * 0.8);
     }
 
     ctx.restore();
@@ -1278,7 +1450,7 @@
       ctx.lineWidth = 1.45;
     } else {
       ctx.strokeStyle = dp.mouseStroke;
-      ctx.lineWidth = 1.45;
+      ctx.lineWidth = (resolved.base === 'obsidian' || resolved.theme === 'dark') ? 1.65 : 1.45;
     }
     ctx.beginPath();
     ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
@@ -1447,8 +1619,8 @@
     ctx.restore();
   }
 
-  function drawAiIndicator(ctx, dp, phase, subagents, now) {
-    const tick = Math.floor(now / 280);
+  function drawAiIndicator(ctx, dp, phase, subagents, now, reducedMotion = false) {
+    const tick = reducedMotion ? 0 : Math.floor(now / 280);
     ctx.save();
     ctx.fillStyle = dp.aiBg;
     ctx.strokeStyle = dp.aiStroke;
@@ -1493,117 +1665,178 @@
     ctx.restore();
   }
 
-  function drawBubbles(ctx, state, dp, now, reducedMotion, offsetY = 0) {
-    if (state.covering) return;
+  /**
+   * 按键飘字与鼠标按键标签。compact：Live2D 精细形象用的小号版本——气泡缩到 0.66 倍、上浮克制、弹出不夸张，
+   * 不抢角色本身的戏。位置与大小同步跟随 petDesk 的 offsetX / offsetY / scale，按键飘字与 LMB / RMB 均对齐对应键位/鼠标按键正上方。
+   */
+  function drawBubbles(ctx, state, dp, now, reducedMotion, offsetY = 0, offsetX = 0, compact = false, kbScale = 1, theme = 'light') {
+    const privFading = Boolean(state.covering && !reducedMotion && state._fadingFloats?.length);
+    if (state.covering && !privFading) return;
+    const scLayout = clamp(Number.isFinite(Number(kbScale)) ? Number(kbScale) : 1, 0.5, 1.25);
+    const hasTransform = offsetX !== 0 || offsetY !== 0 || scLayout !== 1;
+    const mapPt = (x, y) => (hasTransform
+      ? { x: LW / 2 + offsetX + (x - LW / 2) * scLayout, y: KB.cy + offsetY + (y - KB.cy) * scLayout }
+      : { x, y });
+    const keySizeScale = lerp(1, scLayout, 0.6);
+    const mouseSizeScale = lerp(1, scLayout, 0.5);
+    const k = (compact ? 0.66 : 1) * keySizeScale;
+    const liftScale = clamp(scLayout, 0.55, 1.25);
+    const marginX = Math.max(12, Math.ceil(22 * keySizeScale));
 
-    if (state.floats.length) {
+    const floatSource = privFading ? state._fadingFloats : state.floats;
+    if (floatSource.length) {
       const life = reducedMotion ? FLOAT_REDUCED_MS : FLOAT_MS;
-      ctx.save();
-      ctx.font = '700 12.5px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-
-      for (const item of state.floats) {
-        const u = clamp((now - item.at) / life, 0, 1);
-        const ease = 1 - Math.pow(1 - u, 2.3);
-        const alpha = u < 0.72 ? 1 : clamp((1 - u) / 0.28, 0, 1);
-        let sc = 1;
-        if (!reducedMotion) {
-          if (u < 0.14) sc = 0.62 + Math.sin((u / 0.14) * Math.PI * 0.65) * 0.44;
-          else if (u > 0.76) sc = 1 - ((u - 0.76) / 0.24) * 0.10;
-        }
-        const lift = reducedMotion ? 26 * ease : 92 * ease;
-        const cx = clamp(item.x, 22, LW - 22);
-        const cy = Math.max(20, item.y + offsetY - lift);
-
-        const tw = ctx.measureText(item.key).width;
-        const boxW = item.isSpace ? 40 : Math.max(24, Math.ceil(tw + 13));
-        const boxH = 23;
-        const bx = -boxW / 2, by = -boxH / 2;
-
+      const activeFloats = floatSource
+        .filter(item => (now - item.at) < life && (!privFading || (now - item.fadeAt) < PRIVACY_FADE_MS))
+        .slice(-MAX_FLOATS);
+      if (activeFloats.length) {
         ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.translate(cx, cy);
-        ctx.rotate(reducedMotion ? 0 : item.rot);
-        ctx.scale(sc, sc);
+        ctx.font = '700 12.5px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
 
-        ctx.fillStyle = dp.floatSide;
-        roundRect(ctx, bx, by + 2.4, boxW, boxH, 5.5);
-        ctx.fill();
+        for (const item of activeFloats) {
+          const u = clamp((now - item.at) / life, 0, 1);
+          const ease = 1 - Math.pow(1 - u, 2.3);
+          const baseAlpha = u < 0.72 ? 1 : clamp((1 - u) / 0.28, 0, 1);
+          const privFade = privFading ? clamp(1 - (now - item.fadeAt) / PRIVACY_FADE_MS, 0, 1) : 1;
+          const alpha = baseAlpha * privFade;
+          let sc = 1;
+          if (!reducedMotion) {
+            if (u < 0.14) sc = compact ? 0.8 + Math.sin((u / 0.14) * Math.PI * 0.65) * 0.22 : 0.62 + Math.sin((u / 0.14) * Math.PI * 0.65) * 0.44;
+            else if (u > 0.76) sc = 1 - ((u - 0.76) / 0.24) * 0.10;
+          }
+          const pt = mapPt(item.x, item.y);
+          const lift = reducedMotion ? 0 : (compact ? 38 : 92) * liftScale * ease;
+          const tw = ctx.measureText(item.key).width;
+          const boxW = item.isSpace ? 40 : Math.max(24, Math.ceil(tw + 13));
+          const boxH = 23;
+          const drawScale = sc * k;
+          const cx = clamp(pt.x, marginX, LW - marginX);
+          const cy = Math.max(18, pt.y - lift);
+          const bx = -boxW / 2, by = -boxH / 2;
 
-        ctx.fillStyle = dp.floatTop;
-        ctx.strokeStyle = dp.floatStroke;
-        ctx.lineWidth = 1.25;
-        roundRect(ctx, bx, by, boxW, boxH - 1.2, 5.5);
-        ctx.fill();
-        ctx.stroke();
+          ctx.save();
+          ctx.globalAlpha *= alpha;
+          ctx.translate(cx, cy);
+          ctx.rotate(reducedMotion ? 0 : item.rot * (compact ? 0.6 : 1));
+          ctx.scale(drawScale, drawScale);
 
-        if (item.isSpace) {
-          ctx.strokeStyle = dp.floatText;
-          ctx.lineWidth = 1.65;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.beginPath();
-          ctx.moveTo(-9, -1);
-          ctx.lineTo(-9, 2.4);
-          ctx.lineTo(9, 2.4);
-          ctx.lineTo(9, -1);
+          ctx.fillStyle = dp.floatSide;
+          roundRect(ctx, bx, by + 2.4, boxW, boxH, 5.5);
+          ctx.fill();
+
+          ctx.fillStyle = dp.floatTop;
+          ctx.strokeStyle = dp.floatStroke;
+          ctx.lineWidth = 1.25;
+          roundRect(ctx, bx, by, boxW, boxH - 1.2, 5.5);
+          ctx.fill();
           ctx.stroke();
-        } else {
-          ctx.fillStyle = dp.floatText;
-          ctx.fillText(item.key, 0, -0.3);
+
+          if (item.isSpace) {
+            ctx.strokeStyle = dp.floatText;
+            ctx.lineWidth = 1.65;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(-9, -1);
+            ctx.lineTo(-9, 2.4);
+            ctx.lineTo(9, 2.4);
+            ctx.lineTo(9, -1);
+            ctx.stroke();
+          } else {
+            ctx.fillStyle = dp.floatText;
+            ctx.fillText(item.key, 0, -0.3);
+          }
+          ctx.restore();
         }
         ctx.restore();
       }
-      ctx.restore();
     }
 
-    if (state.mouseBadges.length) {
-      ctx.save();
-      ctx.font = '800 8.5px "Segoe UI", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      for (const b of state.mouseBadges) {
-        const u = clamp((now - b.at) / 520, 0, 1);
-        const alpha = u < 0.65 ? 1 : clamp((1 - u) / 0.35, 0, 1);
-        const lift = (reducedMotion ? 8 : 26) * (1 - Math.pow(1 - u, 2));
-        const cx = clamp(b.x, 22, LW - 22);
-        const cy = Math.max(16, b.y + offsetY - lift);
+    if (!privFading && state.mouseBadges.length) {
+      const badgeLife = reducedMotion ? 260 : 520;
+      const activeBadges = state.mouseBadges.filter(b => (now - b.at) < badgeLife);
+      if (activeBadges.length) {
         ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = b.side === 'left' ? dp.mouseLeft : dp.mouseRight;
-        roundRect(ctx, cx - 15, cy - 7.5, 30, 15, 7.5);
-        ctx.fill();
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(b.label, cx, cy + 0.3);
+        ctx.font = '800 8.5px "Segoe UI", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const badgeScale = (compact ? 0.74 : 1) * mouseSizeScale;
+        const halfW = 15 * badgeScale;
+        const badgeMarginX = Math.max(4 + Math.ceil(halfW), compact ? 14 : Math.ceil(22 * mouseSizeScale));
+        const borderStroke = theme === 'dark' ? 'rgba(255, 255, 255, 0.34)' : 'rgba(15, 23, 42, 0.24)';
+        for (const b of activeBadges) {
+          const u = clamp((now - b.at) / badgeLife, 0, 1);
+          const alpha = u < 0.65 ? 1 : clamp((1 - u) / 0.35, 0, 1);
+          const isRight = b.side === 'right' || b.label === 'RMB';
+          const pt = mapPt(b.x, b.y);
+          const lift = reducedMotion ? 0 : (compact ? 18 : 26) * clamp(scLayout, 0.65, 1.25) * (1 - Math.pow(1 - u, 2));
+          const cx = clamp(pt.x, badgeMarginX, LW - badgeMarginX);
+          const cy = Math.max(16, pt.y - lift);
+          const pillBg = isRight ? dp.mouseRight : dp.mouseLeft;
+          const rgb = parseColor(pillBg);
+          const lum = rgb ? (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 : 0.4;
+          const pillText = lum > 0.68 ? '#0b1320' : '#ffffff';
+
+          ctx.save();
+          ctx.globalAlpha *= alpha;
+          ctx.translate(cx, cy);
+          ctx.scale(badgeScale, badgeScale);
+          ctx.fillStyle = 'rgba(12, 18, 30, 0.22)';
+          roundRect(ctx, -15, -6.3, 30, 15, 7.5);
+          ctx.fill();
+          ctx.fillStyle = pillBg;
+          roundRect(ctx, -15, -7.5, 30, 15, 7.5);
+          ctx.fill();
+          ctx.strokeStyle = borderStroke;
+          ctx.lineWidth = 1.1;
+          roundRect(ctx, -14.5, -7.0, 29, 14, 7.0);
+          ctx.stroke();
+          ctx.fillStyle = pillText;
+          ctx.fillText(b.label, 0, 0.3);
+          ctx.restore();
+        }
         ctx.restore();
       }
-      ctx.restore();
     }
   }
 
+  /** 自定义宠物键鼠整体排版：以舞台中线为轴缩放，再按 offsetX / offsetY 平移（288×224 逻辑坐标）。 */
   function deskLayoutTransform(petDesk) {
+    const offsetX = typeof petDesk?.offsetX === 'number' && Number.isFinite(petDesk.offsetX) ? clamp(petDesk.offsetX, -64, 64) : 0;
     const offsetY = typeof petDesk?.offsetY === 'number' && Number.isFinite(petDesk.offsetY) ? clamp(petDesk.offsetY, -96, 24) : 0;
     const scale = typeof petDesk?.scale === 'number' && Number.isFinite(petDesk.scale) ? clamp(petDesk.scale, 0.5, 1.25) : 1;
-    return { offsetY, scale };
+    return { offsetX, offsetY, scale };
+  }
+
+  /** 把键盘本地坐标（keyRect / 鼠标 / 爪子坐标）映射到舞台坐标；与 paintDesk 的键鼠绘制变换严格一致。 */
+  function mapDeskPoint(petDesk, x, y) {
+    const { offsetX, offsetY, scale } = deskLayoutTransform(petDesk);
+    if (offsetX === 0 && offsetY === 0 && scale === 1) return { x, y };
+    return { x: LW / 2 + offsetX + (x - LW / 2) * scale, y: KB.cy + offsetY + (y - KB.cy) * scale };
   }
 
   function deskHitBox(petDesk) {
-    const { offsetY, scale } = deskLayoutTransform(petDesk);
-    if (offsetY === 0 && scale === 1) return DESK_HIT_BOX;
-    const cx = W / 2, cy = KB.cy / U, oy = offsetY / U;
-    const [x0, y0, x1, y1] = DESK_HIT_BOX;
+    const { offsetX, offsetY, scale } = deskLayoutTransform(petDesk);
+    // 鼠标在左侧时，命中范围也以键盘中线为轴镜像过去
+    const box = normMouseSide(petDesk?.mouseSide) === 'left'
+      ? [KB.cx * 2 / U - DESK_HIT_BOX[2], DESK_HIT_BOX[1], KB.cx * 2 / U - DESK_HIT_BOX[0], DESK_HIT_BOX[3]]
+      : DESK_HIT_BOX;
+    if (offsetX === 0 && offsetY === 0 && scale === 1) return box;
+    const cx = W / 2, cy = KB.cy / U, ox = offsetX / U, oy = offsetY / U;
+    const [x0, y0, x1, y1] = box;
     return [
-      cx + (x0 - cx) * scale,
+      cx + ox + (x0 - cx) * scale,
       cy + oy + (y0 - cy) * scale,
-      cx + (x1 - cx) * scale,
+      cx + ox + (x1 - cx) * scale,
       cy + oy + (y1 - cy) * scale,
     ];
   }
 
   function hasCustomHandImages(petDesk) {
     const imgs = petDesk?.images;
-    return Boolean(imgs && (imgs.leftIdle || imgs.leftTap || imgs.rightIdle || imgs.rightTap || imgs.rightMouse || imgs.rightClick));
+    return Boolean(imgs && (imgs.leftIdle || imgs.leftTap || imgs.leftMouse || imgs.leftClick || imgs.rightIdle || imgs.rightTap || imgs.rightMouse || imgs.rightClick));
   }
 
   /** 为自定义图片宠物选择当前帧前景左右手图层与柔和跟随位移（288×224 逻辑坐标；静止时偏移严格为 0）。 */
@@ -1621,10 +1854,13 @@
     }
     const leftDown = Boolean((state.leftTap && now - state.leftTap.at < TAP_MS) || hasHeldLeft);
     const rightDown = Boolean((state.rightTap && now - state.rightTap.at < TAP_MS) || hasHeldRight);
+    const leftTyping = Boolean((state.leftTap && now - state.leftTap.at < TAP_MS + 180) || hasHeldLeft);
     const rightTyping = Boolean((state.rightTap && now - state.rightTap.at < TAP_MS + 180) || hasHeldRight);
-    const mouseBusy = Boolean(state.mouseLeft || state.mouseRight || now - state.lastMouseActiveAt < MOUSE_BUSY_MS);
-    const rightOnMouse = !rightTyping && mouseBusy;
-    const mouseClicking = rightOnMouse && Boolean(state.mouseLeft || state.mouseRight);
+    const mouseOnLeft = (petDesk?.mouseSide ? normMouseSide(petDesk.mouseSide) : normMouseSide(state.mouseSide)) === 'left';
+    const mouseBusy = Boolean(state.mouseLeft || state.mouseRight || (state.lastMouseActiveAt > 0 && now - state.lastMouseActiveAt < MOUSE_BUSY_MS));
+    const leftOnMouse = mouseOnLeft && !leftTyping && mouseBusy;
+    const rightOnMouse = !mouseOnLeft && !rightTyping && mouseBusy;
+    const mouseClicking = (leftOnMouse || rightOnMouse) && Boolean(state.mouseLeft || state.mouseRight);
 
     const bodyDx = reducedMotion ? 0 : state.bodyShiftX * 2.0;
     const bodyDy = reducedMotion ? 0 : state.bodyBob * 2.8;
@@ -1634,17 +1870,32 @@
     };
 
     let left = null;
-    const lPick = leftDown ? pick('leftTap', 'leftIdle') : pick('leftIdle', 'leftTap');
+    const lPick = leftOnMouse
+      ? (mouseClicking ? pick('leftClick', 'leftMouse', 'leftTap', 'leftIdle') : pick('leftMouse', 'leftIdle', 'leftTap'))
+      : (leftDown ? pick('leftTap', 'leftIdle') : pick('leftIdle', 'leftMouse', 'leftTap'));
     if (lPick) {
-      const kdx = clamp((state.leftPaw.x - 86) * 0.24 * track, -12, 14);
-      const kdy = clamp((state.leftPaw.y - 170) * 0.22 * track, -5, 6);
-      const amt = Math.max(state.leftPaw.squash || 0, hasHeldLeft ? 0.65 : 0);
-      const pressDy = reducedMotion ? 0 : (lPick.slot === 'leftTap' ? 1.8 : 4.2) * amt;
+      let dx = 0, dy = 0;
+      if (leftOnMouse && (lPick.slot === 'leftMouse' || lPick.slot === 'leftClick')) {
+        const mTrack = track > 0 ? clamp(0.45 + track * 0.55, 0, 1) : 0;
+        const mdx = (state.smx - 0.5) * MOUSE.rangeX * kbScale * mTrack;
+        const mdy = (state.smy - 0.5) * MOUSE.rangeY * kbScale * mTrack;
+        const clickAmt = Math.max(state.mouseLeftPress || 0, state.mouseRightPress || 0);
+        const clickDy = reducedMotion ? 0 : (lPick.slot === 'leftClick' ? 1.2 : 2.8) * clickAmt;
+        dx = mdx;
+        dy = mdy + clickDy;
+      } else {
+        const kdx = clamp((state.leftPaw.x - 86) * 0.24 * track, -12, 14);
+        const kdy = clamp((state.leftPaw.y - 170) * 0.22 * track, -5, 6);
+        const amt = Math.max(state.leftPaw.squash || 0, hasHeldLeft ? 0.65 : 0);
+        const pressDy = reducedMotion ? 0 : (lPick.slot === 'leftTap' ? 1.8 : 4.2) * amt;
+        dx = bodyDx * 0.55 + kdx;
+        dy = bodyDy * 0.45 + kdy + pressDy;
+      }
       left = {
         slot: lPick.slot,
         src: lPick.src,
-        dx: Math.round((bodyDx * 0.55 + kdx) * 10) / 10,
-        dy: Math.round((bodyDy * 0.45 + kdy + pressDy) * 10) / 10,
+        dx: Math.round(dx * 10) / 10,
+        dy: Math.round(dy * 10) / 10,
       };
     }
 
@@ -1687,6 +1938,19 @@
     ctx.drawImage(img, ox + dx, oy + dy, dw, dh);
   }
 
+  /** 解析键鼠入场/退场滑动进度：连续跟踪 Live2D deskBlend（支持 220/280ms 顺滑渐隐下落与 0 帧瞬切退场）。 */
+  function resolveDeskSlide(deskSlide) {
+    const raw = Number(deskSlide);
+    const t = Number.isFinite(raw) ? clamp(raw, 0, 1) : 1;
+    if (t <= 0.01) return { t: 0, alpha: 0, dropY: 34 };
+    if (t >= 0.999) return { t: 1, alpha: 1, dropY: 0 };
+    return {
+      t,
+      alpha: clamp(Math.pow(t, 0.75), 0, 1),
+      dropY: (1 - t) * (1 - t) * 34,
+    };
+  }
+
   function paintDesk(canvas, state, opts) {
     if (!canvas) return;
     const {
@@ -1700,6 +1964,8 @@
       live2dSplit = false,
       live2dNotice = '',
       hideDesk = false,
+      hideBubbles = false,
+      deskSlide = 1,
       look = null,
       pet = 'squirrel',
       mood = 'ok',
@@ -1717,6 +1983,7 @@
       onImageLoad = null,
     } = opts || {};
 
+    state.mouseSide = normMouseSide(petDesk?.mouseSide);
     // 把实时测得的宠物原生待机手位记入 state，让空闲时手自然回到它原本的位置
     if (nativeHands?.left && nativeHands?.right) {
       state.nativeRest = {
@@ -1746,10 +2013,10 @@
     const resolved = resolveStyle(style, deskPack, theme);
     const dp = resolved.dp;
     const pp = pawPalette(pet, mood, petDesk?.pawColor || customColor, crabHint);
-    const { offsetY: kbOffsetY, scale: kbScale } = deskLayoutTransform(petDesk);
-    const hasKbTransform = kbOffsetY !== 0 || kbScale !== 1;
+    const { offsetX: kbOffsetX, offsetY: kbOffsetY, scale: kbScale } = deskLayoutTransform(petDesk);
+    const hasKbTransform = kbOffsetX !== 0 || kbOffsetY !== 0 || kbScale !== 1;
     const applyKbTransform = () => {
-      ctx.translate(LW / 2, KB.cy + kbOffsetY);
+      ctx.translate(LW / 2 + kbOffsetX, KB.cy + kbOffsetY);
       ctx.scale(kbScale, kbScale);
       ctx.translate(-LW / 2, -KB.cy);
     };
@@ -1758,7 +2025,7 @@
     const riggedArms = Boolean(Puppet && puppet && Puppet.hasRiggedArms(petDesk));
     const drawPuppetBack = Boolean(Puppet && puppet && puppetBody && Puppet.hasPuppetBody(petDesk));
     if (Puppet && puppet && (drawPuppetBack || riggedArms)) {
-      puppet.step(now, state, petDesk, { reducedMotion, look, mood, kbOffsetY, kbScale });
+      puppet.step(now, state, petDesk, { reducedMotion, look, mood, kbOffsetX, kbOffsetY, kbScale });
     }
 
     // 0. 轻量 2D 人偶后层，或 Live2D 双通道后层（与键鼠同帧合成零撕裂）
@@ -1769,9 +2036,22 @@
       puppet.paintBack(ctx, petDesk, getCustomImage, onImageLoad);
     }
 
-    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（自带桌面的 Live2D 模型可设 hideDesk 仅保留飘字与 AI 微标）
-    if (!hideDesk) {
+    // 1. 悬浮极简微透视 60% 键盘 + 紧贴右侧小鼠标（自带桌面的 Live2D 模型可设 hideDesk；支持 deskSlide 平滑下落/升起）
+    //    在 Live2D 双通道模式下若 ctrl.deskBlend 仍处于入桌/离桌缓动期，与 ctrl.deskBlend 同步渐入滑入，避免首帧硬弹 8.75%
+    const rawSlide = Number(deskSlide);
+    const ctrlBlend = (live2dSplit && !hideDesk && live2dView?.ctrl && Number.isFinite(Number(live2dView.ctrl.deskBlend)))
+      ? clamp(Number(live2dView.ctrl.deskBlend), 0, 1)
+      : null;
+    const effDeskSlide = ctrlBlend !== null
+      ? Math.min(Number.isFinite(rawSlide) ? clamp(rawSlide, 0, 1) : 1, ctrlBlend)
+      : deskSlide;
+    const slide = resolveDeskSlide(effDeskSlide);
+    if (!hideDesk && slide.t > 0.01) {
       ctx.save();
+      if (slide.t < 0.999) {
+        ctx.globalAlpha *= slide.alpha;
+        if (!reducedMotion) ctx.translate(0, slide.dropY);
+      }
       if (hasKbTransform) applyKbTransform();
       drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad);
       drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad);
@@ -1818,7 +2098,7 @@
       const coverT = state.coverT;
       const shyBob = coverT > 0.2 && !reducedMotion ? Math.sin(now * 0.0075) * 1.8 * coverT : 0;
 
-      const mapKbPt = (x, y) => (hasKbTransform ? { x: LW / 2 + (x - LW / 2) * kbScale, y: KB.cy + kbOffsetY + (y - KB.cy) * kbScale } : { x, y });
+      const mapKbPt = (x, y) => (hasKbTransform ? { x: LW / 2 + kbOffsetX + (x - LW / 2) * kbScale, y: KB.cy + kbOffsetY + (y - KB.cy) * kbScale } : { x, y });
       const lp = mapKbPt(state.leftPaw.x, state.leftPaw.y);
       const rp = mapKbPt(state.rightPaw.x, state.rightPaw.y);
       const lx = lerp(lp.x, leftEyeX, coverT);
@@ -1865,10 +2145,21 @@
     }
 
     if (aiWorking) {
-      drawAiIndicator(ctx, dp, aiPhase, subagents, now);
+      drawAiIndicator(ctx, dp, aiPhase, subagents, now, reducedMotion);
     }
 
-    drawBubbles(ctx, state, dp, now, reducedMotion, kbOffsetY);
+    // 仅在桌面仍可见（slide.t > 0.01）时绘制气泡；自带桌面的 BongoCat 传 hideDesk:true 且 deskSlide:1（slide.t===1）照常保留，
+    // 而桌面退场/隐藏（deskSlide<=0.01）时绝不再把残留飘字悬空画在半空！
+    if (!hideBubbles && slide.t > 0.01) {
+      if (slide.t < 0.999) {
+        ctx.save();
+        ctx.globalAlpha *= slide.alpha;
+        drawBubbles(ctx, state, dp, now, reducedMotion, kbOffsetY, kbOffsetX, Boolean(live2dView?.ready), kbScale, theme);
+        ctx.restore();
+      } else {
+        drawBubbles(ctx, state, dp, now, reducedMotion, kbOffsetY, kbOffsetX, Boolean(live2dView?.ready), kbScale, theme);
+      }
+    }
 
     if (live2dNotice && root.PulsePetLive2d?.paintNotice) {
       root.PulsePetLive2d.paintNotice(ctx, live2dNotice, theme);
@@ -1912,9 +2203,12 @@
     ACTIVE_HOLD_MS,
     TAP_MS,
     FLOAT_MS,
+    MAX_FLOATS,
     DESK_HIT_BOX,
     deskLayoutTransform,
+    mapDeskPoint,
     deskHitBox,
+    normMouseSide,
     hasCustomHandImages,
     selectCustomHands,
     DEFAULT_EYES,
@@ -1923,6 +2217,7 @@
     pawPalette,
     deskPalette,
     resolveStyle,
+    resolveDeskSlide,
     isAnimatedStyle,
     DeskState,
     paintDesk,

@@ -166,10 +166,10 @@
     ctx.restore();
   }
 
-  function mapKbPt(x, y, kbOffsetY, kbScale) {
-    if (kbOffsetY === 0 && kbScale === 1) return { x, y };
+  function mapKbPt(x, y, kbOffsetY, kbScale, kbOffsetX = 0) {
+    if (kbOffsetX === 0 && kbOffsetY === 0 && kbScale === 1) return { x, y };
     return {
-      x: LW * 0.5 + (x - LW * 0.5) * kbScale,
+      x: LW * 0.5 + kbOffsetX + (x - LW * 0.5) * kbScale,
       y: KB_CY + kbOffsetY + (y - KB_CY) * kbScale,
     };
   }
@@ -217,6 +217,7 @@
       const reducedMotion = Boolean(opts?.reducedMotion);
       const look = opts?.look || null;
       const mood = opts?.mood || 'ok';
+      const kbOffsetX = opts?.kbOffsetX || 0;
       const kbOffsetY = opts?.kbOffsetY || 0;
       const kbScale = opts?.kbScale || 1;
       const rig = petDesk?.rig || {};
@@ -379,8 +380,8 @@
         let wantKbX = kbTipBase.x;
         let wantKbY = kbTipBase.y;
         if (paw && track > 0) {
-          const pawMapped = mapKbPt(paw.x, paw.y, kbOffsetY, kbScale);
-          const restMapped = mapKbPt(restX, restY, kbOffsetY, kbScale);
+          const pawMapped = mapKbPt(paw.x, paw.y, kbOffsetY, kbScale, kbOffsetX);
+          const restMapped = mapKbPt(restX, restY, kbOffsetY, kbScale, kbOffsetX);
           const dx = (pawMapped.x - restMapped.x) * clamp(0.45 + track * 0.55, 0, 1);
           const dy = (pawMapped.y - restMapped.y) * clamp(0.45 + track * 0.55, 0, 1);
           wantKbX += dx;
@@ -403,7 +404,7 @@
         // 鼠标目标点（仅右臂）
         let curMouse = null;
         const mouseElbowLocal = armRig.mouseElbow || armRig.elbow;
-        const mouseTipLocal = armRig.mouseTip || { x: MOUSE_BASE_X - 2, y: MOUSE_BASE_Y - 5 + kbOffsetY };
+        const mouseTipLocal = armRig.mouseTip || { x: MOUSE_BASE_X - 2 + kbOffsetX, y: MOUSE_BASE_Y - 5 + kbOffsetY };
         if (!isLeft && (imgs?.rightMouse || imgs?.rightClick)) {
           const mTrack = track > 0 ? clamp(0.65 + track * 0.35, 0, 1) : 0;
           const mdx = deskState ? (deskState.smx - 0.5) * MOUSE_RANGE_X * kbScale * mTrack : 0;
