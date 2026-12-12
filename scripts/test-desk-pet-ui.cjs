@@ -548,6 +548,9 @@ app.whenReady().then(async () => {
     // 位置一样是镜像算的；屏幕缩放 150% 这类非整数倍时，歪着的像素画两边落到物理像素上不一样，差一两个宠物像素
     assert.ok(Math.abs(widths.left - widths.right) <= 4, `左边和右边露出的差不多：${widths.left} / ${widths.right}`);
     assert.equal(await js("Math.round(document.getElementById('dp-stage').getBoundingClientRect().bottom) === innerHeight"), true, '出来以后宠物回到窗口底边');
+    // 会话扫描与问答卡片测试已结束：收尾两条临时模拟会话，防止 ~90s 后触发 WAITING_MS 后台事件撞入后段 Live2D 贴边合成测试
+    fs.appendFileSync(c1, line({ type: 'assistant', timestamp: ago(0), message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }) + '\n');
+    fs.appendFileSync(path.join(day, 'rollout-x-1.jsonl'), line({ type: 'event_msg', timestamp: ago(0), payload: { type: 'task_complete' } }) + '\n');
     assert.equal(pet.isAlwaysOnTop(), true, '一直置顶');
     console.log('PASS desk pet UI: mini mode also works at the left edge (mirrored), the bottom edge (pops up) and the top edge (hangs upside down and swings)');
 
@@ -1355,10 +1358,9 @@ app.whenReady().then(async () => {
         await delay(180);
         assert.equal(await js("window.__petDesk.state().live2d?.activeClip"), null, '贴边极简模式下 celebrate 不启用居中全身片段，保护贴边校准');
         await until(() => js("!document.getElementById('dp-stage').dataset.action && document.getElementById('dp-stage').dataset.mini === 'tuck'"), '贴边 celebrate 提示结束回到左半藏', 5500);
-        await delay(450);
+        await until(async () => await angle() === 18, 'Live2D 原生左贴边正向顺时针轻倾 +18°', 2500);
         const l2dLeftM = await matrix();
         assert.ok(l2dLeftM.a > 0, `Live2D 原生左贴边绝不镜像翻转（m.a > 0），实得 ${JSON.stringify(l2dLeftM)}`);
-        assert.equal(await angle(), 18, 'Live2D 原生左贴边正向顺时针轻倾 +18°');
         assert.ok(await js("(window.__lastL2dParams?.ParamAngleX || 0) > 5 && (window.__lastL2dParams?.ParamEyeBallX || 0) > 0.2"), 'Live2D 左贴边向屏内（右）注视');
         const l2dLeftBadge = await badgeMetrics();
         assert.ok(!l2dLeftBadge.hidden && l2dLeftBadge.inBody && l2dLeftBadge.a === 1 && l2dLeftBadge.b === 0, `Live2D 左贴边状态胶囊水平 0°：${JSON.stringify(l2dLeftBadge)}`);
@@ -1367,8 +1369,7 @@ app.whenReady().then(async () => {
         const l2dSpot = await hoverIn(l2dLeftExt);
         assert.ok(l2dSpot, 'Live2D 左贴边探出的身体能正常悬停');
         await until(() => js("document.getElementById('dp-stage').dataset.mini === 'peek'"), 'Live2D 左贴边悬停触发 peek');
-        await delay(420);
-        assert.equal(await angle(), 10, 'Live2D 左贴边悬停探头轻倾 +10°');
+        await until(async () => await angle() === 10, 'Live2D 左贴边悬停探头轻倾 +10°', 2500);
         assert.notEqual(await js("document.getElementById('dp-stage').dataset.action"), 'wave', 'Live2D 左贴边悬停不切回站姿 wave');
         assert.equal(await hover(236, 2), false, '移开鼠标取消悬停');
         await until(() => js("document.getElementById('dp-stage').dataset.mini === 'tuck'"), 'Live2D 左贴边移开缩回 tuck');
@@ -1377,10 +1378,9 @@ app.whenReady().then(async () => {
         deskPetMain.setDeskPetMini(true, 'right');
         pet.webContents.send('desk-pet-state', { ...fullView, badge: true, mini: petModel.miniPose('right') });
         await until(() => js("document.body.dataset.edge === 'right' && document.getElementById('dp-stage').dataset.mini === 'tuck' && window.__lastL2dParams?.ParamActPose === 12"), 'Live2D 右贴边进入原生不镜像探头姿态 12');
-        await delay(420);
+        await until(async () => await angle() === -18, 'Live2D 原生右贴边逆时针轻倾 -18°', 2500);
         const l2dRightM = await matrix();
         assert.ok(l2dRightM.a > 0, `Live2D 原生右贴边绝不镜像翻转（m.a > 0），实得 ${JSON.stringify(l2dRightM)}`);
-        assert.equal(await angle(), -18, 'Live2D 原生右贴边逆时针轻倾 -18°');
         assert.ok(await js("(window.__lastL2dParams?.ParamAngleX || 0) < -5 && (window.__lastL2dParams?.ParamEyeBallX || 0) < -0.2"), 'Live2D 右贴边向屏内（左）注视');
         const l2dRightBadge = await badgeMetrics();
         assert.ok(!l2dRightBadge.hidden && l2dRightBadge.inBody && l2dRightBadge.a === 1 && l2dRightBadge.b === 0, `Live2D 右贴边状态胶囊水平 0°：${JSON.stringify(l2dRightBadge)}`);

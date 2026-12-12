@@ -4222,16 +4222,119 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
         minTiltL = Math.min(minTiltL, fv('ParamHandLTilt'));
         maxLeanAbs = Math.max(maxLeanAbs, Math.abs(cfFast.deskLeanX));
       }
-      assert.ok(seenR.has(16), `预抬应触发回撤手势 16（实得 R=${[...seenR].sort((a,b)=>a-b)}）`);
+      assert.ok(!seenR.has(16), `掌稳多指打字不再每键预闪回撤手势 16（R=${[...seenR].sort((a,b)=>a-b)}）`);
       assert.ok(seenR.has(15) || seenL.has(15), `三指连打应触发三指波浪 15（R=${[...seenR]}, L=${[...seenL]}）`);
-      assert.ok(seenR.has(14) && seenL.has(14), `快打间歇/蓄势应触发张开蓄势 14（R=${[...seenR]}, L=${[...seenL]}）`);
+      assert.ok(seenR.has(14) || seenL.has(14), `持续高速盲打间歇可触发轻蓄势 14（R=${[...seenR]}, L=${[...seenL]}）`);
       assert.ok(seenR.has(10) || seenR.has(11) || seenR.has(13) || seenR.has(9), `连打应触发双指滚奏（R=${[...seenR]}）`);
-      assert.ok(maxTiltR - minTiltR > 8, `右手腕应有明显旋腕/压腕幅差 >8°（实得 ${minTiltR.toFixed(1)}..${maxTiltR.toFixed(1)}）`);
-      assert.ok(maxTiltL - minTiltL > 6, `左手腕应有明显旋腕/压腕幅差 >6°（实得 ${minTiltL.toFixed(1)}..${maxTiltL.toFixed(1)}）`);
-      assert.ok(maxLeanAbs > 1.5, `0.64x 小键盘快打应触发可见身体微倾（maxLeanAbs=${maxLeanAbs.toFixed(2)}）`);
+      assert.ok(maxTiltR - minTiltR >= 2.0 && maxTiltR - minTiltR <= 10.5, `右手腕保持自然克制微旋 2°..10.5°（实得 ${minTiltR.toFixed(1)}..${maxTiltR.toFixed(1)}）`);
+      assert.ok(maxTiltL - minTiltL >= 1.5 && maxTiltL - minTiltL <= 10.5, `左手腕保持自然克制微旋 1.5°..10.5°（实得 ${minTiltL.toFixed(1)}..${maxTiltL.toFixed(1)}）`);
+      assert.ok(maxLeanAbs < 2.0, `0.64x 五指紧凑键盘正常快打应保持上半身沉稳不晃动（maxLeanAbs=${maxLeanAbs.toFixed(2)}）`);
+      // 跨区远探仍保留克制微倾
+      dfFast.onKey({ key: 'Esc', row: 0, col: 0, hand: 'right', hold: true }, tf + 16);
+      for (let k = 1; k <= 30; k++) { tf += 16; dfFast.step(tf, false); cfFast.step(tf, { state: 'idle', desk: dfFast, petDesk: petDeskSm }); }
+      assert.ok(Math.abs(cfFast.deskLeanX) > 1.0, `跨区远探 Esc 仍保留柔和重心微倾（leanX=${cfFast.deskLeanX.toFixed(2)}）`);
+      dfFast.onKeyUp({ key: 'Esc', row: 0, col: 0 }, tf + 8);
       cfFast.step(tf + 16, { state: 'idle', desk: dfFast, petDesk: petDeskSm, reducedMotion: true });
       assert.equal(fv('ParamHandLTilt'), 0, 'reducedMotion 下手腕压腕角归零（左）');
       assert.equal(fv('ParamHandRTilt'), 0, 'reducedMotion 下手腕压腕角归零（右）');
+
+      // 4h-2) 游戏 WASD 多指同按 + 掌稳指动回归（真实 Windows Raw Input hold:true + keyup，验证 W+A / W+D / A+D / Shift+W / Shift+A / D+Space / Shift+W+D 与手掌稳幅）
+      {
+        const mg = makeModel(true, 12, [
+          ['ParamHandLX', 30, 176, 78], ['ParamHandLY', 172, 218, 201],
+          ['ParamHandRX', 90, 256, 198], ['ParamHandRY', 172, 218, 201],
+          ['ParamHandLTilt', -18, 18, 0], ['ParamHandRTilt', -18, 18, 0],
+          ['ParamFingerL', 0, 16, 0], ['ParamFingerR', 0, 16, 0],
+          ['ParamPrivacy', 0, 1, 0], ['CatParamLeftHandDown', 0, 1, 0], ['CatParamRightHandDown', 0, 1, 0],
+        ]);
+        const cg = new L2D.Live2dController(mg, { config: fastNorm, modelJson: { FileReferences: {} }, expressions: {}, motions: {} });
+        const gv = (id) => mg.vals[mg.idx(id)];
+        const dg = new DeskMod.DeskState();
+        dg.mouseSide = 'left';
+        let tg = 150000;
+        const stepFor = (ms) => {
+          for (let e = 0; e < ms; e += 16) {
+            tg += 16;
+            dg.step(tg, false);
+            cg.step(tg, { state: 'idle', desk: dg, petDesk: petDeskSm });
+          }
+        };
+        stepFor(320);
+        // 模拟游戏中移动鼠标（画面左手握鼠）并操作 WASD 多指同按
+        dg.onMouseMove(0.3, 0.5, tg);
+        dg.onMouseMove(0.65, 0.45, tg + 16);
+        const kW = { key: 'W', row: 0, col: 1, hand: 'left' };
+        const kA = { key: 'A', row: 1, col: 0, hand: 'left' };
+        const kD = { key: 'D', row: 1, col: 2, hand: 'left' };
+        const kShift = { key: '⇧', row: 2, col: 0, hand: 'left' };
+        const kSpace = { key: '␣', row: 3, col: 4, hand: 'left' };
+        const rxSamples = [];
+        const sample = () => { rxSamples.push(gv('ParamHandRX')); };
+
+        dg.onKey({ ...kW, hold: true }, tg); stepFor(80); sample();
+        assert.equal(gv('ParamFingerR'), 3, '游戏手位单按 W 用中指 (3)');
+        assert.ok(cg.artHands.right.fingers.middle.press > 0.7 && cg.artHands.right.fingers.ring.press < 0.25, '真 10 指关节态单按 W 仅中指按下');
+
+        dg.onKey({ ...kA, hold: true }, tg); dg.onMouseButton(true, false, tg); stepFor(100); sample();
+        assert.equal(gv('ParamFingerR'), 11, '游戏手位 W+A 同按映射为 middleRing (11)');
+        assert.ok(
+          cg.artHands.right.fingers.middle.press > 0.7 && cg.artHands.right.fingers.ring.press > 0.7 && cg.artHands.right.fingers.index.press < 0.25,
+          '真 10 指关节态 W+A 仅中指与无名指独立同按',
+        );
+        assert.ok(
+          cg.artHands.left.mode === 'mouse' && cg.artHands.left.fingers.index.press > 0.7 && cg.artHands.left.fingers.middle.press < 0.25,
+          '鼠标手左键点击仅食指独立下压',
+        );
+
+        dg.onKeyUp(kA, tg); dg.onMouseButton(false, false, tg); stepFor(120); sample();
+        assert.equal(gv('ParamFingerR'), 3, '松开 A 仍按住 W 时平滑回落中指 (3)');
+        assert.ok(cg.artHands.right.fingers.middle.press > 0.7 && cg.artHands.right.fingers.ring.press < 0.25, '松开 A 后仅无名指回弹、中指仍稳压 W');
+
+        dg.onKey({ ...kD, hold: true }, tg); dg.onMouseButton(false, true, tg); stepFor(100); sample();
+        assert.equal(gv('ParamFingerR'), 10, '游戏手位 W+D 同按映射为 indexMiddle (10)');
+        assert.ok(
+          cg.artHands.left.fingers.middle.press > 0.7 && cg.artHands.left.fingers.index.press < 0.25,
+          '鼠标手右键点击仅中指独立下压',
+        );
+        dg.onMouseButton(false, false, tg);
+
+        dg.onKey({ ...kShift, hold: true }, tg); stepFor(100); sample();
+        assert.equal(gv('ParamFingerR'), 15, '游戏手位 Shift+W+D 三指同按映射为 chordWave (15)');
+        assert.ok(
+          cg.artHands.right.fingers.pinky.press > 0.7 && cg.artHands.right.fingers.middle.press > 0.7 && cg.artHands.right.fingers.index.press > 0.7,
+          '真 10 指关节态 Shift+W+D 三指同时独立按下',
+        );
+
+        dg.onKey({ ...kSpace, hold: true }, tg); stepFor(100); sample();
+        assert.ok(
+          cg.artHands.right.fingers.thumb.press > 0.7 && cg.artHands.right.fingers.pinky.press > 0.7
+            && cg.artHands.right.fingers.middle.press > 0.7 && cg.artHands.right.fingers.index.press > 0.7
+            && cg.artHands.right.fingers.ring.press < 0.25,
+          '真 10 指关节态 Shift+W+D+Space 四指同时独立按下，无名指保持悬停',
+        );
+        dg.onKeyUp(kSpace, tg);
+
+        dg.onKeyUp(kD, tg); stepFor(80); sample();
+        assert.equal(gv('ParamFingerR'), 8, '松开 D 保持 Shift+W 映射为 pinkyMiddle (8)');
+
+        dg.onKeyUp(kW, tg); dg.onKey({ ...kA, hold: true }, tg); stepFor(80); sample();
+        assert.equal(gv('ParamFingerR'), 9, '游戏手位 Shift+A（小指+无名指）映射为 pinkyRing (9)');
+
+        dg.onKeyUp(kShift, tg); dg.onKeyUp(kA, tg);
+        dg.onKey({ ...kD, hold: true }, tg); dg.onKey({ ...kSpace, hold: true }, tg); stepFor(80); sample();
+        assert.equal(gv('ParamFingerR'), 13, '游戏手位 D+Space 同按映射为 thumbIndex (13)');
+
+        // 全松手后干净回 hover (1)，不误触 post 弹手或 re-press 残留
+        dg.onKeyUp(kD, tg); dg.onKeyUp(kSpace, tg); stepFor(220); sample();
+        assert.equal(gv('ParamFingerR'), 1, '游戏长按全部松开后干净回到悬停 hover (1)');
+        assert.ok(
+          ['thumb', 'index', 'middle', 'ring', 'pinky'].every((f) => cg.artHands.right.fingers[f].press < 0.15),
+          '全松手后真 10 指全部平滑回弹悬停',
+        );
+
+        const rxSpan = Math.max(...rxSamples) - Math.min(...rxSamples);
+        assert.ok(rxSpan < 14, `0.64x 小键盘游戏全套 WASD/Shift/Space 操作手掌横移保持稳幅 <14px（实得 ${rxSpan.toFixed(1)}px）`);
+      }
 
       // 4i) v4.5 R3: drag/hang entry lift-in, landing squash-rebound, bidirectional swing head comp
       {

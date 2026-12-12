@@ -410,6 +410,7 @@
       this.lastRightKey = null;
       this.nativeRest = null; // 外部实时测量到的原生左右手默认位置
       this.mouseSide = 'right'; // 鼠标在画面哪一侧（见 normMouseSide），由宠物包 desk.mouseSide 设置
+      this.mouseOffsetX = 0; // 鼠标相对默认位置的额外水平微调（由宠物包 desk.mouseOffsetX 设置）
 
       this.bodyShiftX = 0;
       this.bodyShiftTarget = 0;
@@ -860,7 +861,7 @@
 
     mousePos() {
       return {
-        x: Math.round((mouseBaseX(this.mouseSide) + (this.smx - 0.5) * MOUSE.rangeX) * 10) / 10,
+        x: Math.round((mouseBaseX(this.mouseSide) + (this.mouseOffsetX || 0) + (this.smx - 0.5) * MOUSE.rangeX) * 10) / 10,
         y: Math.round((MOUSE.baseY + (this.smy - 0.5) * MOUSE.rangeY) * 10) / 10,
       };
     }
@@ -907,7 +908,7 @@
     return g;
   }
 
-  function drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad) {
+  function drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad, keyPressOverride = null) {
     const { dp, effects, images, base } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
     const hoverY = effects.hoverFloat ? (reducedMotion ? -2.6 : -3.0 + Math.sin(now * 0.0032) * 1.5) : 0;
@@ -1091,7 +1092,7 @@
         const spec = row[s];
         const kx = rowLeft + (1 - spec.u1) * rowW + gapX * 0.5;
         const kw = (spec.u1 - spec.u0) * rowW - gapX;
-        const press = state.covering ? 0 : (state.keyPress.get(`${r}:${s}`) || 0);
+        const press = state.covering ? 0 : (keyPressOverride ? (keyPressOverride.get(`${r}:${s}`) || 0) : (state.keyPress.get(`${r}:${s}`) || 0));
         const isActive = press > 0.12;
 
         if (customKbImg) {
@@ -1214,7 +1215,7 @@
     ctx.restore();
   }
 
-  function drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad) {
+  function drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, mousePressOverride = null) {
     const { dp, effects, images } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
     const hoverY = effects.hoverFloat ? (reducedMotion ? -2.6 : -3.0 + Math.sin(now * 0.0032 + 0.7) * 1.5) : 0;
@@ -1227,8 +1228,10 @@
     const ry = effects.magicMouse ? 20.6 : MOUSE.ry;
     // 下面按画面左/右半边画键：鼠标在左侧（镜像）时画面左半边是右键
     const mirrorBtn = state.mouseSide === 'left';
-    const lPress = mirrorBtn ? state.mouseRightPress : state.mouseLeftPress;
-    const rPress = mirrorBtn ? state.mouseLeftPress : state.mouseRightPress;
+    const rawLeftP = mousePressOverride?.hasMouseHand ? mousePressOverride.mouseLeft : state.mouseLeftPress;
+    const rawRightP = mousePressOverride?.hasMouseHand ? mousePressOverride.mouseRight : state.mouseRightPress;
+    const lPress = mirrorBtn ? rawRightP : rawLeftP;
+    const rPress = mirrorBtn ? rawLeftP : rawRightP;
     const colL = mirrorBtn ? dp.mouseRight : dp.mouseLeft;
     const colR = mirrorBtn ? dp.mouseLeft : dp.mouseRight;
 
@@ -1984,6 +1987,7 @@
     } = opts || {};
 
     state.mouseSide = normMouseSide(petDesk?.mouseSide);
+    state.mouseOffsetX = typeof petDesk?.mouseOffsetX === 'number' && Number.isFinite(petDesk.mouseOffsetX) ? clamp(petDesk.mouseOffsetX, -36, 36) : 0;
     // 把实时测得的宠物原生待机手位记入 state，让空闲时手自然回到它原本的位置
     if (nativeHands?.left && nativeHands?.right) {
       state.nativeRest = {
@@ -2046,6 +2050,11 @@
       ? Math.min(Number.isFinite(rawSlide) ? clamp(rawSlide, 0, 1) : 1, ctrlBlend)
       : deskSlide;
     const slide = resolveDeskSlide(effDeskSlide);
+    // Live2D 真 10 指关节手套启用时，先用同帧精确指尖坐标判定物理触键，确保“手指真正按到键帽才点亮”，彻底杜绝隔空打字
+    const artContacts = (live2dSplit && live2dView?.ready && typeof live2dView.resolveKeyContacts === 'function' && live2dView.hasArticulatedHands())
+      ? live2dView.resolveKeyContacts(petDesk, state, { now, reducedMotion })
+      : null;
+
     if (!hideDesk && slide.t > 0.01) {
       ctx.save();
       if (slide.t < 0.999) {
@@ -2053,12 +2062,16 @@
         if (!reducedMotion) ctx.translate(0, slide.dropY);
       }
       if (hasKbTransform) applyKbTransform();
-      drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad);
-      drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad);
+      drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad, artContacts?.keys || null);
+      drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, artContacts);
       ctx.restore();
     }
 
-    // 1b. Live2D 前景通道（frontParts 指定的连续弯曲双臂，自然叠在内置键鼠上方）
+    // 1b. Live2D 真 10 指关节手套层（位于键鼠之上、袖口之下，彻底替代静态猫爪贴片）
+    if (live2dSplit && live2dView?.ready && typeof live2dView.paintArticulatedHands === 'function') {
+      live2dView.paintArticulatedHands(ctx, { now, reducedMotion, petDesk, desk: state });
+    }
+    // 1c. Live2D 前景通道（frontParts 指定的连续弯曲袖口/捂眼手臂，自然盖在手腕接缝上方零穿帮）
     if (live2dSplit && live2dView?.ready) {
       live2dView.render('front');
       ctx.drawImage(live2dView.canvas, 0, 0, LW, LH);

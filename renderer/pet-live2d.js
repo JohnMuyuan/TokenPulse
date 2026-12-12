@@ -578,8 +578,8 @@
   const LEAN_HOLD_MS = 220;
   const LEAN_FADE_MS = 900;
   const LEAN_OVERFLOW_CAP = 1.6;
-  /** 敲键时手在键与键之间横向移动的时间常数（秒）。 */
-  const HAND_TRAVEL_TAU = 0.026;
+  /** 敲键时手在键与键之间横向移动的时间常数（秒）：平滑跟键，突出“掌稳指动”。 */
+  const HAND_TRAVEL_TAU = 0.042;
   /** 桌面鼠标左右键的按压点（相对鼠标中心，与 pet-desk.js 的鼠标绘制一致）。 */
   const MOUSE_BTN_DX = 6.8;
   const MOUSE_BTN_DY = 4.5;
@@ -606,21 +606,128 @@
     'middle+ring': 'middleRing',   'ring+middle': 'middleRing',
     'index+ring': 'indexRing',     'ring+index': 'indexRing',
     'thumb+index': 'thumbIndex',   'index+thumb': 'thumbIndex',
+    'thumb+middle': 'thumbIndex',  'middle+thumb': 'thumbIndex',
+    'thumb+ring': 'thumbIndex',    'ring+thumb': 'thumbIndex',
+    'thumb+pinky': 'pinkyIndex',   'pinky+thumb': 'pinkyIndex',
     'pinky+index': 'pinkyIndex',   'index+pinky': 'pinkyIndex',
     'pinky+middle': 'pinkyMiddle', 'middle+pinky': 'pinkyMiddle',
     'pinky+ring': 'pinkyRing',     'ring+pinky': 'pinkyRing',
   };
-  /** 各指法姿势在画面右手（宠物左手）视角下的自然手腕旋前/旋后角（度，正值顺时针；画面左手取反）。 */
+  /** 各指法姿势在画面右手（宠物左手）视角下的自然手腕旋前/旋后角（度，正值顺时针；画面左手取反），收敛至克制自然范围。 */
   const FINGER_TILT_DEG = {
-    pinky: 7.5, ring: 3.5, middle: 0, index: -4.5, thumb: -9.5,
-    pinkyRing: 6.0, pinkyMiddle: 4.0, pinkyIndex: 1.5,
-    middleRing: 2.0, indexMiddle: -2.5, indexRing: -1.0, thumbIndex: -7.5,
-    chordWave: -1.5, activeArch: -1.5, recoilLift: 2.5, hover: 0,
+    pinky: 4.2, ring: 2.0, middle: 0, index: -2.4, thumb: -5.0,
+    pinkyRing: 3.4, pinkyMiddle: 2.2, pinkyIndex: 0.8,
+    middleRing: 1.0, indexMiddle: -1.4, indexRing: -0.6, thumbIndex: -3.8,
+    chordWave: -0.8, activeArch: -0.6, recoilLift: 1.0, hover: 0,
   };
-  const ROLLOVER_PAIR_MS = 240;
-  const ROLLOVER_WAVE_MS = 340;
+  const ROLLOVER_PAIR_MS = 220;
+  const ROLLOVER_WAVE_MS = 320;
+  const FINGER_DWELL_MS = 55;
+  const GAME_MODE_HOLD_MS = 4500;
+  const GAME_MOUSE_IDLE_MS = 3500;
+  /** 游戏左手常用键（WASD + 冲刺/蹲/跳/交互/数字技能）与方向移动键。 */
+  const GAME_WASD_KEYS = new Set(['W', 'A', 'S', 'D', '⇧', 'Ctrl', '␣', 'Q', 'E', 'R', 'F', 'C', 'X', 'Z', '1', '2', '3', '4', '⇥']);
+  const GAME_MOVE_KEYS = new Set(['W', 'A', 'S', 'D']);
   /** 由小指按住的修饰键（同一只手再按其它键时用组合手势）。 */
   const isPinkyModifier = (item) => item?.key === '⇧' || item?.key === 'Ctrl';
+  /** 游戏手位指法（用户左手 = 画面右手）：无名指 A、中指 W/S、食指 D/E/R/F、小指 Shift/Ctrl、拇指 Space。 */
+  function gameFingerOf(item) {
+    const key = typeof item?.key === 'string' ? item.key : '';
+    if (key === '␣') return 'thumb';
+    if (key === '⇧' || key === 'Ctrl' || key === 'Alt' || key === '⇪' || key === '⇥' || key === '1') return 'pinky';
+    if (key === 'A' || key === 'Q' || key === 'Z' || key === '2') return 'ring';
+    if (key === 'W' || key === 'S' || key === 'X' || key === '3') return 'middle';
+    if (key === 'D' || key === 'E' || key === 'R' || key === 'F' || key === 'C' || key === 'V' || key === 'G' || key === 'T' || key === '4' || key === '5') return 'index';
+    return touchTypeFinger(item, 'right');
+  }
+
+  /** 真 10 指独立关节手套模型：五指顺序、键帽逻辑坐标兜底映射与状态构造。 */
+  const ART_FINGER_ORDER = ['thumb', 'index', 'middle', 'ring', 'pinky'];
+  const ART_KB_ROWS = [
+    [[0.00, 0.11], [0.11, 0.21], [0.21, 0.31], [0.31, 0.41], [0.41, 0.51], [0.51, 0.61], [0.61, 0.71], [0.71, 0.82], [0.82, 1.00]],
+    [[0.00, 0.12], [0.12, 0.22], [0.22, 0.32], [0.32, 0.42], [0.42, 0.52], [0.52, 0.62], [0.62, 0.72], [0.72, 0.83], [0.83, 1.00]],
+    [[0.00, 0.14], [0.14, 0.24], [0.24, 0.34], [0.34, 0.44], [0.44, 0.54], [0.54, 0.64], [0.64, 0.74], [0.74, 0.85], [0.85, 1.00]],
+    [[0.00, 0.18], [0.18, 0.74], [0.74, 0.87], [0.87, 1.00]],
+  ];
+  function artKeySlotOf(row, col) {
+    const r = clamp(Math.round(row || 0), 0, 3);
+    const c = clamp(Math.round(col || 0), 0, 8);
+    const s = r === 3 ? (c <= 1 ? 0 : c <= 6 ? 1 : c === 7 ? 2 : 3) : clamp(c, 0, ART_KB_ROWS[r].length - 1);
+    return { r, s, slotKey: `${r}:${s}` };
+  }
+  function artKeyWorldBox(r, s, mapKb) {
+    const rr = clamp(Math.round(r || 0), 0, 3);
+    const rowArr = ART_KB_ROWS[rr];
+    const ss = clamp(Math.round(s || 0), 0, rowArr.length - 1);
+    const [u0, u1] = rowArr[ss];
+    const visRow = 3 - rr;
+    const vMid = (visRow + 0.5) / 4;
+    const halfW = lerp(83 - 7.5, 90 - 7.5, vMid);
+    const rowLeft = 120 - halfW;
+    const rowW = halfW * 2;
+    const lx0 = rowLeft + (1 - u1) * rowW;
+    const lx1 = rowLeft + (1 - u0) * rowW;
+    const ly0 = 178 + visRow * 8;
+    const ly1 = ly0 + 8;
+    const p0 = mapKb(lx0, ly0);
+    const p1 = mapKb(lx1, ly1);
+    return {
+      x0: Math.min(p0.x, p1.x),
+      x1: Math.max(p0.x, p1.x),
+      y0: Math.min(p0.y, p1.y),
+      y1: Math.max(p0.y, p1.y),
+      cx: (p0.x + p1.x) * 0.5,
+      cy: (p0.y + p1.y) * 0.5,
+    };
+  }
+  function artKeyTargetPoint(row, col, side, mapKb) {
+    const { r, s } = artKeySlotOf(row, col);
+    const box = artKeyWorldBox(r, s, mapKb);
+    if (r === 3 && s === 1) {
+      // 宽空格条：左右手各自用拇指按靠近自己那一侧的空格区域（仍在键帽内部），避免拇指硬跨整条空格
+      const inset = Math.min(18, (box.x1 - box.x0) * 0.26);
+      const tx = side === 'right' ? (box.x1 - inset) : (box.x0 + inset);
+      return { x: tx, y: box.cy, r, s, slotKey: `${r}:${s}` };
+    }
+    return { x: box.cx, y: box.cy, r, s, slotKey: `${r}:${s}` };
+  }
+  function artKeyLocalCenter(row, col) {
+    const Desk = root.PulsePetDesk;
+    if (Desk && typeof Desk.keyRect === 'function') {
+      const kr = Desk.keyRect(row, col);
+      return { x: kr.cx, y: kr.cy };
+    }
+    const { r, s: sIdx } = artKeySlotOf(row, col);
+    const [u0, u1] = ART_KB_ROWS[r][sIdx];
+    const uPet = 1 - (u0 + u1) * 0.5;
+    const v = ((3 - r) + 0.5) / 4;
+    const halfW = lerp(75.5, 82.5, v);
+    return { x: 120 + (uPet * 2 - 1) * halfW, y: 194 + (v * 2 - 1) * 16 };
+  }
+  function createArtHandState() {
+    const fingers = {};
+    for (const f of ART_FINGER_ORDER) {
+      fingers[f] = {
+        press: 0,
+        sympathy: 0,
+        tipX: 0,
+        tipY: 0,
+        hasTip: false,
+        tapX: 0,
+        tapY: 0,
+        tapUntil: 0,
+        tapR: -1,
+        tapS: -1,
+        targetR: -1,
+        targetS: -1,
+        slotKey: '',
+        wasHeld: false,
+        heldSince: 0,
+        key: '',
+      };
+    }
+    return { mode: 'kb', active: false, gameMode: false, mousePt: null, fingers };
+  }
 
   /* ---------- 桌前“小生活”：按键小表情、视线跟手、待机小动作、打字节奏 ---------- */
   /** 视线停留在刚按的键上的时长与淡出（毫秒）。 */
@@ -661,7 +768,7 @@
     if (col < 0) return 'index';
     const own = screenSide === 'left' ? col >= 5 : col <= 4;
     if (!own) return 'index';
-    if (Number(item.row) === 3) return key === 'Alt' ? 'thumb' : key === 'Ctrl' ? 'pinky' : 'middle';
+    if (Number(item.row) === 3) return key === 'Alt' ? (col <= 1 ? 'pinky' : 'ring') : key === 'Ctrl' ? 'pinky' : 'middle';
     if (col <= 4) return ['pinky', 'ring', 'middle', 'index', 'index'][col];
     if (col <= 6) return 'index';
     if (col === 7) return key === '9' || key === '.' || key === '*' ? 'ring' : 'middle';
@@ -1476,6 +1583,13 @@
       this.handRTilt = 0;
       this.rollL = { lastSeq: -1, hist: [] };
       this.rollR = { lastSeq: -1, hist: [] };
+      this.gameModeUntil = 0;
+      this.heldMetaL = null;
+      this.heldMetaR = null;
+      this.fingerLAt = 0;
+      this.fingerRAt = 0;
+      this.artHands = { left: createArtHandState(), right: createArtHandState() };
+      this._artLastPressedAt = 0;
       this.workModeVal = 0;
       this.onDesk = false;
       this.deskBlend = 0;
@@ -5535,6 +5649,13 @@
       this.handRTilt = 0;
       this.rollL = { lastSeq: -1, hist: [] };
       this.rollR = { lastSeq: -1, hist: [] };
+      this.gameModeUntil = 0;
+      this.heldMetaL = null;
+      this.heldMetaR = null;
+      this.fingerLAt = 0;
+      this.fingerRAt = 0;
+      this.artHands = { left: createArtHandState(), right: createArtHandState() };
+      this._artLastPressedAt = 0;
       this.workModeVal = 0;
       this.onDesk = false;
       this.deskBlend = 0;
@@ -6204,15 +6325,19 @@
         this.coverSince = 0;
       }
 
-      let heldLeftItem = null, heldRightItem = null;
+      const heldLeftItems = [], heldRightItems = [];
       const heldModsL = [], heldModsR = [];
       if (!covering && desk?.heldKeys?.size) {
         for (const item of desk.heldKeys.values()) {
-          if (item?.hand === 'left' && (!heldLeftItem || item.at >= heldLeftItem.at)) heldLeftItem = item;
-          if (item?.hand === 'right' && (!heldRightItem || item.at >= heldRightItem.at)) heldRightItem = item;
+          if (item?.hand === 'left') heldLeftItems.push(item);
+          else if (item?.hand === 'right') heldRightItems.push(item);
           if (isPinkyModifier(item)) (item.hand === 'right' ? heldModsR : heldModsL).push(item);
         }
+        heldLeftItems.sort((a, b) => (b.at || 0) - (a.at || 0));
+        heldRightItems.sort((a, b) => (b.at || 0) - (a.at || 0));
       }
+      const heldLeftItem = heldLeftItems[0] || null;
+      const heldRightItem = heldRightItems[0] || null;
       const lastLeft = !covering && desk ? (desk.lastLeftKey || desk.leftTap) : null;
       const lastRight = !covering && desk ? (desk.lastRightKey || desk.rightTap) : null;
       const dtTapL = lastLeft ? now - lastLeft.at : 99999;
@@ -6220,22 +6345,71 @@
       const hasIkL = Boolean(this.config.armIk?.left);
       const hasIkR = Boolean(this.config.armIk?.right);
 
+      // 记录真实物理长按的起止，防止 Windows Raw Input (h:1 + keyup) 松手后跌进 dtTap 重复敲击或乱弹
+      const trackHeldRelease = (meta, items) => {
+        if (items.length > 0) {
+          const newest = items[0];
+          return { active: true, downAt: meta?.active ? meta.downAt : (newest.at || now), lastAt: newest.at || now, upAt: 0, heldDur: 0 };
+        }
+        if (meta?.active) {
+          const heldDur = Math.max(0, now - (meta.downAt || now));
+          return { active: false, downAt: meta.downAt || now, lastAt: meta.lastAt || now, upAt: now, heldDur };
+        }
+        return meta || null;
+      };
+      this.heldMetaL = trackHeldRelease(this.heldMetaL, heldLeftItems);
+      this.heldMetaR = trackHeldRelease(this.heldMetaR, heldRightItems);
+
+      // 鼠标在画面左侧（desk.mouseSide = 'left'）时由画面左手握鼠标，其余逻辑左右对调；同步可选 mouseOffsetX 微调
+      if (desk && petDesk) {
+        desk.mouseOffsetX = typeof petDesk.mouseOffsetX === 'number' && Number.isFinite(petDesk.mouseOffsetX)
+          ? clamp(petDesk.mouseOffsetX, -36, 36)
+          : 0;
+      }
+      const mouseOnLeft = Boolean(desk && desk.mouseSide === 'left');
+      const rawMouseRecent = Boolean(!covering && desk && (
+        desk.mouseLeft || desk.mouseRight || (now - desk.lastMouseActiveAt < MOUSE_IDLE_MS)
+      ));
+      // 自动识别游戏 WASD 多指手位：鼠标活跃 + 左手(画面右手)按 WASD 区，或同时按住 >=2 个游戏键，或长按 W/A/S/D >=200ms
+      if (reducedMotion || covering || !onDesk) {
+        this.gameModeUntil = 0;
+      } else {
+        const rightHasGameHeld = heldRightItems.some((it) => GAME_WASD_KEYS.has(it.key));
+        const rightGameMulti = heldRightItems.filter((it) => GAME_WASD_KEYS.has(it.key)).length >= 2;
+        const rightMoveLong = heldRightItems.some((it) => GAME_MOVE_KEYS.has(it.key) && now - (it.at || now) >= 200);
+        const rightRecentGameTap = Boolean(lastRight && dtTapR < 420 && GAME_WASD_KEYS.has(lastRight.key));
+        if ((rawMouseRecent && (rightHasGameHeld || rightRecentGameTap)) || rightGameMulti || rightMoveLong) {
+          this.gameModeUntil = Math.max(this.gameModeUntil || 0, now + GAME_MODE_HOLD_MS);
+        } else if (
+          !rawMouseRecent && heldRightItems.length === 0
+          && lastLeft && dtTapL < 220 && Number(lastLeft.col) >= 5
+        ) {
+          // 用户切回正常双手盲打右半区字母时立即退出游戏指法
+          this.gameModeUntil = 0;
+        }
+      }
+      const gameModeR = !reducedMotion && !covering && now < (this.gameModeUntil || 0);
+      const effMouseIdleMs = gameModeR ? GAME_MOUSE_IDLE_MS : MOUSE_IDLE_MS;
+
+      const justReleasedLongL = Boolean(this.heldMetaL && !this.heldMetaL.active && lastLeft && this.heldMetaL.upAt >= lastLeft.at && this.heldMetaL.heldDur >= 100);
+      const justReleasedLongR = Boolean(this.heldMetaR && !this.heldMetaR.active && lastRight && this.heldMetaR.upAt >= lastRight.at && this.heldMetaR.heldDur >= 100);
+      const tapHoldWinL = this.heldMetaL && !this.heldMetaL.active && lastLeft && this.heldMetaL.upAt >= lastLeft.at ? 95 : (TAP_MS + 12);
+      const tapHoldWinR = this.heldMetaR && !this.heldMetaR.active && lastRight && this.heldMetaR.upAt >= lastRight.at ? 95 : (TAP_MS + 12);
+
       const typingLeft = Boolean(!covering && desk && (
-        (hasIkL ? (dtTapL >= 20 && dtTapL < TAP_MS + 12) : (desk.leftTap && now - desk.leftTap.at < TAP_MS)) ||
-        Boolean(heldLeftItem)
+        Boolean(heldLeftItem) ||
+        (!justReleasedLongL && (hasIkL ? (dtTapL < tapHoldWinL) : (desk.leftTap && now - desk.leftTap.at < TAP_MS)))
       ));
       const typingRight = Boolean(!covering && desk && (
-        (hasIkR ? (dtTapR >= 20 && dtTapR < TAP_MS + 12) : (desk.rightTap && now - desk.rightTap.at < TAP_MS)) ||
-        Boolean(heldRightItem)
+        Boolean(heldRightItem) ||
+        (!justReleasedLongR && (hasIkR ? (dtTapR < tapHoldWinR) : (desk.rightTap && now - desk.rightTap.at < TAP_MS)))
       ));
-      // 鼠标在画面左侧（desk.mouseSide = 'left'）时由画面左手握鼠标，其余逻辑左右对调
-      const mouseOnLeft = Boolean(desk && desk.mouseSide === 'left');
-      const recentCut = reducedMotion ? (TAP_MS + 12) : (TAP_MS + 240);
-      const recentRightKey = Boolean(lastRight && dtTapR < recentCut);
-      const recentLeftKey = Boolean(lastLeft && dtTapL < recentCut);
+      const recentCut = reducedMotion ? (TAP_MS + 12) : (TAP_MS + 200);
+      const recentRightKey = Boolean(!justReleasedLongR && lastRight && dtTapR < recentCut);
+      const recentLeftKey = Boolean(!justReleasedLongL && lastLeft && dtTapL < recentCut);
       const mouseHandTyping = mouseOnLeft ? (typingLeft || recentLeftKey) : (typingRight || recentRightKey);
       const wantMouseActive = Boolean(!covering && desk && !mouseHandTyping && (
-        desk.mouseLeft || desk.mouseRight || (now - desk.lastMouseActiveAt < MOUSE_IDLE_MS)
+        desk.mouseLeft || desk.mouseRight || (now - desk.lastMouseActiveAt < effMouseIdleMs)
       ));
       const mouseClicking = Boolean(wantMouseActive && (desk?.mouseLeft || desk?.mouseRight));
       const rightFingerTap = typingRight || Boolean(!mouseOnLeft && hasIkR && mouseClicking);
@@ -6726,49 +6900,106 @@
         const hasRollR = Boolean(fingR && (fingR.indexMiddle || fingR.chordWave || fingR.activeArch || fingR.recoilLift));
         const bounceL = fingL ? (Number.isFinite(Number(fingL.bounce)) ? Number(fingL.bounce) : 0.3) : 1;
         const bounceR = fingR ? (Number.isFinite(Number(fingR.bounce)) ? Number(fingR.bounce) : 0.3) : 1;
-        const pushRoll = (roll, item, side) => {
+        const fingerFor = (item, side, useGame) => (useGame && side === 'right' ? gameFingerOf(item) : touchTypeFinger(item, side));
+        const pushRoll = (roll, item, side, useGame) => {
           if (!item || item.seq == null || item.seq === roll.lastSeq) return;
           roll.lastSeq = item.seq;
-          roll.hist.push({ seq: item.seq, finger: touchTypeFinger(item, side), at: item.at });
+          roll.hist.push({ seq: item.seq, finger: fingerFor(item, side, useGame), at: item.at });
           if (roll.hist.length > 4) roll.hist.shift();
         };
-        if (lastLeft) pushRoll(this.rollL, lastLeft, 'left');
-        if (lastRight) pushRoll(this.rollR, lastRight, 'right');
+        if (lastLeft) pushRoll(this.rollL, lastLeft, 'left', false);
+        if (lastRight) pushRoll(this.rollR, lastRight, 'right', gameModeR);
 
-        // 同一只手的小指按住 Shift/Ctrl 时，食指/中指/无名指按键改用“小指 + 该指”组合手势
-        const fingerOff = (fing, item, side) => {
+        // 单键指法偏移（含小指 Shift/Ctrl 修饰组合）
+        const fingerOff = (fing, item, side, useGame = false) => {
           if (!fing || !item) return null;
-          let f = touchTypeFinger(item, side);
+          let f = fingerFor(item, side, useGame);
           const mods = side === 'left' ? heldModsL : heldModsR;
-          if (COMBO_OF[f] && fing[COMBO_OF[f]] && mods.some((m) => m !== item && touchTypeFinger(m, side) === 'pinky')) f = COMBO_OF[f];
+          if (COMBO_OF[f] && fing[COMBO_OF[f]] && mods.some((m) => m !== item && fingerFor(m, side, useGame) === 'pinky')) f = COMBO_OF[f];
           return { finger: f, off: fing[f] || fing.index };
         };
-        // 快打五指滚奏选姿：在双指/三指连打瞬间自然衔接双指过渡与三指波浪，并保持指尖精准对准目标键帽
-        const pickFastPose = (fing, hasRoll, roll, item, side, dtTap, phase, preMs) => {
-          const base = fingerOff(fing, item, side);
-          if (!base || !hasRoll || reducedMotion) return { pose: phase === 'press' ? base?.finger : 'hover', off: base?.off || null };
-          const h = roll.hist;
-          const prev = h.length >= 2 ? h[h.length - 2] : null;
-          const prev2 = h.length >= 3 ? h[h.length - 3] : null;
-          const pairName = prev && prev.finger !== base.finger && (item.at - prev.at) <= ROLLOVER_PAIR_MS
-            ? ROLLOVER_PAIR[`${prev.finger}+${base.finger}`] : null;
-          const hasPair = Boolean(pairName && fing[pairName]);
-          const isWave3 = Boolean(prev && prev2 && prev.finger !== base.finger && prev2.finger !== prev.finger
-            && (item.at - prev2.at) <= ROLLOVER_WAVE_MS && fing.chordWave);
-          if (phase === 'pre') {
-            if (hasPair) return { pose: pairName, off: base.off };
-            if (fing.recoilLift) return { pose: 'recoilLift', off: base.off };
-            return { pose: 'hover', off: base.off };
+
+        // 真实多键同按（游戏 WASD 多指 / 快打物理叠键）：把同一只手所有按住的键映射为双指/三指手势与稳定锚点
+        const resolveHeldChord = (fing, items, side, useGame, roll, hasRoll) => {
+          if (!items.length) return null;
+          const primary = items[0];
+          const primaryPt = mapKb(primary.kx ?? primary.x, primary.ky ?? primary.y);
+          if (!fing) return { pose: 'hover', off: null, kp: primaryPt };
+          const mapped = items.map((it) => ({
+            it,
+            finger: fingerFor(it, side, useGame),
+            isMod: isPinkyModifier(it),
+            pt: mapKb(it.kx ?? it.x, it.ky ?? it.y),
+          }));
+          const uniq = [];
+          for (const m of mapped) {
+            if (!uniq.some((u) => u.finger === m.finger)) uniq.push(m);
           }
+          // 1) 同时按住 >=3 根不同手指（如 Shift+W+D、W+D+Space）→ 稳态三指同按 chordWave
+          if (uniq.length >= 3) {
+            let sx = 0, sy = 0, ox = 0, oy = 0;
+            for (const u of uniq) {
+              sx += u.pt.x; sy += u.pt.y;
+              const o = fing[u.finger] || fing.index;
+              ox += o[0]; oy += o[1];
+            }
+            const n = uniq.length;
+            const pairFallback = ROLLOVER_PAIR[`${uniq[1].finger}+${uniq[0].finger}`];
+            const pose = fing.chordWave ? 'chordWave' : (pairFallback && fing[pairFallback] ? pairFallback : uniq[0].finger);
+            return { pose, off: [ox / n, oy / n], kp: { x: sx / n, y: sy / n } };
+          }
+          // 2) 同时按住 2 根不同手指（如 W+A / W+D / A+D / Shift+W / D+Space）→ 对应双指组合手势
+          if (uniq.length === 2) {
+            const [u0, u1] = uniq;
+            const pairName = ROLLOVER_PAIR[`${u1.finger}+${u0.finger}`];
+            if (pairName && fing[pairName]) {
+              const nonMod = u0.isMod && !u1.isMod ? u1 : (u1.isMod && !u0.isMod ? u0 : null);
+              if (nonMod) {
+                return { pose: pairName, off: fing[pairName], kp: nonMod.pt };
+              }
+              const o0 = fing[u0.finger] || fing.index;
+              const o1 = fing[u1.finger] || fing.index;
+              const midOff = reducedMotion ? fing[pairName] : [(o0[0] + o1[0]) * 0.5, (o0[1] + o1[1]) * 0.5];
+              return { pose: pairName, off: midOff, kp: { x: (u0.pt.x + u1.pt.x) * 0.5, y: (u0.pt.y + u1.pt.y) * 0.5 } };
+            }
+          }
+          // 3) 单指按住：非游戏刚按下 160ms 内若有连续不同指滚奏，平滑承接双指/三指滚奏（手掌仍锚定当前指 off，零 13px 横跳）
+          const base = fingerOff(fing, primary, side, useGame);
+          if (!reducedMotion && !useGame && hasRoll && (now - (primary.at || now)) < 160) {
+            const h = roll.hist;
+            const prev = h.length >= 2 ? h[h.length - 2] : null;
+            const prev2 = h.length >= 3 ? h[h.length - 3] : null;
+            const dtPrev = prev ? (primary.at - prev.at) : 99999;
+            const dtPrev2 = prev2 ? (primary.at - prev2.at) : 99999;
+            const isWave3 = Boolean(prev && prev2 && prev.finger !== base.finger && prev2.finger !== prev.finger && dtPrev2 <= ROLLOVER_WAVE_MS && fing.chordWave);
+            const pairName = prev && prev.finger !== base.finger && dtPrev <= ROLLOVER_PAIR_MS ? ROLLOVER_PAIR[`${prev.finger}+${base.finger}`] : null;
+            if (isWave3) return { pose: 'chordWave', off: base.off, kp: primaryPt };
+            if (pairName && fing[pairName]) return { pose: pairName, off: base.off, kp: primaryPt };
+          }
+          return { pose: base ? base.finger : 'hover', off: base ? base.off : null, kp: primaryPt };
+        };
+
+        // 快打五指滚奏选姿：保持掌稳指动，整段按键稳定承接双指/三指滚奏（取消 34ms recoilLift 预闪与 42ms 中途跳指）
+        const pickFastPose = (fing, hasRoll, roll, item, side, dtTap, phase, useGame) => {
+          const base = fingerOff(fing, item, side, useGame);
+          if (!base || !hasRoll || reducedMotion) return { pose: phase === 'press' ? base?.finger : 'hover', off: base?.off || null };
           if (phase === 'press') {
-            if (dtTap < preMs + 42) {
-              if (isWave3) return { pose: 'chordWave', off: fing.chordWave };
-              if (hasPair) return { pose: pairName, off: fing[pairName] };
+            if (!useGame) {
+              const h = roll.hist;
+              const prev = h.length >= 2 ? h[h.length - 2] : null;
+              const prev2 = h.length >= 3 ? h[h.length - 3] : null;
+              const pairName = prev && prev.finger !== base.finger && (item.at - prev.at) <= ROLLOVER_PAIR_MS
+                ? ROLLOVER_PAIR[`${prev.finger}+${base.finger}`] : null;
+              const isWave3 = Boolean(prev && prev2 && prev.finger !== base.finger && prev2.finger !== prev.finger
+                && (item.at - prev2.at) <= ROLLOVER_WAVE_MS && fing.chordWave);
+              // 始终保留当前按键的 base.off 作为手掌参考偏移，杜绝切换 chordWave 时手掌 13–20px 反向横跳
+              if (isWave3) return { pose: 'chordWave', off: base.off };
+              if (pairName && fing[pairName]) return { pose: pairName, off: base.off };
             }
             return { pose: base.finger, off: base.off };
           }
-          // phase === 'post'
-          if (fing.activeArch && (dtTap < 360 || life.burst > 0.25)) return { pose: 'activeArch', off: base.off };
+          // phase === 'post'：仅在非游戏持续高速盲打间歇保持轻蓄势 activeArch，游戏/慢打干净回 hover
+          if (!useGame && fing.activeArch && life.burst >= 0.45 && dtTap < 300) return { pose: 'activeArch', off: base.off };
           return { pose: 'hover', off: base.off };
         };
         // 握鼠标的手：side 是画面左右。五指手掌搭在鼠标上，左键食指、右键中指按下，按键位置与桌面鼠标绘制一致
@@ -6781,11 +7012,13 @@
             const btnR = mapKb(mp.x + MOUSE_BTN_DX * bs, mp.y + MOUSE_BTN_DY);
             const idxOff = fing.index;
             const midOff = fing.middle || fing.index;
-            if (desk.mouseLeft) return { tgt: { x: btnL.x, y: btnL.y + 0.4 }, fing: { finger: 'index', off: idxOff }, press: true, wEx: -3 * bs, tau: 0.036 };
-            if (desk.mouseRight) return { tgt: { x: btnR.x, y: btnR.y + 0.4 }, fing: { finger: 'middle', off: midOff }, press: true, wEx: -3 * bs, tau: 0.036 };
-            // 悬停：两指分别在左右键上方的中点，略微抬起
+            // 非减弱动效时把鼠标手袖口自然搭在鼠标中后背（mDown = -9.0），既自然包覆鼠标背弧、与右袖齐平，又清晰露出下方白鼠前缘与蓝/粉左右键点击高亮；减弱动效保持原精确坐标兼容单测
+            const mDown = reducedMotion ? 0 : -9.0;
+            if (desk.mouseLeft) return { tgt: { x: btnL.x, y: btnL.y + 0.4 + mDown }, fing: { finger: 'index', off: idxOff }, press: true, wEx: -3 * bs, tau: 0.036 };
+            if (desk.mouseRight) return { tgt: { x: btnR.x, y: btnR.y + 0.4 + mDown }, fing: { finger: 'middle', off: midOff }, press: true, wEx: -3 * bs, tau: 0.036 };
+            // 悬停：两指分别在左右键上方的中点，袖口稳贴鼠标背弧
             return {
-              tgt: { x: (btnL.x + btnR.x) * 0.5, y: (btnL.y + btnR.y) * 0.5 - 1.2 },
+              tgt: { x: (btnL.x + btnR.x) * 0.5, y: (btnL.y + btnR.y) * 0.5 - 1.2 + mDown },
               fing: { finger: 'hover', off: [(idxOff[0] + midOff[0]) * 0.5, (idxOff[1] + midOff[1]) * 0.5] },
               press: false, wEx: -3 * bs, tau: 0.036,
             };
@@ -6798,11 +7031,13 @@
           return { tgt: { x: mPt.x, y: mPt.y + cDrop }, fing: null, press: false, wEx: (-4 - cDrop * 2.2) * bs, tau: 0.036 };
         };
 
-        const preMsL = reducedMotion ? 0 : (hasRollL ? 34 : 22);
-        const preMsR = reducedMotion ? 0 : (hasRollR ? 34 : 22);
-        const burstPoised = !reducedMotion && life.live && life.burst >= 0.4 && (typingLeft || typingRight) && !wantMouseActive;
+        const preMsL = reducedMotion || hasRollL ? 0 : 22;
+        const preMsR = reducedMotion || hasRollR ? 0 : 22;
+        const burstPoised = !reducedMotion && !gameModeR && life.live && life.burst >= 0.5 && (typingLeft || typingRight) && !wantMouseActive;
+        const tapDropL = reducedMotion ? (1.2 * bounceL) : ((hasRollL ? 0.9 : 1.3) * bounceL);
+        const tapDropR = reducedMotion ? (1.2 * bounceR) : ((hasRollR ? 0.9 : 1.3) * bounceR);
 
-        const restTau = isR5Artic && !onDesk && this.deskPose >= 0.50 ? 0.22 : 0.055;
+        const restTau = isR5Artic && !onDesk && this.deskPose >= 0.50 ? 0.22 : 0.068;
         let tgtL = restL, wExL = 0, tauL = restTau, effArmL = armL, activeKeyL = false, activeMouseL = false, fingL_ = null, pressL = false, poseL = 'hover', phaseL = 'rest';
         if (armL) {
           if (isR5Artic && hasPrivStage && (covering || this.r4PrivStage > 0.001)) {
@@ -6818,46 +7053,47 @@
             wExL = -12;
             tauL = 0.05;
             effArmL = { ...armL, bend: 1 };
-          } else if (heldLeftItem) {
-            const kp = mapKb(heldLeftItem.kx ?? heldLeftItem.x, heldLeftItem.ky ?? heldLeftItem.y);
-            tgtL = { x: kp.x, y: kp.y + 1.2 * bounceL };
-            fingL_ = fingerOff(fingL, heldLeftItem, 'left');
-            poseL = fingL_ ? fingL_.finger : 'hover';
+          } else if (heldLeftItems.length > 0) {
+            const chord = resolveHeldChord(fingL, heldLeftItems, 'left', false, this.rollL, hasRollL);
+            tgtL = { x: chord.kp.x, y: chord.kp.y + tapDropL };
+            fingL_ = chord.off ? { finger: chord.pose, off: chord.off } : null;
+            poseL = chord.pose || 'hover';
             pressL = true;
             phaseL = 'press';
-            wExL = 8;
-            tauL = isR5Artic ? 0.024 : 0.015;
+            wExL = 5;
+            tauL = isR5Artic ? 0.032 : 0.022;
             activeKeyL = true;
-          } else if (dtTapL < preMsL && lastLeft) {
+          } else if (preMsL > 0 && !justReleasedLongL && dtTapL < preMsL && lastLeft) {
             const kp = mapKb(lastLeft.x, lastLeft.y);
-            tgtL = { x: kp.x, y: kp.y - 5.8 * bounceL * liftK };
-            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'pre', preMsL);
+            tgtL = { x: kp.x, y: kp.y - 3.6 * bounceL * liftK };
+            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'press', false);
             fingL_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
-            poseL = pk.pose || 'hover';
+            poseL = 'hover';
             phaseL = 'pre';
-            wExL = -6;
-            tauL = isR5Artic ? 0.022 : 0.012;
-            activeKeyL = true;
-          } else if (dtTapL < TAP_MS + 12 && lastLeft) {
-            const kp = mapKb(lastLeft.x, lastLeft.y);
-            tgtL = { x: kp.x, y: kp.y + (hasRollL ? 1.8 : 1.4) * bounceL };
-            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'press', preMsL);
-            fingL_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
-            poseL = pk.pose || 'hover';
-            pressL = true;
-            phaseL = 'press';
-            wExL = 9;
+            wExL = -4;
             tauL = isR5Artic ? 0.024 : 0.014;
             activeKeyL = true;
-          } else if (!reducedMotion && dtTapL < 520 && lastLeft) {
+          } else if (!justReleasedLongL && dtTapL < tapHoldWinL && lastLeft) {
             const kp = mapKb(lastLeft.x, lastLeft.y);
-            tgtL = { x: kp.x, y: kp.y - 4.5 * bounceL * liftK };
-            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'post', preMsL);
+            tgtL = { x: kp.x, y: kp.y + tapDropL };
+            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'press', false);
+            fingL_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
+            poseL = pk.pose || 'hover';
+            pressL = true;
+            phaseL = 'press';
+            wExL = 5;
+            tauL = isR5Artic ? 0.030 : 0.020;
+            activeKeyL = true;
+          } else if (!reducedMotion && !justReleasedLongL && dtTapL < 340 && lastLeft) {
+            const kp = mapKb(lastLeft.x, lastLeft.y);
+            const postLift = hasRollL ? (1.4 * bounceL * Math.min(1.15, liftK)) : (3.2 * bounceL * liftK);
+            tgtL = { x: kp.x, y: kp.y - postLift };
+            const pk = pickFastPose(fingL, hasRollL, this.rollL, lastLeft, 'left', dtTapL, 'post', false);
             fingL_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
             poseL = pk.pose || 'hover';
             phaseL = 'post';
-            wExL = -2;
-            tauL = 0.038;
+            wExL = -1;
+            tauL = 0.052;
             activeKeyL = true;
           } else if (mouseOnLeft && wantMouseActive && typeof desk.mousePos === 'function') {
             const m = mouseGrip('left', fingL);
@@ -6865,9 +7101,6 @@
             poseL = m.press && m.fing ? m.fing.finger : 'hover';
             phaseL = 'mouse';
             activeMouseL = true;
-          } else if (burstPoised && fingL?.activeArch) {
-            tgtL = { x: restL.x, y: restL.y - 2.2 * bounceL };
-            poseL = 'activeArch';
           }
         }
 
@@ -6886,46 +7119,47 @@
             wExR = 12;
             tauR = 0.05;
             effArmR = { ...armR, bend: -1 };
-          } else if (heldRightItem) {
-            const kp = mapKb(heldRightItem.kx ?? heldRightItem.x, heldRightItem.ky ?? heldRightItem.y);
-            tgtR = { x: kp.x, y: kp.y + 1.2 * bounceR };
-            fingR_ = fingerOff(fingR, heldRightItem, 'right');
-            poseR = fingR_ ? fingR_.finger : 'hover';
+          } else if (heldRightItems.length > 0) {
+            const chord = resolveHeldChord(fingR, heldRightItems, 'right', gameModeR, this.rollR, hasRollR);
+            tgtR = { x: chord.kp.x, y: chord.kp.y + tapDropR };
+            fingR_ = chord.off ? { finger: chord.pose, off: chord.off } : null;
+            poseR = chord.pose || 'hover';
             pressR = true;
             phaseR = 'press';
-            wExR = -8;
-            tauR = isR5Artic ? 0.024 : 0.015;
+            wExR = -5;
+            tauR = isR5Artic ? 0.032 : 0.022;
             activeKeyR = true;
-          } else if (dtTapR < preMsR && lastRight) {
+          } else if (preMsR > 0 && !justReleasedLongR && dtTapR < preMsR && lastRight) {
             const kp = mapKb(lastRight.x, lastRight.y);
-            tgtR = { x: kp.x, y: kp.y - 5.8 * bounceR * liftK };
-            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'pre', preMsR);
+            tgtR = { x: kp.x, y: kp.y - 3.6 * bounceR * liftK };
+            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'press', gameModeR);
             fingR_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
-            poseR = pk.pose || 'hover';
+            poseR = 'hover';
             phaseR = 'pre';
-            wExR = 6;
-            tauR = isR5Artic ? 0.022 : 0.012;
-            activeKeyR = true;
-          } else if (dtTapR < TAP_MS + 12 && lastRight) {
-            const kp = mapKb(lastRight.x, lastRight.y);
-            tgtR = { x: kp.x, y: kp.y + (hasRollR ? 1.8 : 1.4) * bounceR };
-            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'press', preMsR);
-            fingR_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
-            poseR = pk.pose || 'hover';
-            pressR = true;
-            phaseR = 'press';
-            wExR = -9;
+            wExR = 4;
             tauR = isR5Artic ? 0.024 : 0.014;
             activeKeyR = true;
-          } else if (!reducedMotion && dtTapR < 440 && lastRight) {
+          } else if (!justReleasedLongR && dtTapR < tapHoldWinR && lastRight) {
             const kp = mapKb(lastRight.x, lastRight.y);
-            tgtR = { x: kp.x, y: kp.y - 4.5 * bounceR * liftK };
-            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'post', preMsR);
+            tgtR = { x: kp.x, y: kp.y + tapDropR };
+            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'press', gameModeR);
+            fingR_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
+            poseR = pk.pose || 'hover';
+            pressR = true;
+            phaseR = 'press';
+            wExR = -5;
+            tauR = isR5Artic ? 0.030 : 0.020;
+            activeKeyR = true;
+          } else if (!reducedMotion && !justReleasedLongR && !gameModeR && dtTapR < 320 && lastRight) {
+            const kp = mapKb(lastRight.x, lastRight.y);
+            const postLift = hasRollR ? (1.4 * bounceR * Math.min(1.15, liftK)) : (3.2 * bounceR * liftK);
+            tgtR = { x: kp.x, y: kp.y - postLift };
+            const pk = pickFastPose(fingR, hasRollR, this.rollR, lastRight, 'right', dtTapR, 'post', false);
             fingR_ = pk.off ? { finger: pk.pose, off: pk.off } : null;
             poseR = pk.pose || 'hover';
             phaseR = 'post';
-            wExR = 2;
-            tauR = 0.038;
+            wExR = 1;
+            tauR = 0.052;
             activeKeyR = true;
           } else if (!mouseOnLeft && wantMouseActive && typeof desk.mousePos === 'function') {
             const m = mouseGrip('right', fingR);
@@ -6933,23 +7167,27 @@
             poseR = m.press && m.fing ? m.fing.finger : 'hover';
             phaseR = 'mouse';
             activeMouseR = true;
-          } else if (burstPoised && fingR?.activeArch) {
-            tgtR = { x: restR.x, y: restR.y - 2.2 * bounceR };
-            poseR = 'activeArch';
+          } else if (gameModeR && fingR) {
+            // 游戏态松开 WASD 时手掌稳稳悬停在 WASD 键区上方，不缩回边缘
+            tgtR = { x: restR.x + 5.0, y: restR.y - 3.5 };
+            poseR = 'hover';
+            tauR = 0.075;
           }
         }
 
-        // 动态倾身与侧移（按键盘缩放 kbScale 同比例收紧死区与满幅，五指小键盘也能自然随打字重心微倾，同时指尖仍精确锁在键帽上）
+        // 动态倾身与侧移（五指模型优先“身稳指动”：基准键排落入死区不晃身，仅跨区远探或移鼠时极轻微倾身）
         let tgtLeanX = 0, tgtLeanY = 0, tgtLeanRad = 0;
+        const hasFingLean = Boolean(fingL || fingR);
+        const compactFingLean = hasFingLean && kbScale <= 0.96;
         const leanActive = hasLeanCfg && onDesk && !covering && !reducedMotion;
         this.typeEnergy = reducedMotion ? 0 : damp(this.typeEnergy || 0, leanActive && (typingLeft || typingRight) ? 1 : 0, dt, 0.28);
         if (leanActive) {
           const leanScale = clamp(kbScale, 0.55, 1.0);
-          const leanDead = LEAN_DEAD_PX * leanScale;
-          const leanFull = Math.max(8, LEAN_FULL_PX * leanScale);
+          const leanDead = compactFingLean ? Math.max(11, LEAN_DEAD_PX * 1.9 * leanScale) : (LEAN_DEAD_PX * leanScale);
+          const leanFull = compactFingLean ? Math.max(30, LEAN_FULL_PX * Math.max(0.85, leanScale)) : Math.max(8, LEAN_FULL_PX * leanScale);
           const reachDir = (reach) => Math.sign(reach) * clamp((Math.abs(reach) - leanDead) / leanFull, 0, 1);
           const recency = (item, held) => (held ? 1 : (item ? 1 - smoothstep(LEAN_HOLD_MS, LEAN_FADE_MS, now - item.at) : 0));
-          const foWeight = kbScale < 0.85 ? 0.45 : 1.0;
+          const foWeight = hasFingLean ? 0.92 : (kbScale < 0.85 ? 0.45 : 1.0);
           let dir = 0;
           if (armL && (heldLeftItem || lastLeft)) {
             const src = heldLeftItem ? { x: heldLeftItem.kx ?? heldLeftItem.x, y: heldLeftItem.ky ?? heldLeftItem.y, at: heldLeftItem.at } : lastLeft;
@@ -7005,11 +7243,13 @@
           this.deskLeanRad = 0;
           this.deskLeanNorm = 0;
         } else {
-          // 同向加深跟手、反向折返放慢，避免快打时上半身来回甩（R5 略增阻尼杜绝跨键 16ms >8%）
+          // 同向加深跟手、反向折返放慢，避免快打时上半身来回甩（五指紧凑键盘进一步加大阻尼，保持上半身沉稳）
           const reversing = Math.abs(this.deskLeanX) > 0.8 && Math.sign(tgtLeanX) !== Math.sign(this.deskLeanX);
-          const leanFast = isR5Artic ? 0.15 : 0.1;
-          const tauLean = !leanActive ? 0.2 : (reversing ? 0.22 : (Math.abs(tgtLeanX) > Math.abs(this.deskLeanX) ? leanFast : 0.18));
-          const tauBob = 0.12;
+          const leanFast = compactFingLean ? 0.22 : (isR5Artic ? 0.15 : 0.1);
+          const tauLean = !leanActive ? (compactFingLean ? 0.26 : 0.2)
+            : (reversing ? (compactFingLean ? 0.30 : 0.22)
+              : (Math.abs(tgtLeanX) > Math.abs(this.deskLeanX) ? leanFast : (compactFingLean ? 0.26 : 0.18)));
+          const tauBob = compactFingLean ? 0.20 : 0.12;
           this.deskLeanX = damp(this.deskLeanX, tgtLeanX, dt, tauLean);
           this.deskLeanRad = damp(this.deskLeanRad, tgtLeanRad, dt, tauLean);
           this.deskLeanY = damp(this.deskLeanY, tgtLeanY, dt, tauBob);
@@ -7029,33 +7269,106 @@
 
         const nextFingerL = fingL && !privActiveL ? (FINGER_CODE[poseL] || 1) : 0;
         const nextFingerR = fingR && !privActiveR ? (FINGER_CODE[poseR] || 1) : 0;
-        // R5 退桌首 110ms 错拍收指（避免 8192->8224 左右手同帧从打字姿态瞬切 hover 叠加 32ms >8%）
+        // R5 退桌首 110ms 错拍收指；平时按键/长按即时响应，非按键回落加 55ms 驻留防抖消除 1-2 帧离散闪烁
+        const applyFingerPose = (curCode, curAt, nextCode, isPressNow) => {
+          if (reducedMotion || nextCode === curCode || !curCode || !nextCode || isPressNow) {
+            return { code: nextCode, at: nextCode !== curCode ? now : curAt };
+          }
+          if (now - (curAt || 0) < FINGER_DWELL_MS) return { code: curCode, at: curAt };
+          return { code: nextCode, at: now };
+        };
         if (isR5Artic && !onDesk && this.deskPose >= 0.50 && !covering && !reducedMotion) {
-          if (this.deskBlend <= 0.89 || !this.fingerL) this.fingerL = nextFingerL;
-          if (this.deskBlend <= 0.95 || !this.fingerR) this.fingerR = nextFingerR;
+          if (this.deskBlend <= 0.89 || !this.fingerL) { this.fingerL = nextFingerL; this.fingerLAt = now; }
+          if (this.deskBlend <= 0.95 || !this.fingerR) { this.fingerR = nextFingerR; this.fingerRAt = now; }
         } else {
-          this.fingerL = nextFingerL;
-          this.fingerR = nextFingerR;
+          const fl = applyFingerPose(this.fingerL, this.fingerLAt, nextFingerL, pressL);
+          const fr = applyFingerPose(this.fingerR, this.fingerRAt, nextFingerR, pressR);
+          this.fingerL = fl.code; this.fingerLAt = fl.at;
+          this.fingerR = fr.code; this.fingerRAt = fr.at;
         }
         // 待机小动作接管悬停手势（手指轮流轻点 / 伸懒腰时张开）
         if (fingL && !covering && !activeKeyL && !activeMouseL && life.fingerL) this.fingerL = life.fingerL;
         if (fingR && !covering && !activeKeyR && !activeMouseR && life.fingerR) this.fingerR = life.fingerR;
 
-        // 独立手腕敲击压腕/旋腕角（ParamHandLTilt / ParamHandRTilt，绕袖口腕关节旋转，零拉伸零错位）
+        // 独立手腕敲击压腕/旋腕角（ParamHandLTilt / ParamHandRTilt）：克制微旋，突出“掌稳指动”
         const wristTiltTarget = (sideSign, pose, phase, press) => {
           if (covering || reducedMotion) return 0;
           const base = (FINGER_TILT_DEG[pose] || 0) * sideSign;
-          const flick = phase === 'pre' ? -6.5 * sideSign
-            : phase === 'press' ? 6.0 * sideSign
-              : phase === 'post' ? -2.5 * sideSign
-                : phase === 'mouse' ? (-3.5 + (press ? 4.5 : 0)) * sideSign
+          const flick = phase === 'pre' ? -1.8 * sideSign
+            : phase === 'press' ? 2.2 * sideSign
+              : phase === 'post' ? -0.6 * sideSign
+                : phase === 'mouse' ? (-1.8 + (press ? 2.4 : 0)) * sideSign
                   : 0;
-          return clamp(base + flick, -16, 16);
+          return clamp(base + flick, -8.5, 8.5);
         };
         const tgtTiltL = armL ? wristTiltTarget(-1, poseL, phaseL, pressL) : 0;
         const tgtTiltR = armR ? wristTiltTarget(1, poseR, phaseR, pressR) : 0;
-        this.handLTilt = reducedMotion ? 0 : damp(this.handLTilt || 0, tgtTiltL, dt, pressL ? 0.018 : 0.042);
-        this.handRTilt = reducedMotion ? 0 : damp(this.handRTilt || 0, tgtTiltR, dt, pressR ? 0.018 : 0.042);
+        this.handLTilt = reducedMotion ? 0 : damp(this.handLTilt || 0, tgtTiltL, dt, pressL ? 0.036 : 0.065);
+        this.handRTilt = reducedMotion ? 0 : damp(this.handRTilt || 0, tgtTiltR, dt, pressR ? 0.036 : 0.065);
+
+        // 掌稳指动 + 精准触键逆解：常用基准键尽量只动手指不晃腕，边角/多键/跨区键自动让手腕平滑滑到最小可达包络，确保每根按下手指 100% 实打实按到键帽中心（零隔空打字）
+        const toHandParam = (side, pt) => {
+          const m = !reducedMotion ? this._handMap?.[side] : null;
+          if (!m || !pt) return pt;
+          return { x: (pt.x - m.bx) / m.sx, y: (pt.y - m.by) / m.sy };
+        };
+        const handParamToWorld = (side, pt) => {
+          const m = !reducedMotion ? this._handMap?.[side] : null;
+          if (!m || !pt) return pt;
+          return { x: m.sx * pt.x + m.bx, y: m.sy * pt.y + m.by };
+        };
+        const dScaleArt = Number(this.config?.deskScale) || Number(this.config?.scale) || 1;
+        const hsArt = clamp((dScaleArt / 1.38) * 0.90, 0.72, 1.05);
+        // 严格刚性解剖骨长参数（与绘制端 100% 共用：手指绝不橡皮拉长成面条，由手腕把固定骨长的手指自然送到键帽正上方）
+        const ART_MCP_U = { thumb: -0.44, index: -0.34, middle: -0.11, ring: 0.13, pinky: 0.35 };
+        const ART_MCP_V = { thumb: 0.34, index: 0.94, middle: 1.00, ring: 0.96, pinky: 0.86 };
+        const ART_BONE_LEN = { thumb: 7.4, index: 10.6, middle: 11.4, ring: 10.2, pinky: 8.6 };
+        const solveContactWrist = (side, anchorParam, items, isGame) => {
+          const m = !reducedMotion ? this._handMap?.[side] : null;
+          if (!m || !anchorParam || !items.length) return null;
+          const sideSign = side === 'right' ? 1 : -1;
+          const homeW = handParamToWorld(side, anchorParam);
+          const palmW = 18.4 * hsArt;
+          const palmH = 8.0 * hsArt;
+          const comfortLat = 2.4 * hsArt;
+          let minX = -1e9, maxX = 1e9, minY = -1e9, maxY = 1e9;
+          let sumCx = 0, sumCy = 0, cnt = 0;
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            if (!it) continue;
+            const f = isGame ? gameFingerOf(it) : touchTypeFinger(it, side);
+            const pt = artKeyTargetPoint(it.row, it.col, side, mapKb);
+            const wPt = applyInvLean ? invLean(pt) : pt;
+            const kOffX = (ART_MCP_U[f] || 0) * sideSign * palmW;
+            const kOffY = (ART_MCP_V[f] || 0.94) * palmH;
+            const boneY = (ART_BONE_LEN[f] || 10.4) * hsArt;
+            const thumbBiasX = f === 'thumb' ? (-4.5 * sideSign * hsArt) : 0;
+            const cx = wPt.x - kOffX - thumbBiasX;
+            const cy = wPt.y - kOffY - boneY * 0.88;
+            sumCx += cx; sumCy += cy; cnt++;
+            minX = Math.max(minX, cx - comfortLat);
+            maxX = Math.min(maxX, cx + comfortLat);
+            minY = Math.max(minY, wPt.y - kOffY - boneY * 1.02);
+            maxY = Math.min(maxY, wPt.y - kOffY - (f === 'thumb' ? 1.5 * hsArt : boneY * 0.62));
+          }
+          if (!cnt) return null;
+          const wx = minX <= maxX ? clamp(homeW.x, minX, maxX) : (sumCx / cnt);
+          const wy = minY <= maxY ? clamp(homeW.y, minY, maxY) : (sumCy / cnt);
+          return toHandParam(side, { x: wx, y: wy });
+        };
+        const stabilizePalm = (rawPt, anchorPt, isGame, allowCross = false) => {
+          if (reducedMotion || !anchorPt) return rawPt;
+          const steadyFing = kbScale <= 0.96;
+          const followX = allowCross ? 0.85 : (isGame ? 0.34 : (steadyFing ? 0.50 : 0.78));
+          const followY = steadyFing ? 0.14 : (isGame ? 0.34 : 0.75);
+          const maxDx = allowCross ? 44.0 : (isGame ? 11.0 : (steadyFing ? 16.0 : 18.0));
+          const maxDy = steadyFing ? 1.6 : (isGame ? 5.0 : 5.6);
+          const minDy = steadyFing ? -1.2 : -3.5;
+          const baseY = anchorPt.y;
+          const dx = clamp((rawPt.x - anchorPt.x) * followX, -maxDx, maxDx);
+          const dy = clamp((rawPt.y - baseY) * followY, minDy, maxDy);
+          return { x: anchorPt.x + dx, y: baseY + dy };
+        };
         if (armL) {
           const atRestL = !covering && !activeKeyL && !activeMouseL;
           let localL = tgtL;
@@ -7067,7 +7380,27 @@
               localL = { x: lerp(restL.x, anc.x, anchorRest), y: lerp(restL.y, anc.y, anchorRest) };
             }
           }
-          if ((activeKeyL || activeMouseL) && fingL_) localL = { x: localL.x - fingL_.off[0], y: localL.y - fingL_.off[1] };
+          if ((activeKeyL || activeMouseL) && fingL_) {
+            if (activeMouseL && !reducedMotion && this._handMap?.left && typeof desk?.mousePos === 'function') {
+              const mp = desk.mousePos();
+              const mc = mapKb(mp.x, mp.y);
+              const wTgt = applyInvLean ? invLean({ x: mc.x, y: mc.y - 10.0 * kbScale }) : { x: mc.x, y: mc.y - 10.0 * kbScale };
+              localL = toHandParam('left', wTgt);
+            } else {
+              const activeItemsL = heldLeftItems.length > 0 ? heldLeftItems : (lastLeft ? [lastLeft] : []);
+              const ancL = applyInvLean ? invLean(restL) : restL;
+              const solvedL = activeKeyL && hasRollL && restL ? solveContactWrist('left', ancL, activeItemsL, false) : null;
+              if (solvedL) {
+                localL = solvedL;
+              } else {
+                localL = { x: localL.x - fingL_.off[0], y: localL.y - fingL_.off[1] };
+                if (activeKeyL && hasRollL && restL) {
+                  const crossL = Boolean(activeMouseR && tgtL && tgtL.x > ancL.x + 28);
+                  localL = stabilizePalm(localL, ancL, false, crossL);
+                }
+              }
+            }
+          }
           if (!covering && !activeMouseL) {
             // 静止时沿用上一次的前臂形态，并回到该形态自己的静止指尖位（零转角，不在回位时闪切）
             if (!atRestL) this.armLForm = pickArmForm(armL, localL, this.armLForm);
@@ -7110,7 +7443,28 @@
               localR = { x: lerp(restR.x, anc.x, anchorRest), y: lerp(restR.y, anc.y, anchorRest) };
             }
           }
-          if ((activeKeyR || activeMouseR) && fingR_) localR = { x: localR.x - fingR_.off[0], y: localR.y - fingR_.off[1] };
+          if ((activeKeyR || activeMouseR) && fingR_) {
+            if (activeMouseR && !reducedMotion && this._handMap?.right && typeof desk?.mousePos === 'function') {
+              const mp = desk.mousePos();
+              const mc = mapKb(mp.x, mp.y);
+              const wTgt = applyInvLean ? invLean({ x: mc.x, y: mc.y - 10.0 * kbScale }) : { x: mc.x, y: mc.y - 10.0 * kbScale };
+              localR = toHandParam('right', wTgt);
+            } else {
+              const activeItemsR = heldRightItems.length > 0 ? heldRightItems : (lastRight ? [lastRight] : []);
+              const rawAncR = gameModeR ? { x: restR.x + 4.0, y: restR.y } : restR;
+              const ancR = applyInvLean ? invLean(rawAncR) : rawAncR;
+              const solvedR = activeKeyR && hasRollR && restR ? solveContactWrist('right', ancR, activeItemsR, gameModeR) : null;
+              if (solvedR) {
+                localR = solvedR;
+              } else {
+                localR = { x: localR.x - fingR_.off[0], y: localR.y - fingR_.off[1] };
+                if (activeKeyR && hasRollR && restR) {
+                  const crossR = Boolean(activeMouseL && tgtR && tgtR.x < ancR.x - 28);
+                  localR = stabilizePalm(localR, ancR, gameModeR, crossR);
+                }
+              }
+            }
+          }
           if (!covering && !activeMouseR) {
             if (!atRestR) this.armRForm = pickArmForm(armR, localR, this.armRForm);
             if (this.armRForm === 1) {
@@ -7140,6 +7494,15 @@
           if (this.slots.handRX) this._setRaw('handRX', this.ikRightPos.x);
           if (this.slots.handRY) this._setRaw('handRY', this.ikRightPos.y);
         }
+
+        // 真 10 指独立关节状态更新（供 Live2dView 关节手套渲染：每根手指独立按压、弯曲回弹并精准落在对应发光键帽/鼠标键上）
+        this._stepArticulatedHands(now, dt, {
+          desk, mapKb, kbScale, mouseOnLeft, wantMouseActive, gameModeR, covering, privActive, reducedMotion,
+          heldLeftItems, heldRightItems, activeMouseL, activeMouseR,
+          hasLeft: Boolean(armL && fingL), hasRight: Boolean(armR && fingR),
+          palmDxL: armL && this.ikLeftPos && restL ? (this.ikLeftPos.x - restL.x) : 0,
+          palmDxR: armR && this.ikRightPos && restR ? (this.ikRightPos.x - restR.x) : 0,
+        });
       } else {
         this.ikLeftPos = null;
         this.ikRightPos = null;
@@ -7153,6 +7516,10 @@
         this.deskLeanY = 0;
         this.deskLeanRad = 0;
         this.deskLeanNorm = 0;
+        if (this.artHands) {
+          this.artHands.left.active = false;
+          this.artHands.right.active = false;
+        }
       }
       // 五指姿势（0 = 旧拳头/握鼠贴图，1 = 悬停，2..6 = 单指，7..13 = 组合/双指滚奏，14..16 = 蓄势/三指波浪/回撤）
       this._setRaw('fingerL', this.fingerL || 0);
@@ -7379,11 +7746,12 @@
       const sleepTilt = hasSleepStage
         ? -0.26 * smoothstep(0.05, 1.4, outSleepStage)
         : (sleeping ? -0.26 : 0);
-      // 左右手按键带来的头身微摆：先低通平滑，双手交替快打时不再每键左右甩头
+      // 左右手按键带来的头身微摆：先低通平滑，五指模型保持沉稳不随每键左右甩头或上下点头
+      const hasFingHead = Boolean(this.config.armIk?.left?.fingers?.index || this.config.armIk?.right?.fingers?.index);
       if (!dragSeamFreeze) {
-        this.keyBounceS = reducedMotion ? 0 : damp(this.keyBounceS || 0, this.leftDown - this.rightDown, dt, 0.14);
+        this.keyBounceS = reducedMotion ? 0 : damp(this.keyBounceS || 0, this.leftDown - this.rightDown, dt, hasFingHead ? 0.20 : 0.14);
       }
-      const keyBounce = this.keyBounceS * 0.06;
+      const keyBounce = this.keyBounceS * (hasFingHead ? 0.022 : 0.06);
       const leanFollow = this.config.deskLean ? clamp(this.config.deskLean.follow != null ? Number(this.config.deskLean.follow) : 0.42, 0, 1.5) : 0;
       const ln = this.deskLeanNorm * leanFollow;
       const lnAbs = Math.abs(ln);
@@ -7434,7 +7802,8 @@
       this._setSigned('eyeX', clamp(lBaseX + ln * 0.65 + (life.eyeDart || 0) + this.actHeadEx, -1, 1));
       this._setSigned('eyeY', clamp(lBaseY + this.actHeadEy, -1, 1));
       this._setSigned('angleX', clamp(lBaseX * 0.78 + keyBounce + ln * 1.05 + privShyAx + this.actHeadAx, -1, 1));
-      let angleYNorm = clamp(lBaseY * 0.65 - (this.leftDown + this.rightDown) * 0.07 - lnAbs * 0.26 + lifeHeadY + privHeadY + swapHeadY + sleepTransHeadY + this.actHeadAy, -1, 1);
+      const keyHeadDip = hasFingHead ? 0.02 : 0.07;
+      let angleYNorm = clamp(lBaseY * 0.65 - (this.leftDown + this.rightDown) * keyHeadDip - lnAbs * 0.26 + lifeHeadY + privHeadY + swapHeadY + sleepTransHeadY + this.actHeadAy, -1, 1);
       // Group F 防黑团硬锁：sleep/flop >= -4.4°（norm >= -0.145），doze/empty/yawn >= -5.4°（norm >= -0.178）
       if (isR4) {
         if (deepSleep || (hasSleepStage && outSleepStage > 0.05)) {
@@ -7607,6 +7976,191 @@
 
       if (typeof this.model.update === 'function') this.model.update();
     }
+
+    /** 更新真 10 指独立关节运动学：10 根手指各自独立按压/抬起/跟随键帽或鼠标按键，零离散猫爪硬切。 */
+    _stepArticulatedHands(now, dt, ctx) {
+      if (!this.artHands) this.artHands = { left: createArtHandState(), right: createArtHandState() };
+      const {
+        desk, mapKb, kbScale, mouseOnLeft, wantMouseActive, gameModeR, covering, privActive, reducedMotion,
+        heldLeftItems, heldRightItems, activeMouseL, activeMouseR, hasLeft, hasRight, palmDxL, palmDxR,
+      } = ctx;
+      const mouseBusy = Boolean(wantMouseActive);
+
+      // 1) 吸收 desk.pressed 新增短促敲击事件（即使物理抬键早于渲染帧，也能保留清晰独立的单指点按与精准键槽映射）
+      const pressed = Array.isArray(desk?.pressed) ? desk.pressed : null;
+      if (pressed && pressed.length && !covering) {
+        let maxSeen = this._artLastPressedAt || 0;
+        for (let i = 0; i < pressed.length; i++) {
+          const p = pressed[i];
+          if (!p || !(p.at > (this._artLastPressedAt || 0))) continue;
+          if (p.at > maxSeen) maxSeen = p.at;
+          const loc = artKeyLocalCenter(p.row, p.col);
+          let side = loc.x < 120 ? 'left' : 'right';
+          if (mouseBusy) side = mouseOnLeft ? 'right' : 'left';
+          const useGame = side === 'right' && gameModeR;
+          const finger = useGame ? gameFingerOf(p) : touchTypeFinger(p, side);
+          const hand = this.artHands[side];
+          const fs = hand?.fingers?.[finger];
+          if (fs) {
+            const pt = artKeyTargetPoint(p.row, p.col, side, mapKb);
+            fs.tapX = pt.x;
+            fs.tapY = pt.y;
+            fs.tapR = pt.r;
+            fs.tapS = pt.s;
+            fs.tapUntil = Math.max(fs.tapUntil || 0, p.at + 135);
+            fs.key = p.key || '';
+          }
+        }
+        this._artLastPressedAt = maxSeen;
+      }
+
+      const updateSide = (side, enabled, heldItems, isMouse, isGame, palmDx) => {
+        const hand = this.artHands[side];
+        hand.active = Boolean(enabled && !privActive);
+        hand.mode = isMouse ? 'mouse' : 'kb';
+        hand.gameMode = Boolean(isGame);
+        if (!hand.active) return;
+
+        // 收集当前物理按住的每根手指（同一只手可同时按 2/3/4/5 根手指，精确绑定到目标键帽）
+        const heldMap = new Map();
+        for (let i = 0; i < heldItems.length; i++) {
+          const it = heldItems[i];
+          const f = isGame ? gameFingerOf(it) : touchTypeFinger(it, side);
+          if (!heldMap.has(f)) {
+            const pt = artKeyTargetPoint(it.row, it.col, side, mapKb);
+            heldMap.set(f, { x: pt.x, y: pt.y, r: pt.r, s: pt.s, slotKey: pt.slotKey, key: it.key || '', at: it.at || now });
+          }
+        }
+
+        // 计算该手 5 根手指的自然待命/悬停目标位（游戏态保持标准 WASD+Shift+Space 阵型，打字态保持 ASDF/JKL; 阵型）
+        const keyPt = (r, c, dx = 0, dy = 0) => {
+          const loc = artKeyLocalCenter(r, c);
+          return mapKb(loc.x + dx, loc.y + dy);
+        };
+        const restTargets = {};
+        if (isMouse && typeof desk?.mousePos === 'function') {
+          const mp = desk.mousePos();
+          const mc = mapKb(mp.x, mp.y);
+          hand.mousePt = mc;
+          const bs = side === 'left' ? -1 : 1;
+          restTargets.index = { x: mc.x - 4.4 * bs * kbScale, y: mc.y + 4.8 * kbScale };
+          restTargets.middle = { x: mc.x + 4.4 * bs * kbScale, y: mc.y + 5.2 * kbScale };
+          restTargets.thumb = { x: mc.x - 11.2 * bs * kbScale, y: mc.y - 0.5 * kbScale };
+          restTargets.ring = { x: mc.x + 9.8 * bs * kbScale, y: mc.y + 1.4 * kbScale };
+          restTargets.pinky = { x: mc.x + 11.8 * bs * kbScale, y: mc.y - 2.4 * kbScale };
+        } else {
+          hand.mousePt = null;
+          const driftX = clamp(palmDx * 0.42, -8.5, 8.5);
+          if (side === 'right') {
+            if (isGame) {
+              restTargets.thumb = keyPt(3, 4, 14, 0);
+              restTargets.index = keyPt(1, 2, 0, 0);   // D
+              restTargets.middle = keyPt(0, 1, 0, -1.5); // W
+              restTargets.ring = keyPt(1, 0, 0, 0);    // A
+              restTargets.pinky = keyPt(2, 0, 0, 0);   // Shift
+            } else {
+              restTargets.thumb = keyPt(3, 4, 12 + driftX * 0.6, 0);
+              restTargets.index = keyPt(1, 3, driftX, 0);  // F
+              restTargets.middle = keyPt(1, 2, driftX, 0); // D
+              restTargets.ring = keyPt(1, 1, driftX, 0);   // S
+              restTargets.pinky = keyPt(1, 0, driftX, 0);  // A
+            }
+          } else {
+            restTargets.thumb = keyPt(3, 4, -22 + driftX * 0.6, 0);
+            restTargets.index = keyPt(1, 5, driftX, 0);  // J
+            restTargets.middle = keyPt(1, 6, driftX, 0); // K
+            restTargets.ring = keyPt(1, 7, driftX, 0);   // L
+            restTargets.pinky = keyPt(1, 8, driftX, 0);  // ; / Enter
+          }
+        }
+
+        // 先确定各指本帧的目标按压值与目标坐标
+        const rawPress = {};
+        for (const f of ART_FINGER_ORDER) {
+          const fs = hand.fingers[f];
+          const held = heldMap.get(f) || null;
+          let targetPress = 0;
+          let tx = restTargets[f].x;
+          let ty = restTargets[f].y;
+
+          if (isMouse) {
+            fs.wasHeld = false;
+            fs.tapUntil = 0;
+            fs.targetR = -1;
+            fs.targetS = -1;
+            fs.slotKey = '';
+            if (f === 'index') targetPress = desk?.mouseLeft ? 1 : 0;
+            else if (f === 'middle') targetPress = desk?.mouseRight ? 1 : 0;
+            else targetPress = 0.14;
+            fs.key = targetPress > 0.5 ? (f === 'index' ? 'LMB' : 'RMB') : '';
+          } else if (held) {
+            if (!fs.wasHeld) { fs.wasHeld = true; fs.heldSince = held.at || now; }
+            targetPress = 1;
+            tx = held.x;
+            ty = held.y;
+            fs.targetR = held.r;
+            fs.targetS = held.s;
+            fs.slotKey = held.slotKey;
+            fs.key = held.key;
+          } else {
+            // 物理长按（>=95ms）刚松开时立刻清除该指 tapUntil，避免松手残留幽灵按压
+            if (fs.wasHeld) {
+              if (now - (fs.heldSince || now) >= 95) fs.tapUntil = 0;
+              fs.wasHeld = false;
+            }
+            if (now < (fs.tapUntil || 0)) {
+              targetPress = 1;
+              tx = fs.tapX;
+              ty = fs.tapY;
+              fs.targetR = fs.tapR;
+              fs.targetS = fs.tapS;
+              fs.slotKey = fs.tapR >= 0 && fs.tapS >= 0 ? `${fs.tapR}:${fs.tapS}` : '';
+            } else {
+              fs.key = '';
+              if (fs.press < 0.08) {
+                fs.targetR = -1;
+                fs.targetS = -1;
+                fs.slotKey = '';
+              }
+            }
+          }
+          rawPress[f] = targetPress;
+
+          if (reducedMotion || !fs.hasTip) {
+            fs.press = targetPress;
+            fs.tipX = tx;
+            fs.tipY = ty;
+            fs.hasTip = true;
+          } else {
+            const tauP = targetPress > fs.press ? 0.014 : 0.052;
+            const tauT = targetPress > 0.5 ? 0.015 : 0.064;
+            fs.press = damp(fs.press, targetPress, dt, tauP);
+            fs.tipX = damp(fs.tipX, tx, dt, tauT);
+            fs.tipY = damp(fs.tipY, ty, dt, tauT);
+          }
+        }
+
+        // 真实肌腱微联动：按下一指时相邻非按压手指有极轻微的跟随感，绝不僵硬张爪
+        const neigh = {
+          thumb: ['index'],
+          index: ['middle'],
+          middle: ['index', 'ring'],
+          ring: ['middle', 'pinky'],
+          pinky: ['ring'],
+        };
+        for (const f of ART_FINGER_ORDER) {
+          const fs = hand.fingers[f];
+          let sym = 0;
+          if (rawPress[f] < 0.5) {
+            for (const nb of neigh[f]) sym = Math.max(sym, (hand.fingers[nb]?.press || 0) * 0.14);
+          }
+          fs.sympathy = reducedMotion ? sym : damp(fs.sympathy || 0, sym, dt, 0.06);
+        }
+      };
+
+      updateSide('left', hasLeft, heldLeftItems, activeMouseL, false, palmDxL);
+      updateSide('right', hasRight, heldRightItems, activeMouseR, gameModeR, palmDxR);
+    }
   }
 
   /* ---------- WebGL 渲染器 ---------- */
@@ -7769,6 +8323,12 @@
       this.moc = null;
       this.model = null;
       this.ctrl = null;
+      this._fingerStickerMask = null;
+      this._leftFingerStickers = null;
+      this._rightFingerStickers = null;
+      this._leftHoverIdx = -1;
+      this._rightHoverIdx = -1;
+      this._articulatedHandsReady = false;
       this.order = [];
       this.packId = '';
       this.config = null;
@@ -8189,6 +8749,12 @@
         this.moc = null;
       }
       this.ctrl = null;
+      this._fingerStickerMask = null;
+      this._leftFingerStickers = null;
+      this._rightFingerStickers = null;
+      this._leftHoverIdx = -1;
+      this._rightHoverIdx = -1;
+      this._articulatedHandsReady = false;
     }
 
     unload() {
@@ -8304,6 +8870,7 @@
       this.lastBundle = bundle;
       this.config = bundle.config || this.config;
       this.ctrl = new Live2dController(model, bundle);
+      this._detectFingerStickers();
 
       // 上传预乘 Alpha 贴图（2 的幂次自动生成 mipmap，非 2 的幂次用 LINEAR + CLAMP_TO_EDGE）
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
@@ -9386,6 +9953,8 @@
           this._clipPending = null;
           this._poseAnchor = wantSleep ? '18' : '01';
         }
+        // 同步最新 deskScale / deskOffsetX / deskOffsetY 的腕口投影标定，确保任意机位缩放下鼠标与键位精准对齐
+        if (this._articulatedHandsReady) this._ensureHandProjectionCalib();
         // 从桌前近景切入动作/工作片段时，先让 Live2D 以中立待机把机位拉回全身，并预对齐呼吸基准
         this.ctrl.step(now, effWantClip
           ? { ...opts, action: '', state: 'idle', look: null, clipAlignBreath: breathAnchor, clipHoldEyeOpen: true }
@@ -9682,6 +10251,587 @@
       return { x: this.ctrl._hangGripX() / LW, y: this.ctrl._hangTop() / LH };
     }
 
+    /** 启动时探测模型内由 ParamFingerL/R 控制的离散静态爪贴片，以便桌前模式无缝升级为真 10 指连续关节手套渲染。 */
+    _detectFingerStickers() {
+      this._fingerStickerMask = null;
+      this._leftFingerStickers = null;
+      this._rightFingerStickers = null;
+      this._leftHoverIdx = -1;
+      this._rightHoverIdx = -1;
+      this._articulatedHandsReady = false;
+      const ctrl = this.ctrl;
+      const m = this.model;
+      if (!ctrl || !m || !ctrl.frontMask || (!ctrl.slots.fingerL && !ctrl.slots.fingerR)) return;
+      const d = m.drawables;
+      const p = m.parameters;
+      if (!d || !p || typeof m.update !== 'function') return;
+      const saved = Float32Array.from(p.values);
+      const mask = ctrl.frontMask;
+      try {
+        ctrl._setRaw('deskMode', 1);
+        ctrl._setRaw('deskBlend', 1);
+        ctrl._setRaw('privacy', 0);
+        ctrl._setRaw('mouseActive', 0);
+        ctrl._setRaw('fingerL', 0);
+        ctrl._setRaw('fingerR', 0);
+        m.update();
+        const baseOp = Float32Array.from(d.opacities);
+        const leftSet = new Set();
+        const rightSet = new Set();
+        let leftHover = -1;
+        let rightHover = -1;
+        for (let code = 1; code <= 16; code++) {
+          if (ctrl.slots.fingerL) {
+            ctrl._setRaw('fingerL', code);
+            ctrl._setRaw('fingerR', 0);
+            m.update();
+            for (let i = 0; i < d.count; i++) {
+              if (mask[i] && baseOp[i] <= 0.01 && d.opacities[i] > 0.5) {
+                leftSet.add(i);
+                if (code === 1 && leftHover < 0) leftHover = i;
+              }
+            }
+          }
+          if (ctrl.slots.fingerR) {
+            ctrl._setRaw('fingerL', 0);
+            ctrl._setRaw('fingerR', code);
+            m.update();
+            for (let i = 0; i < d.count; i++) {
+              if (mask[i] && baseOp[i] <= 0.01 && d.opacities[i] > 0.5) {
+                rightSet.add(i);
+                if (code === 1 && rightHover < 0) rightHover = i;
+              }
+            }
+          }
+        }
+        if (leftSet.size >= 4 && rightSet.size >= 4 && leftHover >= 0 && rightHover >= 0) {
+          const sm = new Uint8Array(d.count);
+          for (const i of leftSet) sm[i] = 1;
+          for (const i of rightSet) sm[i] = 1;
+          this._fingerStickerMask = sm;
+          this._leftFingerStickers = Array.from(leftSet);
+          this._rightFingerStickers = Array.from(rightSet);
+          this._leftHoverIdx = leftHover;
+          this._rightHoverIdx = rightHover;
+          this._articulatedHandsReady = true;
+          this._handCalibKey = '';
+        }
+      } catch {
+        this._articulatedHandsReady = false;
+      } finally {
+        p.values.set(saved);
+        try { m.update(); } catch { /* ignore */ }
+      }
+      if (this._articulatedHandsReady) this._ensureHandProjectionCalib();
+    }
+
+    /** 标定模型 ParamHandLX/LY/RX/RY 到 288×224 屏幕腕口坐标的线性映射（随 deskScale / deskOffsetX / deskOffsetY 自动更新）。 */
+    _ensureHandProjectionCalib() {
+      const ctrl = this.ctrl;
+      const m = this.model;
+      if (!this._articulatedHandsReady || !ctrl || !m || typeof m.update !== 'function') return;
+      const key = `${this.config?.deskScale}|${this.config?.deskOffsetX}|${this.config?.deskOffsetY}`;
+      if (this._handCalibKey === key && ctrl._handMap) return;
+      const p = m.parameters;
+      if (!p) return;
+      const savedVals = Float32Array.from(p.values);
+      const savedBlend = ctrl.deskBlend;
+      const savedLx = ctrl.deskLeanX, savedLy = ctrl.deskLeanY, savedLr = ctrl.deskLeanRad;
+      try {
+        ctrl.deskBlend = 1;
+        ctrl.deskLeanX = 0; ctrl.deskLeanY = 0; ctrl.deskLeanRad = 0;
+        ctrl._setRaw('deskMode', 1);
+        ctrl._setRaw('deskBlend', 1);
+        ctrl._setRaw('privacy', 0);
+        ctrl._setRaw('mouseActive', 0);
+        ctrl._setRaw('fingerL', 1);
+        ctrl._setRaw('fingerR', 1);
+        const tf = this._renderTransform();
+        const probe = (side, xSlot, ySlot, p0x, p0y, dPx, dPy) => {
+          if (!ctrl.slots[xSlot] || !ctrl.slots[ySlot]) return null;
+          ctrl._setRaw(xSlot, p0x); ctrl._setRaw(ySlot, p0y); m.update();
+          const w0 = this._sampleWristAnchor(side, tf);
+          ctrl._setRaw(xSlot, p0x + dPx); ctrl._setRaw(ySlot, p0y); m.update();
+          const wX = this._sampleWristAnchor(side, tf);
+          ctrl._setRaw(xSlot, p0x); ctrl._setRaw(ySlot, p0y + dPy); m.update();
+          const wY = this._sampleWristAnchor(side, tf);
+          if (!w0 || !wX || !wY) return null;
+          const sx = (wX.wx - w0.wx) / dPx;
+          const sy = (wY.wy - w0.wy) / dPy;
+          if (Math.abs(sx) < 0.25 || Math.abs(sy) < 0.25) return null;
+          return { sx, bx: w0.wx - sx * p0x, sy, by: w0.wy - sy * p0y };
+        };
+        const left = probe('left', 'handLX', 'handLY', 100, 190, 30, 16);
+        const right = probe('right', 'handRX', 'handRY', 190, 190, -30, 16);
+        if (left || right) {
+          ctrl._handMap = { left, right };
+          this._handCalibKey = key;
+        }
+      } catch { /* ignore */ } finally {
+        p.values.set(savedVals);
+        ctrl.deskBlend = savedBlend;
+        ctrl.deskLeanX = savedLx; ctrl.deskLeanY = savedLy; ctrl.deskLeanRad = savedLr;
+        try { m.update(); } catch { /* ignore */ }
+      }
+    }
+
+    /** 当前是否处于真 10 指关节手套渲染态（隐藏模型原 16 张静态爪贴片，保留蓝黑袖口并由 2D 连续关节渲染接管双手）。 */
+    hasArticulatedHands() {
+      return Boolean(
+        this.ready
+        && this._articulatedHandsReady
+        && this.ctrl
+        && !this.ctrl.privActive
+        && (this.ctrl.deskBlend || 0) > 0.02
+      );
+    }
+
+    /** 计算与 WebGL 顶点着色器严格一致的舞台投影、倾身与缩放参数，供渲染通道与腕口精确采样共享。 */
+    _renderTransform() {
+      const bounds = this._modelBounds();
+      const mat = this._projection(bounds);
+      const dbL = clamp(Number(this.ctrl?.deskBlend ?? 0), 0, 1);
+      const offL = 1 - dbL;
+      const hasActTf = offL > 0.001 && (
+        Math.abs(this.ctrl?.actTx || 0) > 1e-4 || Math.abs(this.ctrl?.actTy || 0) > 1e-4 ||
+        Math.abs(this.ctrl?.actRad || 0) > 1e-5 || Math.abs((this.ctrl?.actSx ?? 1) - 1) > 1e-4 ||
+        Math.abs((this.ctrl?.actSy ?? 1) - 1) > 1e-4
+      );
+      let lX = (Number(this.ctrl?.deskLeanX) || 0) * dbL;
+      let lY = (Number(this.ctrl?.deskLeanY) || 0) * dbL;
+      let lR = (Number(this.ctrl?.deskLeanRad) || 0) * dbL;
+      let sX = 1, sY = 1;
+      const privP = Number(this.ctrl?.privPulse) || 0;
+      if (dbL > 0.01 && Math.abs(privP) > 1e-4) {
+        const pIn = Math.max(0, privP);
+        const pOut = Math.max(0, -privP);
+        lY += (2.2 * pIn - 1.2 * pOut) * dbL;
+        sX = lerp(1, 1 + 0.02 * pIn - 0.012 * pOut, dbL);
+        sY = lerp(1, 1 - 0.024 * pIn + 0.015 * pOut, dbL);
+      }
+      let leanPivotX = LW * 0.5;
+      let leanPivotY = Number.isFinite(Number(this.ctrl?.deskLeanPivotY)) ? Number(this.ctrl.deskLeanPivotY) : 236;
+      const groundVec = (Math.abs(lX) > 1e-4 || Math.abs(lY) > 1e-4 || Math.abs(lR) > 1e-5)
+        ? [lX, lY, Math.cos(lR), Math.sin(lR)]
+        : [0, 0, 1, 0];
+      const groundPivotY = leanPivotY;
+      if (hasActTf) {
+        lX += (Number(this.ctrl.actTx) || 0) * offL;
+        lY += (Number(this.ctrl.actTy) || 0) * offL;
+        lR += (Number(this.ctrl.actRad) || 0) * offL;
+        sX = lerp(1, Number(this.ctrl.actSx) || 1, offL);
+        sY = lerp(1, Number(this.ctrl.actSy) || 1, offL);
+        if (dbL < 0.5) {
+          if (Number.isFinite(Number(this.ctrl.actPivotX))) leanPivotX = Number(this.ctrl.actPivotX);
+          if (Number.isFinite(Number(this.ctrl.actPivotY))) leanPivotY = Number(this.ctrl.actPivotY);
+        }
+      }
+      const leanVec = (Math.abs(lX) > 1e-4 || Math.abs(lY) > 1e-4 || Math.abs(lR) > 1e-5)
+        ? [lX, lY, Math.cos(lR), Math.sin(lR)]
+        : [0, 0, 1, 0];
+      const scaleVec = [sX, sY];
+      return { bounds, mat, dbL, leanVec, scaleVec, leanPivotX, leanPivotY, groundVec, groundPivotY };
+    }
+
+    /** 采样指定手在当前帧的实时袖口中心与可见度（精确投影 Live2D 网格顶点，像素级咬合袖口无接缝）。 */
+    _sampleWristAnchor(side, tf) {
+      const hoverIdx = side === 'left' ? this._leftHoverIdx : this._rightHoverIdx;
+      const stickers = side === 'left' ? this._leftFingerStickers : this._rightFingerStickers;
+      const d = this.model?.drawables;
+      if (!d || hoverIdx < 0 || !stickers?.length) return null;
+      let maxOp = 0;
+      for (let k = 0; k < stickers.length; k++) {
+        const op = d.opacities[stickers[k]] || 0;
+        if (op > maxOp) maxOp = op;
+      }
+      if (maxOp <= 0.02) return null;
+      const vp = d.vertexPositions[hoverIdx];
+      if (!vp || vp.length < 4) return null;
+      const { mat, leanVec, scaleVec, leanPivotX, leanPivotY } = tf;
+      let minY = 1e9, maxY = -1e9;
+      const pts = new Float32Array(vp.length);
+      for (let j = 0; j < vp.length; j += 2) {
+        const nx = vp[j] * mat[0] + mat[2];
+        const ny = vp[j + 1] * mat[1] + mat[3];
+        const sx = (nx + 1) * 144;
+        const sy = (1 - ny) * 112;
+        const dx = (sx - leanPivotX) * scaleVec[0];
+        const dy = (sy - leanPivotY) * scaleVec[1];
+        const wx = leanPivotX + leanVec[0] + dx * leanVec[2] - dy * leanVec[3];
+        const wy = leanPivotY + leanVec[1] + dx * leanVec[3] + dy * leanVec[2];
+        pts[j] = wx;
+        pts[j + 1] = wy;
+        if (wy < minY) minY = wy;
+        if (wy > maxY) maxY = wy;
+      }
+      const spanY = Math.max(4, maxY - minY);
+      const topCut = minY + spanY * 0.28;
+      let sumX = 0, cnt = 0, tx0 = 1e9, tx1 = -1e9;
+      for (let j = 0; j < pts.length; j += 2) {
+        if (pts[j + 1] <= topCut) {
+          sumX += pts[j];
+          cnt++;
+          if (pts[j] < tx0) tx0 = pts[j];
+          if (pts[j] > tx1) tx1 = pts[j];
+        }
+      }
+      const wristX = cnt > 0 ? sumX / cnt : (pts[0] || 0);
+      const wristY = minY + spanY * 0.28;
+      const cuffW = cnt > 1 ? clamp(tx1 - tx0, 12, 26) : 17;
+      return { wx: wristX, wy: wristY, cuffW, alpha: clamp(maxOp, 0, 1) };
+    }
+
+    /**
+     * 计算当帧双手 10 指的精确几何布局（供“真触键才亮”检测与渐变锥形动漫手套绘制复用，零重复计算、100% 像素一致）。
+     */
+    _computeArtHandLayout(opts = {}) {
+      if (!this.hasArticulatedHands()) return null;
+      const ctrl = this.ctrl;
+      const art = ctrl?.artHands;
+      if (!art) return null;
+      const tf = this._renderTransform();
+      const now = Number(opts.now) || Date.now();
+      const reducedMotion = Boolean(opts.reducedMotion);
+      const petDesk = opts.petDesk || null;
+      const kbScale = typeof petDesk?.scale === 'number' && Number.isFinite(petDesk.scale)
+        ? clamp(petDesk.scale, 0.5, 1.25)
+        : 1;
+      const dScale = Number(this.config?.deskScale) || Number(this.config?.scale) || 1;
+      const hs = clamp((dScale / 1.38) * 0.90, 0.72, 1.05);
+
+      const buildSide = (side) => {
+        const hand = art[side];
+        if (!hand?.active) return null;
+        const anc = this._sampleWristAnchor(side, tf);
+        if (!anc) return null;
+
+        const sideSign = side === 'right' ? 1 : -1;
+        const isMouse = hand.mode === 'mouse';
+        const tiltDeg = side === 'left' ? (ctrl.handLTilt || 0) : (ctrl.handRTilt || 0);
+        const tiltRad = degToRad(clamp(tiltDeg, -10, 10) * 0.30);
+        const cosT = Math.cos(tiltRad), sinT = Math.sin(tiltRad);
+        const rot = (dx, dy) => ({ x: dx * cosT - dy * sinT, y: dx * sinT + dy * cosT });
+
+        const wx = anc.wx;
+        const wy = anc.wy;
+        const palmW = (isMouse ? 18.8 : 18.4) * hs;
+        const palmH = (isMouse ? 8.6 : 8.0) * hs;
+        const wristHalfW = clamp(anc.cuffW * 0.48, 7.2 * hs, 10.2 * hs);
+        const palmCx = isMouse && hand.mousePt ? lerp(wx, hand.mousePt.x, 0.35) : wx;
+        const palmBaseY = wy;
+        const palmCy = palmBaseY + palmH * 0.52;
+
+        const mcpSpec = {
+          thumb:  { u: -0.44 * sideSign, v: 0.34 },
+          index:  { u: -0.34 * sideSign, v: 0.94 },
+          middle: { u: -0.11 * sideSign, v: 1.00 },
+          ring:   { u:  0.13 * sideSign, v: 0.96 },
+          pinky:  { u:  0.35 * sideSign, v: 0.86 },
+        };
+        const mcp = {};
+        for (const f of ART_FINGER_ORDER) {
+          const r = rot(mcpSpec[f].u * palmW, mcpSpec[f].v * palmH);
+          mcp[f] = { x: palmCx + r.x, y: palmBaseY + r.y };
+        }
+
+        // 严格刚性解剖骨长比例（maxR <= 1.32 × restLen，绝不橡皮拉长成面条/蜘蛛腿！侧偏限在真实手指自然外展角 <= 20°）
+        const fSpec = {
+          thumb:  { bw: 4.7 * hs, tw: 3.8 * hs, maxR: 8.8 * hs,  minR: 4.8 * hs, maxLat: 6.2 * hs, arch: 1.4 * hs, restLen: 6.8 * hs, restDx: -2.8, phase: 0.4 },
+          index:  { bw: 4.6 * hs, tw: 3.7 * hs, maxR: 11.4 * hs, minR: 6.4 * hs, maxLat: 4.4 * hs, arch: 2.0 * hs, restLen: 8.6 * hs, restDx: -0.5, phase: 1.2 },
+          middle: { bw: 4.8 * hs, tw: 3.85 * hs, maxR: 12.2 * hs, minR: 6.8 * hs, maxLat: 3.8 * hs, arch: 2.2 * hs, restLen: 9.2 * hs, restDx:  0.0, phase: 2.1 },
+          ring:   { bw: 4.5 * hs, tw: 3.6 * hs, maxR: 11.0 * hs, minR: 6.2 * hs, maxLat: 4.0 * hs, arch: 1.9 * hs, restLen: 8.3 * hs, restDx:  0.35, phase: 3.0 },
+          pinky:  { bw: 4.0 * hs, tw: 3.25 * hs, maxR: 9.4 * hs,  minR: 5.4 * hs, maxLat: 4.6 * hs, arch: 1.6 * hs, restLen: 7.2 * hs, restDx:  0.75, phase: 3.9 },
+        };
+
+        const joints = {};
+        for (const f of ART_FINGER_ORDER) {
+          const fs = hand.fingers[f];
+          const sp = fSpec[f];
+          const k = mcp[f];
+          const rawP = clamp(fs?.press || 0, 0, 1);
+          const sym = clamp(fs?.sympathy || 0, 0, 0.22);
+          const effP = clamp(rawP + sym * (1 - rawP), 0, 1);
+          const idleBob = reducedMotion ? 0 : Math.sin(now * 0.0026 + sp.phase) * 0.22 * (1 - effP);
+
+          let tx = fs?.hasTip ? fs.tipX : (k.x + sp.restDx * sideSign * hs);
+          let ty = fs?.hasTip ? fs.tipY : (k.y + sp.restLen);
+
+          if (!isMouse) {
+            const natRestX = k.x + sp.restDx * sideSign * hs;
+            const softHintX = clamp((tx - natRestX) * 0.14, -1.2 * hs, 1.2 * hs);
+            const restX = natRestX + softHintX;
+            const restY = k.y + sp.restLen + idleBob;
+            const reachU = smoothstep(0.04, 0.52, rawP);
+            tx = lerp(restX, tx, reachU);
+            ty = lerp(restY, ty, reachU);
+          } else {
+            const mc = hand.mousePt;
+            const mRx = 16.5 * kbScale;
+            const mRy = 19.5 * kbScale;
+            if (f === 'index' || f === 'middle') {
+              const clickDrop = effP * 1.8 * hs;
+              const btnX = mc ? (mc.x + (f === 'index' ? -4.2 : 4.2) * sideSign * kbScale) : tx;
+              tx = lerp(k.x, btnX, 0.62);
+              ty = mc
+                ? Math.max(k.y + sp.restLen * 0.80, mc.y + mRy * 0.22 + clickDrop)
+                : (k.y + sp.restLen * 0.94 + clickDrop + idleBob * 0.25);
+            } else if (f === 'thumb') {
+              tx = mc ? lerp(k.x, mc.x - mRx * 0.78 * sideSign, 0.66) : (k.x - 2.6 * sideSign * hs);
+              ty = mc ? Math.max(k.y + sp.restLen * 0.65, mc.y + mRy * 0.05) : (k.y + sp.restLen * 0.80);
+            } else if (f === 'ring') {
+              tx = mc ? lerp(k.x, mc.x + mRx * 0.68 * sideSign, 0.64) : (k.x + 0.5 * sideSign * hs);
+              ty = mc ? Math.max(k.y + sp.restLen * 0.66, mc.y + mRy * 0.10) : (k.y + sp.restLen * 0.82);
+            } else {
+              tx = mc ? lerp(k.x, mc.x + mRx * 0.80 * sideSign, 0.66) : (k.x + 0.9 * sideSign * hs);
+              ty = mc ? Math.max(k.y + sp.restLen * 0.56, mc.y - mRy * 0.02) : (k.y + sp.restLen * 0.72);
+            }
+            ty += idleBob * 0.2;
+          }
+
+          const pressing = !isMouse && rawP > 0.12;
+          const limLat = pressing ? sp.maxLat : (sp.maxLat * 0.55);
+          let vx = clamp(tx - k.x, -limLat, limLat);
+          let vy = ty - k.y;
+          const minVy = pressing ? (f === 'thumb' ? 0.5 * hs : 3.2 * hs) : (f === 'thumb' ? 2.0 * hs : sp.minR * 0.72);
+          if (!isMouse && vy < minVy) vy = minVy;
+          const dist = Math.hypot(vx, vy) || 1;
+          const maxLen = isMouse ? (sp.restLen * 1.18) : sp.maxR;
+          const minLen = pressing ? (sp.minR * 0.85) : sp.minR;
+          const clampedDist = clamp(dist, minLen, maxLen);
+          const ux = vx / dist;
+          const uy = vy / dist;
+          const fx = k.x + ux * clampedDist;
+          const fy = k.y + uy * clampedDist;
+
+          const midT = f === 'thumb' ? 0.45 : lerp(0.46, 0.52, rawP);
+          const archLift = sp.arch * (isMouse ? 0.72 : lerp(1.05, 0.42, rawP));
+          const pipX = lerp(k.x, fx, midT) + (f === 'thumb' ? -1.3 * sideSign * hs : 0);
+          const pipY = lerp(k.y, fy, midT) - archLift;
+          joints[f] = {
+            kx: k.x, ky: k.y, pipX, pipY, tipX: fx, tipY: fy,
+            bw: sp.bw, tw: sp.tw, press: effP, rawPress: rawP,
+            targetR: fs?.targetR ?? -1, targetS: fs?.targetS ?? -1, slotKey: fs?.slotKey || '',
+          };
+        }
+
+        return {
+          side, sideSign, isMouse, anc, wx, wy, palmW, palmH, wristHalfW,
+          palmCx, palmBaseY, palmCy, tiltRad, mcp, joints,
+        };
+      };
+
+      const layout = { hs, kbScale, now, left: buildSide('left'), right: buildSide('right') };
+      this._artFrameCache = layout;
+      return layout;
+    }
+
+    /**
+     * 物理触键判定（真正“手指按到键帽才亮”，彻底杜绝隔空打字）：
+     * 仅当某根手指真实绘制指尖 (tipX, tipY) 已触及对应键帽外框且按压深度达标时，才点亮该键帽或鼠标按键。
+     */
+    resolveKeyContacts(petDesk, desk, opts = {}) {
+      if (!this.hasArticulatedHands()) return null;
+      const layout = this._computeArtHandLayout({ ...opts, petDesk, desk });
+      if (!layout) return null;
+      const kbOffX = typeof petDesk?.offsetX === 'number' && Number.isFinite(petDesk.offsetX) ? clamp(petDesk.offsetX, -64, 64) : 0;
+      const kbOffY = typeof petDesk?.offsetY === 'number' && Number.isFinite(petDesk.offsetY) ? clamp(petDesk.offsetY, -96, 24) : 0;
+      const kbScale = layout.kbScale;
+      const mapKb = (x, y) => (kbOffX !== 0 || kbOffY !== 0 || kbScale !== 1)
+        ? { x: LW * 0.5 + kbOffX + (x - LW * 0.5) * kbScale, y: 194 + kbOffY + (y - 194) * kbScale }
+        : { x, y };
+
+      const keys = new Map();
+      const pad = 2.8 * layout.hs;
+      let mouseLeft = 0;
+      let mouseRight = 0;
+      let hasMouseHand = false;
+
+      for (const side of ['left', 'right']) {
+        const h = layout[side];
+        if (!h) continue;
+        if (h.isMouse) {
+          hasMouseHand = true;
+          const idxP = h.joints.index?.rawPress || 0;
+          const midP = h.joints.middle?.rawPress || 0;
+          if (idxP >= 0.30) mouseLeft = Math.max(mouseLeft, smoothstep(0.28, 0.65, idxP));
+          if (midP >= 0.30) mouseRight = Math.max(mouseRight, smoothstep(0.28, 0.65, midP));
+          continue;
+        }
+        for (const f of ART_FINGER_ORDER) {
+          const j = h.joints[f];
+          if (!j || j.rawPress < 0.30 || j.targetR < 0 || j.targetS < 0 || !j.slotKey) continue;
+          const box = artKeyWorldBox(j.targetR, j.targetS, mapKb);
+          const touched = j.tipX >= box.x0 - pad && j.tipX <= box.x1 + pad
+            && j.tipY >= box.y0 - pad && j.tipY <= box.y1 + pad;
+          if (touched) {
+            const strength = smoothstep(0.28, 0.62, j.rawPress);
+            keys.set(j.slotKey, Math.max(keys.get(j.slotKey) || 0, strength));
+          }
+        }
+      }
+      return { keys, hasMouseHand, mouseLeft, mouseRight };
+    }
+
+    /**
+     * 绘制纤巧修长锥形真 10 指动漫战术手套（位于键鼠之上、Live2D 袖口之下）：
+     * - 完整保留角色原本蓝黑袖口，手腕自然藏入袖口零接缝；
+     * - 每根手指采用二次贝塞尔渐变锥形多边形（从指根自然收尖至指腹），带清透冷灰微高光与薄墨线，告别笨重黑香肠管感；
+     * - 与 resolveKeyContacts 共享同帧精确指尖坐标，按到哪颗键哪颗键才亮，零隔空打字。
+     */
+    paintArticulatedHands(ctx, opts = {}) {
+      if (!this.hasArticulatedHands() || !ctx) return false;
+      const now = Number(opts.now) || Date.now();
+      const layout = (this._artFrameCache && this._artFrameCache.now === now)
+        ? this._artFrameCache
+        : this._computeArtHandLayout(opts);
+      if (!layout) return false;
+      const hs = layout.hs;
+
+      // 沿二次贝塞尔曲线构建平滑收尖的动漫锥形手指路径（指根饱满、指腹自然收窄圆润）
+      const buildTaperedFingerPath = (j, inflate = 0) => {
+        const steps = 6;
+        const leftPts = [];
+        const rightPts = [];
+        const rBase = j.bw * 0.50 + inflate;
+        const rTip = j.tw * 0.46 + inflate;
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const mt = 1 - t;
+          const px = mt * mt * j.kx + 2 * mt * t * j.pipX + t * t * j.tipX;
+          const py = mt * mt * j.ky + 2 * mt * t * j.pipY + t * t * j.tipY;
+          const dtx = 2 * mt * (j.pipX - j.kx) + 2 * t * (j.tipX - j.pipX);
+          const dty = 2 * mt * (j.pipY - j.ky) + 2 * t * (j.tipY - j.pipY);
+          const dlen = Math.hypot(dtx, dty) || 1;
+          const nx = -dty / dlen;
+          const ny = dtx / dlen;
+          // 平滑收尖：前段略饱满，远端优雅收细至圆润指尖
+          const w = lerp(rBase, rTip, t * t * 0.35 + t * 0.65);
+          leftPts.push({ x: px + nx * w, y: py + ny * w });
+          rightPts.push({ x: px - nx * w, y: py - ny * w });
+        }
+        const tx = j.tipX - j.pipX;
+        const ty = j.tipY - j.pipY;
+        const tipAng = Math.atan2(ty, tx);
+        ctx.beginPath();
+        ctx.moveTo(leftPts[0].x, leftPts[0].y);
+        for (let i = 1; i <= steps; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+        ctx.arc(j.tipX, j.tipY, rTip, tipAng + Math.PI * 0.5, tipAng - Math.PI * 0.5, true);
+        for (let i = steps; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+        ctx.closePath();
+      };
+
+      const drawFingerShaded = (j) => {
+        const ink = Math.max(0.95, 1.12 * hs);
+        // 1) 真实触键接触阴影（指尖压上键帽时在指腹正下方投下清晰压影）
+        if (j.press > 0.15) {
+          ctx.save();
+          ctx.fillStyle = `rgba(6, 10, 22, ${(0.38 * j.press).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.ellipse(j.tipX, j.tipY + 0.9 * hs, j.tw * 0.68, j.tw * 0.38, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        // 2) 纤巧渐变填充主体（冷调炭黑，与深黑袖口保持清晰明度层次，按下指略提亮便于辨认）
+        const fg = ctx.createLinearGradient(j.kx, j.ky, j.tipX, j.tipY);
+        fg.addColorStop(0, j.press > 0.45 ? '#2d2b38' : '#262430');
+        fg.addColorStop(0.58, j.press > 0.45 ? '#272532' : '#201e29');
+        fg.addColorStop(1, j.press > 0.45 ? '#22202c' : '#191721');
+        buildTaperedFingerPath(j, 0);
+        ctx.fillStyle = fg;
+        ctx.fill();
+        // 3) 细腻薄墨线勾边（清晰分指但不臃肿）
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.lineWidth = ink;
+        ctx.strokeStyle = '#0b0c10';
+        ctx.stroke();
+        // 4) 柔和动漫指背高光带（沿指背拱脊轻扫，赋予立体质感）
+        ctx.strokeStyle = `rgba(148, 164, 202, ${(0.14 + 0.12 * j.press).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.7, j.tw * 0.28);
+        ctx.beginPath();
+        ctx.moveTo(lerp(j.kx, j.pipX, 0.32), lerp(j.ky, j.pipY, 0.32) - 0.35 * hs);
+        ctx.quadraticCurveTo(j.pipX, j.pipY - 0.45 * hs, lerp(j.pipX, j.tipX, 0.60), lerp(j.pipY, j.tipY, 0.60) - 0.2 * hs);
+        ctx.stroke();
+      };
+
+      const drawOneHand = (h) => {
+        if (!h) return;
+        const { sideSign, isMouse, anc, wx, wy, palmW, palmH, wristHalfW, palmCx, palmBaseY, palmCy, tiltRad, mcp, joints } = h;
+        ctx.save();
+        ctx.globalAlpha *= anc.alpha;
+
+        // 1) 手掌柔和环境落影
+        ctx.fillStyle = isMouse ? 'rgba(10, 14, 24, 0.14)' : 'rgba(10, 14, 24, 0.15)';
+        ctx.beginPath();
+        ctx.ellipse(palmCx, palmBaseY + palmH * 1.05, palmW * 0.56, palmH * 0.52, tiltRad * 0.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        const wristTopY = wy - 4.8 * hs;
+        const wInner = { x: wx - wristHalfW * sideSign, y: wristTopY };
+        const wOuter = { x: wx + wristHalfW * sideSign, y: wristTopY };
+        const idx = mcp.index, mid = mcp.middle, rng = mcp.ring, pnk = mcp.pinky;
+        const pnkSide = { x: pnk.x + 1.8 * sideSign * hs, y: pnk.y - 0.9 * hs };
+        const idxSide = { x: idx.x - 2.0 * sideSign * hs, y: idx.y - 1.0 * hs };
+
+        const buildPalmPath = () => {
+          ctx.beginPath();
+          ctx.moveTo(wInner.x, wInner.y);
+          ctx.lineTo(wOuter.x, wOuter.y);
+          ctx.quadraticCurveTo(lerp(wOuter.x, pnkSide.x, 0.65) + 0.9 * sideSign * hs, palmBaseY + palmH * 0.35, pnkSide.x, pnkSide.y);
+          ctx.quadraticCurveTo(pnk.x, pnk.y + 1.8 * hs, rng.x, rng.y + 1.7 * hs);
+          ctx.quadraticCurveTo(mid.x, mid.y + 2.0 * hs, idx.x, idx.y + 1.7 * hs);
+          ctx.quadraticCurveTo(idxSide.x, idxSide.y + 1.2 * hs, lerp(wInner.x, idxSide.x, 0.5) - 0.6 * sideSign * hs, palmBaseY + palmH * 0.36);
+          ctx.closePath();
+        };
+
+        // 2) 统一薄外轮廓底层（柔和整体感，不过度加粗）
+        const inkOuter = Math.max(1.0, 1.25 * hs);
+        buildPalmPath();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.lineWidth = inkOuter * 1.7;
+        ctx.strokeStyle = '#0b0c10';
+        ctx.stroke();
+        for (const f of ART_FINGER_ORDER) {
+          buildTaperedFingerPath(joints[f], inkOuter * 0.65);
+          ctx.fillStyle = '#0b0c10';
+          ctx.fill();
+        }
+
+        // 3) 内侧拇指着色
+        drawFingerShaded(joints.thumb);
+
+        // 4) 手背炭黑体积渐变填充（略带冷灰高光，与袖口分清层次）
+        const grad = ctx.createLinearGradient(palmCx, wristTopY, palmCx, palmBaseY + palmH * 1.15);
+        grad.addColorStop(0, '#1c1b24');
+        grad.addColorStop(0.46, '#2b2936');
+        grad.addColorStop(1, '#211f2b');
+        buildPalmPath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // 5) 其余四指着色（按下指画在最前）
+        const four = ['pinky', 'ring', 'index', 'middle'].sort((a, b) => joints[a].press - joints[b].press);
+        for (const f of four) drawFingerShaded(joints[f]);
+
+        // 6) 手背指根自然融合 + 柔和背光弧（消除指掌交界硬黑线，增强立体感）
+        ctx.fillStyle = '#282633';
+        ctx.beginPath();
+        ctx.ellipse(palmCx, palmBaseY + palmH * 0.72, palmW * 0.42, palmH * 0.32, tiltRad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(148, 164, 202, 0.14)';
+        ctx.beginPath();
+        ctx.ellipse(palmCx, palmCy - 0.1 * hs, palmW * 0.32, palmH * 0.24, tiltRad, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      };
+
+      drawOneHand(layout.left);
+      drawOneHand(layout.right);
+      return true;
+    }
+
     /** 渲染指定通道：'all' | 'back' | 'front'。 */
     render(pass = 'all') {
       if (!this.ready || !this.canvas.width || !this.canvas.height) return false;
@@ -9726,52 +10876,12 @@
         }
       }
       const d = this.model.drawables;
-      const bounds = this._modelBounds();
-      const mat = this._projection(bounds);
-      const dbL = clamp(Number(this.ctrl?.deskBlend ?? 0), 0, 1);
-      const offL = 1 - dbL;
-      const hasActTf = offL > 0.001 && (
-        Math.abs(this.ctrl?.actTx || 0) > 1e-4 || Math.abs(this.ctrl?.actTy || 0) > 1e-4 ||
-        Math.abs(this.ctrl?.actRad || 0) > 1e-5 || Math.abs((this.ctrl?.actSx ?? 1) - 1) > 1e-4 ||
-        Math.abs((this.ctrl?.actSy ?? 1) - 1) > 1e-4
-      );
-      let lX = (Number(this.ctrl?.deskLeanX) || 0) * dbL;
-      let lY = (Number(this.ctrl?.deskLeanY) || 0) * dbL;
-      let lR = (Number(this.ctrl?.deskLeanRad) || 0) * dbL;
-      let sX = 1, sY = 1;
-      const privP = Number(this.ctrl?.privPulse) || 0;
-      if (dbL > 0.01 && Math.abs(privP) > 1e-4) {
-        const pIn = Math.max(0, privP);
-        const pOut = Math.max(0, -privP);
-        lY += (2.2 * pIn - 1.2 * pOut) * dbL;
-        sX = lerp(1, 1 + 0.02 * pIn - 0.012 * pOut, dbL);
-        sY = lerp(1, 1 - 0.024 * pIn + 0.015 * pOut, dbL);
-      }
-      let leanPivotX = LW * 0.5;
-      let leanPivotY = Number.isFinite(Number(this.ctrl?.deskLeanPivotY)) ? Number(this.ctrl.deskLeanPivotY) : 236;
-      // 地面影子（groundParts）不吃动作整体位移 / 摇摆 / 挤压，只跟桌前倾身
-      const groundVec = (Math.abs(lX) > 1e-4 || Math.abs(lY) > 1e-4 || Math.abs(lR) > 1e-5)
-        ? [lX, lY, Math.cos(lR), Math.sin(lR)]
-        : [0, 0, 1, 0];
-      const groundPivotY = leanPivotY;
-      if (hasActTf) {
-        lX += (Number(this.ctrl.actTx) || 0) * offL;
-        lY += (Number(this.ctrl.actTy) || 0) * offL;
-        lR += (Number(this.ctrl.actRad) || 0) * offL;
-        sX = lerp(1, Number(this.ctrl.actSx) || 1, offL);
-        sY = lerp(1, Number(this.ctrl.actSy) || 1, offL);
-        if (dbL < 0.5) {
-          if (Number.isFinite(Number(this.ctrl.actPivotX))) leanPivotX = Number(this.ctrl.actPivotX);
-          if (Number.isFinite(Number(this.ctrl.actPivotY))) leanPivotY = Number(this.ctrl.actPivotY);
-        }
-      }
-      const leanVec = (Math.abs(lX) > 1e-4 || Math.abs(lY) > 1e-4 || Math.abs(lR) > 1e-5)
-        ? [lX, lY, Math.cos(lR), Math.sin(lR)]
-        : [0, 0, 1, 0];
-      const scaleVec = [sX, sY];
+      const tf = this._renderTransform();
+      const { bounds, mat, leanVec, scaleVec, leanPivotX, leanPivotY, groundVec, groundPivotY } = tf;
       const mask = this.ctrl.frontMask;
       const ground = this.ctrl.groundMask;
       const hideGround = Boolean(this.ctrl.shouldHideGroundParts?.() || this.ctrl.miniEdge);
+      const hideFingerStickers = pass === 'front' && this.hasArticulatedHands() ? this._fingerStickerMask : null;
 
       // 按 renderOrders 升序排列（兼容 Cubism Core 3/4/5 的 drawables.renderOrders 与 Core 6 的 model.renderOrders）
       const ro = d.renderOrders
@@ -9800,6 +10910,7 @@
         const i = this.order[oi];
         if (pass === 'back' && mask && mask[i]) continue;
         if (pass === 'front' && (!mask || !mask[i])) continue;
+        if (hideFingerStickers && hideFingerStickers[i]) continue;
         if (hideGround && ground && ground[i]) continue;
         if (!f.visible(d.dynamicFlags[i])) continue;
         const opacity = d.opacities[i];
