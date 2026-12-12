@@ -87,6 +87,8 @@ export type PetDeskConfig = {
   track?: number;
   /** 鼠标放在画面哪一侧（默认 right）。left：画面左侧、画面左手握——面朝观众的角色用自己的右手用鼠标。 */
   mouseSide?: "left" | "right";
+  /** 鼠标相对默认位置的额外水平微调（288×224 本地坐标，正值向右），用于收紧鼠标与键盘间距防止拉臂。 */
+  mouseOffsetX?: number;
   pawColor?: string;
   eyeBox?: PetDeskEyeBox;
   rig?: PetDeskRig;
@@ -199,6 +201,10 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
     if (d.mouseSide != null) {
       if (d.mouseSide !== "left" && d.mouseSide !== "right") throw new Error("desk.mouseSide 只能是 left / right");
       desk.mouseSide = d.mouseSide;
+    }
+    if (d.mouseOffsetX != null) {
+      const n = Number(d.mouseOffsetX);
+      if (Number.isFinite(n)) desk.mouseOffsetX = clampNum(n, -36, 36, 1);
     }
     if (d.pawColor != null && d.pawColor !== "") {
       if (typeof d.pawColor !== "string" || d.pawColor.trim().length > 48 || !SAFE_COLOR.test(d.pawColor.trim())) {
