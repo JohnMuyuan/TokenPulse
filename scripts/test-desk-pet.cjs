@@ -2157,6 +2157,25 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.deepEqual(Desk.deskLayoutTransform({ offsetY: -200, scale: 5 }), { offsetX: 0, offsetY: -96, scale: 1.25 });
     assert.deepEqual(Desk.deskLayoutTransform({ offsetX: 300, offsetY: 3, scale: 0.82 }), { offsetX: 64, offsetY: 3, scale: 0.82 });
     assert.deepEqual(Desk.deskLayoutTransform({ offsetX: -300 }), { offsetX: -64, offsetY: 0, scale: 1 });
+    // 关节模型的桌面必须容纳完整键盘底座和移动到最下角的鼠标（含投影及弹跳）。
+    for (const mouseSide of ['left', 'right']) {
+      const spec = { offsetX: 28, offsetY: 12, scale: 0.78, mouseSide, mouseOffsetX: 6 };
+      const fitted = Desk.fitArticulatedDesk(spec);
+      assert.deepEqual(Desk.fitArticulatedDesk(fitted), fitted);
+      assert.equal(fitted.scale, spec.scale);
+      const mouse = new Desk.DeskState();
+      mouse.mouseSide = mouseSide;
+      mouse.mouseOffsetX = fitted.mouseOffsetX;
+      mouse.smy = 1;
+      for (const x of [0, 1]) {
+        mouse.smx = x;
+        const pt = mouse.mousePos();
+        assert.ok(Desk.mapDeskPoint(fitted, pt.x, pt.y + 26.6).y < Desk.LH);
+        assert.ok(Desk.mapDeskPoint(fitted, pt.x - 18, pt.y).x > 0);
+        assert.ok(Desk.mapDeskPoint(fitted, pt.x + 18, pt.y).x < Desk.LW);
+      }
+      assert.ok(Desk.mapDeskPoint(fitted, 120, 228.5).y < Desk.LH);
+    }
     assert.deepEqual(Desk.deskHitBox(null), Desk.DESK_HIT_BOX);
     const shiftedHit = Desk.deskHitBox({ offsetY: -40, scale: 1 });
     assert.equal(shiftedHit[1], Desk.DESK_HIT_BOX[1] - 10);
@@ -4260,6 +4279,35 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
           }
         };
         stepFor(320);
+        // 两次短击间隔 96 ms，抬指必须发生在下一次按下之前。
+        const kF = { key: 'F', row: 1, col: 3, hand: 'left', hold: true };
+        const indexPress = () => cg.artHands.right.fingers.index.press;
+        dg.onKey(kF, tg);
+        stepFor(48);
+        assert.ok(indexPress() > 0.8, '第一次 F 落指');
+        dg.onKeyUp(kF, tg);
+        stepFor(48);
+        assert.ok(indexPress() < 0.3, '连敲 F 之间食指离开键帽');
+        dg.onKey(kF, tg);
+        stepFor(48);
+        assert.ok(indexPress() > 0.8, '第二次 F 独立落指');
+        dg.onKeyUp(kF, tg);
+        stepFor(400);
+        const homeKeys = [3, 2, 1, 0].map(col => ({ ...kF, key: 'ASDF'[col], col }));
+        for (const key of homeKeys) {
+          dg.onKey(key, tg);
+          stepFor(80);
+        }
+        const hand = cg.artHands.right;
+        assert.equal(hand.gameMode, false, '无鼠标的 F/D/S/A 滚奏沿用盲打指法');
+        assert.deepEqual(['index', 'middle', 'ring', 'pinky'].map(f => hand.fingers[f].key), ['F', 'D', 'S', 'A']);
+        for (const key of homeKeys) {
+          if (key.key !== 'D') dg.onKeyUp(key, tg);
+        }
+        stepFor(96);
+        assert.equal(hand.fingers.middle.key, 'D', '滚奏只剩 D 时仍由中指按住');
+        dg.onKeyUp(homeKeys[1], tg);
+        stepFor(400);
         // 模拟游戏中移动鼠标（画面左手握鼠）并操作 WASD 多指同按
         dg.onMouseMove(0.3, 0.5, tg);
         dg.onMouseMove(0.65, 0.45, tg + 16);

@@ -1479,7 +1479,9 @@
     // 键鼠互动桌面开着时，点在像素桌面上也算命中宠物（方便拖走/点开气泡）
     if (Desk && deskCanvas && !deskCanvas.hidden) {
       const gx = lx / scale, gy = ly / scale;
-      const [dx0, dy0, dx1, dy1] = Desk.deskHitBox ? Desk.deskHitBox(custom() && !themed() ? pack?.desk : null) : Desk.DESK_HIT_BOX;
+      const config = custom() && !themed() ? pack?.desk : null;
+      const layout = live2dView?.usesArticulatedDesk?.() ? Desk.fitArticulatedDesk(config) : config;
+      const [dx0, dy0, dx1, dy1] = Desk.deskHitBox ? Desk.deskHitBox(layout) : Desk.DESK_HIT_BOX;
       if (gx >= dx0 && gx <= dx1 + 1 && gy >= dy0 && gy <= dy1 + 1) return true;
     }
     return false;

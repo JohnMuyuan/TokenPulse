@@ -908,12 +908,19 @@
     return g;
   }
 
+  function deskHover(effects, now, reducedMotion, phase = 0) {
+    if (!effects.hoverFloat) return 0;
+    return reducedMotion ? -2.6 : -3 + Math.sin(now * 0.0032 + phase) * 1.5;
+  }
+
+  function keyboardTravel(state, effects, now, reducedMotion) {
+    return deskHover(effects, now, reducedMotion) + (reducedMotion ? 0 : state.kbBounce * 2.2);
+  }
+
   function drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad, keyPressOverride = null) {
     const { dp, effects, images, base } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
-    const hoverY = effects.hoverFloat ? (reducedMotion ? -2.6 : -3.0 + Math.sin(now * 0.0032) * 1.5) : 0;
-    const bounce = reducedMotion ? 0 : state.kbBounce * 2.2;
-    const cy = KB.cy + bounce + hoverY;
+    const cy = KB.cy + keyboardTravel(state, effects, now, reducedMotion);
     const halfH = KB.h / 2;
     const rimDrop = effects.slimKeys ? 1.8 : 3.0;
     const cornerR = effects.slimKeys ? 5.5 : 7;
@@ -1215,17 +1222,26 @@
     ctx.restore();
   }
 
+  function mouseSurface(state, effects, now, reducedMotion) {
+    const hoverY = deskHover(effects, now, reducedMotion, 0.7);
+    return {
+      hoverY,
+      travel: hoverY + (reducedMotion ? 0 : state.kbBounce * 1.4),
+      angle: reducedMotion ? 0.04 : 0.04 + (state.smx - 0.5) * 0.08,
+      rx: effects.magicMouse ? 15.2 : MOUSE.rx,
+      ry: effects.magicMouse ? 20.6 : MOUSE.ry,
+    };
+  }
+
   function drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, mousePressOverride = null) {
     const { dp, effects, images } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
-    const hoverY = effects.hoverFloat ? (reducedMotion ? -2.6 : -3.0 + Math.sin(now * 0.0032 + 0.7) * 1.5) : 0;
+    const { travel, angle, rx, ry, hoverY } = mouseSurface(state, effects, now, reducedMotion);
     const glowRgb = parseColor(dp.glow) || [34, 211, 238];
 
     const mp = state.mousePos();
     const mx = mp.x;
-    const my = mp.y + (reducedMotion ? 0 : state.kbBounce * 1.4) + hoverY;
-    const rx = effects.magicMouse ? 15.2 : MOUSE.rx;
-    const ry = effects.magicMouse ? 20.6 : MOUSE.ry;
+    const my = mp.y + travel;
     // 下面按画面左/右半边画键：鼠标在左侧（镜像）时画面左半边是右键
     const mirrorBtn = state.mouseSide === 'left';
     const rawLeftP = mousePressOverride?.hasMouseHand ? mousePressOverride.mouseLeft : state.mouseLeftPress;
@@ -1237,7 +1253,7 @@
 
     ctx.save();
     ctx.translate(mx, my);
-    ctx.rotate(reducedMotion ? 0.04 : 0.04 + (state.smx - 0.5) * 0.08);
+    ctx.rotate(angle);
 
     // 1. 阴影 / 未来悬浮能量环 / RGB 底光
     if (effects.hoverFloat) {
@@ -1813,6 +1829,30 @@
     return { offsetX, offsetY, scale };
   }
 
+  // 关节手套按统一的舞台坐标定位。按整个鼠标行程留白，避免移鼠或敲键时整张桌面上下漂移。
+  function fitArticulatedDesk(petDesk) {
+    const layout = deskLayoutTransform(petDesk);
+    const side = normMouseSide(petDesk?.mouseSide);
+    const left = side === 'left';
+    const gap = 2;
+    const mouseEdge = MOUSE.rx + MOUSE.rangeX / 2;
+    const limit = MOUSE.baseX - KB.cx - KB.botHalfW - mouseEdge - gap;
+    const offset = clamp(Number(petDesk?.mouseOffsetX) || 0, -36, 36);
+    const mouseOffsetX = left ? Math.min(offset, limit) : Math.max(offset, -limit);
+    const mouseX = mouseBaseX(side) + mouseOffsetX;
+    const x0 = Math.min(KB.cx - KB.botHalfW, mouseX - mouseEdge);
+    const x1 = Math.max(KB.cx + KB.botHalfW, mouseX + mouseEdge);
+    const margin = 3;
+    const scale = Math.min(layout.scale, (LW - margin * 2) / (x1 - x0));
+    const offsetX = clamp(layout.offsetX,
+      margin - LW / 2 - (x0 - LW / 2) * scale,
+      LW / 2 - margin - (x1 - LW / 2) * scale);
+    // 包含悬浮底座和鼠标最下方的弹跳、投影。
+    const bottom = Math.max(KB.h / 2 + 13, MOUSE.baseY - KB.cy + MOUSE.rangeY / 2 + MOUSE.ry + 6.1);
+    const offsetY = Math.min(layout.offsetY, LH - margin - KB.cy - bottom * scale);
+    return { ...petDesk, offsetX, offsetY, scale, mouseOffsetX };
+  }
+
   /** 把键盘本地坐标（keyRect / 鼠标 / 爪子坐标）映射到舞台坐标；与 paintDesk 的键鼠绘制变换严格一致。 */
   function mapDeskPoint(petDesk, x, y) {
     const { offsetX, offsetY, scale } = deskLayoutTransform(petDesk);
@@ -1956,6 +1996,8 @@
 
   function paintDesk(canvas, state, opts) {
     if (!canvas) return;
+    const fitted = opts?.live2dSplit && opts.live2dView?.usesArticulatedDesk?.();
+    if (fitted) opts = { ...opts, petDesk: fitArticulatedDesk(opts.petDesk) };
     const {
       theme = 'light',
       style = 'white',
@@ -2036,6 +2078,15 @@
     if (live2dSplit && live2dView?.ready) {
       live2dView.render('back');
       ctx.drawImage(live2dView.canvas, 0, 0, LW, LH);
+      // 键盘抬高后，近景身体在桌面后收住。只处理后景，入桌时随键盘一起渐变。
+      if (fitted && !hideDesk) {
+        const cut = KB.cy + kbOffsetY + (KB.h / 2 - 6) * kbScale;
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.globalAlpha = clamp(live2dView.ctrl.deskBlend, 0, 1);
+        ctx.fillRect(0, cut, LW, LH - cut);
+        ctx.restore();
+      }
     } else if (drawPuppetBack) {
       puppet.paintBack(ctx, petDesk, getCustomImage, onImageLoad);
     }
@@ -2052,14 +2103,20 @@
     const slide = resolveDeskSlide(effDeskSlide);
     // Live2D 真 10 指关节手套启用时，先用同帧精确指尖坐标判定物理触键，确保“手指真正按到键帽才点亮”，彻底杜绝隔空打字
     const artContacts = (live2dSplit && live2dView?.ready && typeof live2dView.resolveKeyContacts === 'function' && live2dView.hasArticulatedHands())
-      ? live2dView.resolveKeyContacts(petDesk, state, { now, reducedMotion })
+      ? live2dView.resolveKeyContacts(petDesk, state, {
+        now, reducedMotion,
+        keyboardY: kbScale * keyboardTravel(state, resolved.effects, now, reducedMotion),
+        mouse: mouseSurface(state, resolved.effects, now, reducedMotion),
+        keySink: kbScale * (resolved.effects.slimKeys ? 1.6 : 2.4),
+      })
       : null;
 
     if (!hideDesk && slide.t > 0.01) {
       ctx.save();
       if (slide.t < 0.999) {
         ctx.globalAlpha *= slide.alpha;
-        if (!reducedMotion) ctx.translate(0, slide.dropY);
+        // 底部已按全行程预留空间，关节模型在原位淡入淡出，避免过渡时下沿被截断。
+        if (!reducedMotion && !fitted) ctx.translate(0, slide.dropY);
       }
       if (hasKbTransform) applyKbTransform();
       drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad, artContacts?.keys || null);
@@ -2219,6 +2276,7 @@
     MAX_FLOATS,
     DESK_HIT_BOX,
     deskLayoutTransform,
+    fitArticulatedDesk,
     mapDeskPoint,
     deskHitBox,
     normMouseSide,
