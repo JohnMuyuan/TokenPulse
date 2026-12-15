@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "2026.12.12",
-  "updatedAt": "2026-12-12T15:41:11.462Z",
+  "version": "2026.12.15",
+  "updatedAt": "2026-12-15T20:26:47.216Z",
   "notes": "自动生成，不要手改：改 knowledge/manual.json。TokenPulse 模型知识库的手动部分。knowledge/models.json 由 scripts/update-knowledge.cjs 每天自动生成（GitHub Actions），不要手改它，改这里：pinned 排在最前（一定生效的特例），fallback 排在最后（按家族估的兜底），中间是从公开价格表（LiteLLM，OpenRouter 交叉核对）自动同步的逐个型号单价。单价是美元 / 每百万 token；cacheWrite 为 0 表示没有单独的缓存写入价、按输入价算。 labels：给型号打标签（promo 优惠价、until 到期日 YYYY-MM-DD、note 说明），到期自动去掉；pinned 规则也可以带 until。",
   "prices": [
     {
@@ -386,6 +386,23 @@
       "previousFallback": true
     },
     {
+      "match": "^(?:[\\w.-]+/)?(?:[a-z]{2}\\.)?(?:(?:anthropic|openai|xai)\\.)?gpt-6\\.1-terra-healthcare(?:-\\d{8}|@\\d{8}|-\\d{4}-\\d{2}-\\d{2}|-v\\d+(?::\\d+)?)?(?:\\[[^\\]]*\\])?$",
+      "input": 1,
+      "output": 5,
+      "cacheRead": 0.05,
+      "cacheWrite": 1.25,
+      "note": "自动：gpt-6.1-terra-healthcare（LiteLLM）",
+      "auto": "gpt-6.1-terra-healthcare",
+      "changedAt": "2026-12-15",
+      "previous": {
+        "input": 5,
+        "output": 30,
+        "cacheRead": 0.5,
+        "cacheWrite": 0
+      },
+      "previousFallback": true
+    },
+    {
       "match": "^(?:[\\w.-]+/)?(?:[a-z]{2}\\.)?(?:(?:anthropic|openai|xai)\\.)?gpt-6\\.2-astra-healthcare(?:-\\d{8}|@\\d{8}|-\\d{4}-\\d{2}-\\d{2}|-v\\d+(?::\\d+)?)?(?:\\[[^\\]]*\\])?$",
       "input": 8,
       "output": 40,
@@ -394,6 +411,23 @@
       "note": "自动：gpt-6.2-astra-healthcare（LiteLLM）",
       "auto": "gpt-6.2-astra-healthcare",
       "changedAt": "2026-11-25",
+      "previous": {
+        "input": 5,
+        "output": 30,
+        "cacheRead": 0.5,
+        "cacheWrite": 0
+      },
+      "previousFallback": true
+    },
+    {
+      "match": "^(?:[\\w.-]+/)?(?:[a-z]{2}\\.)?(?:(?:anthropic|openai|xai)\\.)?gpt-6\\.3-astra-healthcare(?:-\\d{8}|@\\d{8}|-\\d{4}-\\d{2}-\\d{2}|-v\\d+(?::\\d+)?)?(?:\\[[^\\]]*\\])?$",
+      "input": 8,
+      "output": 40,
+      "cacheRead": 0.4,
+      "cacheWrite": 10,
+      "note": "自动：gpt-6.3-astra-healthcare（LiteLLM）",
+      "auto": "gpt-6.3-astra-healthcare",
+      "changedAt": "2026-12-15",
       "previous": {
         "input": 5,
         "output": 30,
@@ -581,6 +615,23 @@
       "note": "自动：gpt-5.5-cyber-preview（LiteLLM）",
       "auto": "gpt-5.5-cyber-preview",
       "changedAt": "2026-10-16",
+      "previous": {
+        "input": 5,
+        "output": 30,
+        "cacheRead": 0.5,
+        "cacheWrite": 0
+      },
+      "previousFallback": true
+    },
+    {
+      "match": "^(?:[\\w.-]+/)?(?:[a-z]{2}\\.)?(?:(?:anthropic|openai|xai)\\.)?gpt-6-luna-healthcare(?:-\\d{8}|@\\d{8}|-\\d{4}-\\d{2}-\\d{2}|-v\\d+(?::\\d+)?)?(?:\\[[^\\]]*\\])?$",
+      "input": 0.1,
+      "output": 0.5,
+      "cacheRead": 0.01,
+      "cacheWrite": 0.125,
+      "note": "自动：gpt-6-luna-healthcare（LiteLLM）",
+      "auto": "gpt-6-luna-healthcare",
+      "changedAt": "2026-12-15",
       "previous": {
         "input": 5,
         "output": 30,
@@ -2235,7 +2286,7 @@
     "sourceUrl": "https://epoch.ai/data/ai-benchmarking-dashboard",
     "license": "CC BY 4.0",
     "anchor": "medium",
-    "updatedAt": "2026-11-20",
+    "updatedAt": "2026-12-15",
     "models": {
       "claude-fable-5": {
         "basis": "DeepSWE",
@@ -2366,6 +2417,16 @@
           "low": 10580
         }
       },
+      "gpt-6.3-astra": {
+        "basis": "CursorBench",
+        "perTask": {
+          "max": 57249,
+          "xhigh": 22159,
+          "high": 15757,
+          "medium": 7355,
+          "low": 2948
+        }
+      },
       "grok-4.6": {
         "basis": "DeepSWE",
         "perTask": {
@@ -2394,11 +2455,11 @@
         "low": 0.628
       },
       "chatgpt": {
-        "xhigh": 2.685,
-        "high": 1.791,
+        "xhigh": 2.737,
+        "high": 1.845,
         "medium": 1,
-        "low": 0.525,
-        "max": 4.815
+        "low": 0.502,
+        "max": 5.3
       },
       "grok": {
         "medium": 1,
