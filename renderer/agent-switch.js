@@ -30,7 +30,7 @@
   const NATIVE = { claude: 'anthropic', desktop: 'anthropic', codex: 'openai-responses', grok: 'openai-responses', deepseek: 'openai-chat', pi: 'openai-chat' };
   const CLAUDE_ROLES = [['sonnet', 'Sonnet', true], ['opus', 'Opus', true], ['fable', 'Fable', true], ['haiku', 'Haiku', false], ['subagent', '子代理', true]];
   const DESKTOP_ROLES = [['sonnet', 'Sonnet', true], ['opus', 'Opus', true], ['fable', 'Fable', true], ['haiku', 'Haiku', true]];
-  const LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  const LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
   const FORMATS = [['anthropic', 'Anthropic'], ['openai-chat', 'OpenAI Chat'], ['openai-responses', 'OpenAI Responses']];
   const HUES = ['#4f7fd9', '#d9774f', '#10a37f', '#8b5cf6', '#c9832f', '#e05a8a', '#0ea5a4', '#65a30d'];
   const SECTION_KEY = 'tokenpulse-providers-section';
@@ -187,7 +187,7 @@
     }
   }
   function sig(data) {
-    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.thinking, p.supportsImage, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass]);
+    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.codexFastMode, p.isFullUrl, p.commonConfigEnabled, p.endpointAutoSelect, p.promptCacheKey, p.promptCacheRouting, p.dailyLimitUsd, p.monthlyLimitUsd, p.envOverrides, p.requestHeaders, p.requestBody, p.thinking, p.supportsImage, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass]);
   }
 
   /* ---------------- 整体结构 ---------------- */
@@ -583,7 +583,7 @@
       appMark(item.app, 'pv-log-avatar'),
       el('span', { class: 'pv-log-time', translate: 'no', title: new Date(item.at).toLocaleString(locale, { hour12: false }), text: new Date(item.at).toDateString() === today ? new Date(item.at).toLocaleTimeString(locale, { hour12: false }) : new Date(item.at).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) }),
       el('b', { translate: 'no', text: item.provider }),
-      el('span', { class: 'pv-log-model', translate: 'no', title: item.tier ? `服务档位：${item.tier}` : null, text: (item.model || '—') + (item.tier === 'priority' || item.tier === 'fast' ? ' ⚡' : '') }),
+      el('span', { class: 'pv-log-model', translate: 'no', title: item.tier ? `服务档位：${item.tier}` : null, text: (item.model || '—') + (item.tier === 'priority' || item.tier === 'fast' || item.tier === 'ultrafast' ? ' ⚡' : '') }),
       el('span', { class: 'pv-log-status', translate: 'no', text: `HTTP ${item.status}` }),
       el('span', { class: 'pv-log-ms', translate: 'no', title: (item.firstTokenMs ?? item.firstByteMs) != null ? '首字延迟 · 总耗时' : null, text: (item.firstTokenMs ?? item.firstByteMs) != null ? `${seconds(item.firstTokenMs ?? item.firstByteMs)} · ${seconds(item.ms)}` : `${item.ms} ms` }),
       el('span', { class: 'pv-log-tokens', translate: 'no', title: '输入 / 输出 Token（从回复里读到的）', text: item.input != null || item.output != null ? `${item.input ?? '—'} / ${item.output ?? '—'}` : '' }),
@@ -867,7 +867,7 @@
 
   function contextPreset(app, slot = {}) {
     if (app === 'grok') return 131072;
-    if (app === 'codex') return 128000;
+    if (app === 'codex') return null;
     return slot.oneM ? 1000000 : 200000;
   }
   function normalizeSlotContext(app, slot) {
@@ -999,7 +999,7 @@
     const common = { name: data.name || '', baseUrl: data.baseUrl || '', upstream: editor?.upstream || '', model: data.model || slots.find(slot => slot.model)?.model || '', apiKey: redact(data.apiKey || editor?.provider?.hasKey) };
     if (app === 'claude') return JSON.stringify({ cli: 'Claude Code', provider: common, env: { ANTHROPIC_BASE_URL: common.baseUrl, [editor?.keyField || 'ANTHROPIC_AUTH_TOKEN']: common.apiKey, ANTHROPIC_MODEL: common.model, roles: models }, advanced: { headers: data.requestHeaders || '{}', body: data.requestBody || '{}', envOverrides: data.envOverrides || '{}' } }, null, 2);
     if (app === 'desktop') return JSON.stringify({ cli: 'Claude Desktop', provider: common, profile: { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: common.baseUrl, inferenceGatewayApiKey: common.apiKey, inferenceModels: models.map(row => ({ name: row.role === 'catalog' ? row.model : 'claude-' + row.role + '-5', labelOverride: row.displayName, supports1m: row.oneM })) }, mode: editor?.desktopMode || 'map' }, null, 2);
-    if (app === 'codex') return JSON.stringify({ cli: 'Codex', provider: common, config: { model_provider: 'tokenpulse_route', model: common.model, model_reasoning_effort: models[0]?.defaultReasoningLevel || 'auto', ...(editor?.codexContextWindow ? { model_context_window: editor.codexContextWindow } : {}), ...(editor?.codexAutoCompact ? { model_auto_compact_token_limit: editor.codexAutoCompact } : {}), model_catalog: models, model_providers: { tokenpulse_route: { base_url: common.baseUrl, wire_api: editor?.upstream === 'openai-chat' ? 'chat' : 'responses', experimental_bearer_token: common.apiKey, requires_openai_auth: false } } } }, null, 2);
+    if (app === 'codex') return JSON.stringify({ cli: 'Codex', provider: common, config: { model_provider: 'tokenpulse_route', model: common.model, model_reasoning_effort: models[0]?.defaultReasoningLevel || models[0]?.reasoningLevels?.at(-1) || 'auto', ...(editor?.codexFastMode ? { service_tier: 'fast' } : {}), ...(editor?.codexContextWindow ? { model_context_window: editor.codexContextWindow } : {}), ...(editor?.codexAutoCompact ? { model_auto_compact_token_limit: editor.codexAutoCompact } : {}), model_catalog: models, model_providers: { tokenpulse_route: { base_url: common.baseUrl, wire_api: 'responses', experimental_bearer_token: common.apiKey, requires_openai_auth: false } } } }, null, 2);
     if (app === 'pi') return JSON.stringify({ cli: 'pi', models: { providers: { tokenpulse_route: { baseUrl: common.baseUrl, apiKey: common.apiKey, api: editor.upstream === 'anthropic' ? 'anthropic-messages' : editor.upstream === 'openai-responses' ? 'openai-responses' : 'openai-completions', models: [{ id: common.model, reasoning: !!editor?.thinking?.supportsThinking, input: editor?.supportsImage === false ? ['text'] : ['text', 'image'], ...(editor?.contextWindow ? { contextWindow: editor.contextWindow } : {}) }] } } }, settings: { defaultProvider: 'tokenpulse_route', defaultModel: common.model } }, null, 2);
     if (app === 'deepseek') return JSON.stringify({ cli: 'DeepSeek Harness', provider: common, config: { defaultModel: common.model, api: editor?.upstream || 'openai-chat', baseUrl: common.baseUrl, apiKey: common.apiKey, models: models.map(row => ({ id: row.model, name: row.displayName, contextWindow: row.contextWindow })) } }, null, 2);
     return JSON.stringify({ cli: 'Grok CLI', provider: common, config: { models: { default: 'tokenpulse_route' }, model: { tokenpulse_route: { model: common.model, base_url: common.baseUrl, api_backend: editor?.upstream === 'openai-chat' ? 'chat' : 'responses', context_window: editor?.contextWindow || contextPreset('grok') } } } }, null, 2);
@@ -1010,24 +1010,23 @@
     const textArea = (name, label, value, hint) => el('label', { class: 'pv-field' }, [el('span', { text: label }), el('textarea', { name, rows: '4', spellcheck: 'false', autocomplete: 'off' }, [value || '']), hint ? el('small', { text: hint }) : null]);
     const check = (name, label, value, hint) => el('label', { class: 'pv-check' }, [el('input', { type: 'checkbox', name, checked: value ? '' : null }), el('span', {}, [el('b', { text: label }), el('small', { text: hint })])]);
     return el('div', { class: 'pv-advanced' }, [
-      el('div', { class: 'pv-section-copy' }, [el('b', { text: '高级设置' }), el('small', { text: '对齐 CC Switch 的供应商元数据、请求覆盖与限额字段；不填写的字段保持默认。' })]),
+      el('div', { class: 'pv-section-copy' }, [el('b', { text: '高级设置' }), el('small', { text: '对齐 CC Switch 的供应商元数据、请求覆盖与限额字段；标注“仅保存元数据”的项暂未接入运行逻辑，不填保持默认。' })]),
       field('websiteUrl', '官网 / 供应商页面', { type: 'url', value: p.websiteUrl || '', placeholder: 'https://provider.example' }),
       field('category', '分类', { value: p.category || 'custom', placeholder: 'custom / official / partner' }),
       el('div', { class: 'pv-advanced-checks' }, [
-        check('endpointAutoSelect', '自动选择端点', p.endpointAutoSelect, '只保存开关；当前不偷偷联网测速。'),
-        check('commonConfigEnabled', '应用公共配置', p.commonConfigEnabled, '沿用工具公共配置，不覆盖用户设置。'),
-        check('isFullUrl', '完整 API 端点', p.isFullUrl, '防止地址被自动拼接路径。'),
-        check('codexFastMode', 'Codex FAST 模式', p.codexFastMode, '写入供应商元数据，供支持的 Codex 路径使用。'),
+        check('endpointAutoSelect', '自动选择端点', p.endpointAutoSelect, '仅保存元数据，暂未生效（当前不会自动测速）。'),
+        check('commonConfigEnabled', '应用公共配置', p.commonConfigEnabled, '仅保存元数据，暂未生效。'),
+        check('isFullUrl', '完整 API 端点', p.isFullUrl, '仅保存元数据，暂未生效（当前请求仍按标准路径拼接）。'),
       ]),
       el('div', { class: 'pv-advanced-grid' }, [
-        field('dailyLimitUsd', '每日限额（USD）', { type: 'number', min: '0', step: '0.01', value: p.dailyLimitUsd ?? '' }),
-        field('monthlyLimitUsd', '每月限额（USD）', { type: 'number', min: '0', step: '0.01', value: p.monthlyLimitUsd ?? '' }),
-        field('promptCacheKey', 'Prompt Cache Key', { value: p.promptCacheKey || '', placeholder: '可选' }),
-        el('label', { class: 'pv-field' }, [el('span', { text: 'Prompt Cache 路由' }), el('select', { name: 'promptCacheRouting' }, [['auto','自动'],['enabled','启用'],['disabled','关闭']].map(([id,label]) => el('option', { value: id, text: label, selected: (p.promptCacheRouting || 'auto') === id ? '' : null })))])
+        field('dailyLimitUsd', '每日限额（USD）', { type: 'number', min: '0', step: '0.01', value: p.dailyLimitUsd ?? '' }, '仅保存并展示，暂不拦截转发。'),
+        field('monthlyLimitUsd', '每月限额（USD）', { type: 'number', min: '0', step: '0.01', value: p.monthlyLimitUsd ?? '' }, '仅保存并展示，暂不拦截转发。'),
+        field('promptCacheKey', 'Prompt Cache Key', { value: p.promptCacheKey || '', placeholder: '可选' }, '仅保存元数据，暂未生效。'),
+        el('label', { class: 'pv-field' }, [el('span', { text: 'Prompt Cache 路由' }), el('select', { name: 'promptCacheRouting' }, [['auto','自动'],['enabled','启用'],['disabled','关闭']].map(([id,label]) => el('option', { value: id, text: label, selected: (p.promptCacheRouting || 'auto') === id ? '' : null }))), el('small', { text: '仅保存元数据，暂未生效。' })])
       ]),
-      textArea('envOverrides', '额外环境变量（JSON）', jsonText(p.envOverrides), '例如 {"CLAUDE_CODE_DISABLE_THINKING":"1"}。'),
-      textArea('requestHeaders', '请求头覆盖（JSON）', jsonText(p.requestHeaders), '本地路由会合并到上游请求。'),
-      textArea('requestBody', '请求体覆盖（JSON）', jsonText(p.requestBody), '协议转换完成后合并；仅填写明确需要的字段。'),
+      textArea('envOverrides', '额外环境变量（JSON）', jsonText(p.envOverrides), '仅 Claude Code 生效（本地路由下会保留代理所需的地址与密钥键），例如 {"CLAUDE_CODE_DISABLE_THINKING":"1"}。'),
+      textArea('requestHeaders', '请求头覆盖（JSON）', jsonText(p.requestHeaders), '仅本地路由生效（pi 直连也会写入 headers），会合并到上游请求。'),
+      textArea('requestBody', '请求体覆盖（JSON）', jsonText(p.requestBody), '仅本地路由生效；协议转换完成后合并，仅填写明确需要的字段。'),
     ]);
   }
   /**
@@ -1191,7 +1190,7 @@
       rows.replaceChildren(header, ...editor.slots.map((slot, index) => {
         const row = slotRow(slot, index === 0);
         if (app === 'codex' || app === 'deepseek') {
-          const context = el('input', { type: 'number', min: '1', value: slot.contextWindow || contextPreset(app, slot), placeholder: '上下文', 'aria-label': '上下文窗口 ' + (index + 1) });
+          const context = el('input', { type: 'number', min: '1', value: slot.contextWindow || contextPreset(app, slot) || '', placeholder: '上下文', title: app === 'codex' ? '留空则跟随 Codex / 官方模型缓存默认' : '', 'aria-label': '上下文窗口 ' + (index + 1) });
           context.addEventListener('input', () => { slot.contextWindow = Number(context.value) || null; });
           row.append(context);
           if (app === 'codex') row.append(levelChips(slot));
@@ -1229,21 +1228,31 @@
   function codexContextBox(redrawSlots) {
     const windowInput = el('input', { type: 'number', min: '1000', max: '10000000', step: '1', name: 'codexContextWindow', placeholder: '不写（跟随 Codex 默认）', value: editor.codexContextWindow || '', 'aria-label': '上下文窗口 model_context_window' });
     const compactInput = el('input', { type: 'number', min: '1000', max: '10000000', step: '1', name: 'codexAutoCompact', placeholder: '不写（跟随 Codex 默认）', value: editor.codexAutoCompact || '', 'aria-label': '自动压缩阈值 model_auto_compact_token_limit' });
+    const fast = el('button', { type: 'button', class: 'pv-level pv-codex-onem', text: 'FAST 模式', 'aria-pressed': 'false', 'data-action': 'codex-fast', title: '在 config.toml 写入 service_tier = "fast"，并为未匹配官方缓存的模型补充 Fast（priority）档位；需上游支持' });
     const oneM = el('button', { type: 'button', class: 'pv-level pv-onem pv-codex-onem', text: '1M 上下文', 'aria-pressed': 'false', 'data-action': 'codex-1m', title: '写入 model_context_window = 1000000，并把自动压缩阈值设为 900000' });
     const sync = () => {
       const on = editor.codexContextWindow === ONE_M;
       oneM.classList.toggle('on', on); oneM.setAttribute('aria-pressed', String(on));
+      fast.classList.toggle('on', !!editor.codexFastMode); fast.setAttribute('aria-pressed', String(!!editor.codexFastMode));
       windowInput.value = editor.codexContextWindow || ''; compactInput.value = editor.codexAutoCompact || '';
     };
-    const slotsTo = (from, to) => { let changed = false; for (const slot of editor.slots) if (!slot.contextWindow || slot.contextWindow === from) { slot.contextWindow = to; changed = true; } if (changed) redrawSlots(); };
+    const slotsTo = (from, to) => {
+      let changed = false;
+      for (const slot of editor.slots) {
+        const match = from == null ? (!slot.contextWindow || slot.contextWindow === 128000) : slot.contextWindow === from;
+        if (match) { slot.contextWindow = to; changed = true; }
+      }
+      if (changed) redrawSlots();
+    };
+    fast.addEventListener('click', () => { editor.codexFastMode = !editor.codexFastMode; sync(); });
     oneM.addEventListener('click', () => {
       if (editor.codexContextWindow === ONE_M) {
         editor.codexContextWindow = null; editor.codexAutoCompact = null;
-        slotsTo(ONE_M, contextPreset('codex'));
+        slotsTo(ONE_M, null);
       } else {
         editor.codexContextWindow = ONE_M;
         if (!editor.codexAutoCompact || editor.codexAutoCompact >= ONE_M) editor.codexAutoCompact = ONE_M_COMPACT;
-        slotsTo(contextPreset('codex'), ONE_M);
+        slotsTo(null, ONE_M);
       }
       sync();
     });
@@ -1252,8 +1261,8 @@
     sync();
     return el('div', { class: 'pv-codex-context' }, [
       el('div', { class: 'pv-codex-context-head' }, [
-        el('div', {}, [el('b', { text: '整体上下文' }), el('small', { text: '写进 config.toml 顶层。社区常见做法是放开到 1M；上游不支持这么长时会报错，改回来就行。' })]),
-        oneM,
+        el('div', {}, [el('b', { text: '整体上下文与速度档位' }), el('small', { text: '写进 config.toml 顶层。模型行上下文留空则跟随 Codex / 官方缓存默认；可一键放开到 1M，或开启 FAST 模式（写入 service_tier = "fast"，需上游支持）。' })]),
+        el('div', { class: 'pv-codex-context-actions' }, [fast, oneM]),
       ]),
       el('div', { class: 'pv-codex-context-fields' }, [
         el('label', { class: 'pv-field' }, [el('span', {}, ['上下文窗口 ', el('code', { text: 'model_context_window', translate: 'no' })]), windowInput]),
@@ -1355,7 +1364,7 @@
     if (pending) return;
     const isPool = !!provider?.pool || newPool;
     editorPane = pane;
-    editor = { app, provider, pool: isPool ? { strategy: provider?.pool?.strategy || 'round-robin', members: (provider?.pool?.members || []).map(m => ({ type: m.type, id: m.id })), reasoningEffort: provider?.pool?.reasoningEffort || '' } : null, icon: provider?.icon || '', avatar: provider?.avatar || '', accounts: null, upstream: provider?.upstream || NATIVE[app], keyField: provider?.apiKeyField || 'ANTHROPIC_AUTH_TOKEN', desktopMode: provider?.desktopMode || (app === 'desktop' ? 'map' : 'direct'), contextWindow: provider?.contextWindow || (app === 'grok' ? contextPreset('grok') : null), codexContextWindow: provider?.codexContextWindow || null, codexAutoCompact: provider?.codexAutoCompact || null, thinking: { supportsThinking: !!provider?.thinking?.supportsThinking, supportsEffort: !!provider?.thinking?.supportsEffort }, supportsImage: provider ? provider.supportsImage !== false : true, slots: seedSlots(app, provider), fetched: [], fetching: false };
+    editor = { app, provider, pool: isPool ? { strategy: provider?.pool?.strategy || 'round-robin', members: (provider?.pool?.members || []).map(m => ({ type: m.type, id: m.id })), reasoningEffort: provider?.pool?.reasoningEffort || '' } : null, icon: provider?.icon || '', avatar: provider?.avatar || '', accounts: null, upstream: provider?.upstream || NATIVE[app], keyField: provider?.apiKeyField || 'ANTHROPIC_AUTH_TOKEN', desktopMode: provider?.desktopMode || (app === 'desktop' ? 'map' : 'direct'), contextWindow: provider?.contextWindow || (app === 'grok' ? contextPreset('grok') : null), codexContextWindow: provider?.codexContextWindow || null, codexAutoCompact: provider?.codexAutoCompact || null, codexFastMode: !!provider?.codexFastMode, thinking: { supportsThinking: !!provider?.thinking?.supportsThinking, supportsEffort: !!provider?.thinking?.supportsEffort }, supportsImage: provider ? provider.supportsImage !== false : true, slots: seedSlots(app, provider), fetched: [], fetching: false };
     render(true);
     window.PulseScroll?.top();
     editor.initial = editorFingerprint();
@@ -1385,7 +1394,7 @@
   function editorFingerprint() {
     const form = root.querySelector('.pv-editor');
     if (!editor || !form) return '';
-    return JSON.stringify([Object.fromEntries(new FormData(form)), editor.upstream, editor.keyField, editor.desktopMode, editor.contextWindow, editor.codexContextWindow, editor.codexAutoCompact, editor.thinking, editor.supportsImage, editor.slots, editor.icon, editor.avatar, editor.pool]);
+    return JSON.stringify([Object.fromEntries(new FormData(form)), editor.upstream, editor.keyField, editor.desktopMode, editor.contextWindow, editor.codexContextWindow, editor.codexAutoCompact, editor.codexFastMode, editor.thinking, editor.supportsImage, editor.slots, editor.icon, editor.avatar, editor.pool]);
   }
   function closeDrawer(force = false) {
     if (pending) return;
@@ -1548,7 +1557,7 @@
       const envOverrides = parseJson('envOverrides'); const requestHeaders = parseJson('requestHeaders'); const requestBody = parseJson('requestBody');
       if (!envOverrides || !requestHeaders || !requestBody) return;
       if (editor.slots[0] && data.model) editor.slots[0].model = data.model;
-      const input = { app, name: data.name, baseUrl: data.baseUrl, apiKey: data.apiKey, model: data.model, notes: data.notes, upstream: editor.upstream, apiKeyField: editor.keyField, slots: editor.slots, desktopMode: editor.desktopMode, contextWindow: editor.contextWindow, ...(app === 'codex' ? { codexContextWindow: editor.codexContextWindow, codexAutoCompact: editor.codexAutoCompact } : {}), thinking: editor.thinking, supportsImage: editor.supportsImage, websiteUrl: data.websiteUrl, category: data.category, icon: editor.icon, avatar: editor.avatar, iconColor: provider?.iconColor || '', endpointAutoSelect: data.endpointAutoSelect === 'on', commonConfigEnabled: data.commonConfigEnabled === 'on', isFullUrl: data.isFullUrl === 'on', promptCacheKey: data.promptCacheKey, promptCacheRouting: data.promptCacheRouting, codexFastMode: data.codexFastMode === 'on', dailyLimitUsd: data.dailyLimitUsd, monthlyLimitUsd: data.monthlyLimitUsd, envOverrides, requestHeaders, requestBody, ...(provider ? { id: provider.id, keepKey: !data.apiKey } : {}) };
+      const input = { app, name: data.name, baseUrl: data.baseUrl, apiKey: data.apiKey, model: data.model, notes: data.notes, upstream: editor.upstream, apiKeyField: editor.keyField, slots: editor.slots, desktopMode: editor.desktopMode, contextWindow: editor.contextWindow, ...(app === 'codex' ? { codexContextWindow: editor.codexContextWindow, codexAutoCompact: editor.codexAutoCompact } : {}), thinking: editor.thinking, supportsImage: editor.supportsImage, websiteUrl: data.websiteUrl, category: data.category, icon: editor.icon, avatar: editor.avatar, iconColor: provider?.iconColor || '', endpointAutoSelect: data.endpointAutoSelect === 'on', commonConfigEnabled: data.commonConfigEnabled === 'on', isFullUrl: data.isFullUrl === 'on', promptCacheKey: data.promptCacheKey, promptCacheRouting: data.promptCacheRouting, codexFastMode: app === 'codex' ? !!editor.codexFastMode : false, dailyLimitUsd: data.dailyLimitUsd, monthlyLimitUsd: data.monthlyLimitUsd, envOverrides, requestHeaders, requestBody, ...(provider ? { id: provider.id, keepKey: !data.apiKey } : {}) };
       saving = true;
       const draft = editor;
       try {

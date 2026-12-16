@@ -6298,6 +6298,244 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.equal(lctrl.actTy, 0, '无 ParamActPose 的旧模型不叠加全身位移动画');
   });
 
+  await checkAsync('desk pet: generic Live2D outfits CRUD, normalization, clipPolicy, caching, and handStyle', async () => {
+    const live2dCore = require('../build/core/pet-live2d.js');
+    const L2D = require('../renderer/pet-live2d.js');
+    // 0) 功能总开关默认关闭（暂缓上线；恢复时改 src/core/desk-pet-model.ts 中 DESK_PET_OUTFITS_ENABLED = true 并同步此处断言）
+    assert.equal(model.DESK_PET_OUTFITS_ENABLED, false);
+    // 1) normalizeDeskPet for deskPetOutfits
+    assert.deepEqual(model.DESK_PET_DEFAULTS.deskPetOutfits, {});
+    const norm = model.normalizeDeskPet({
+      deskPetOutfits: {
+        'pet-a1b2c3d4': 'sport_tank_01',
+        'pet-00000001': '',
+        'pet-00000002': '../bad',
+        'squirrel': 'sport_tank_01',
+        'pet-ZZZZZZZZ': 'ok',
+        'pet-11223344': 'outfit-deadbeef',
+      },
+    });
+    assert.deepEqual(norm.deskPetOutfits, {
+      'pet-a1b2c3d4': 'sport_tank_01',
+      'pet-11223344': 'outfit-deadbeef',
+    });
+
+    // 2) Prepare base Live2D pet pack with 2 clips
+    const png1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    const png2 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const moc3 = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.alloc(64)]);
+    const moc3Alt = Buffer.concat([Buffer.from('MOC3', 'ascii'), Buffer.from([1, 2, 3, 4]), Buffer.alloc(60)]);
+    const webmBase = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84]), Buffer.from('webm', 'ascii'), Buffer.alloc(24)]);
+    const webmOutfit = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84]), Buffer.from('webm', 'ascii'), Buffer.from('OUTFIT'), Buffer.alloc(18)]);
+
+    const baseDir = path.join(root, 'outfit-base-pet');
+    fs.mkdirSync(path.join(baseDir, 'clips'), { recursive: true });
+    fs.writeFileSync(path.join(baseDir, 'c.moc3'), moc3);
+    fs.writeFileSync(path.join(baseDir, 'tex.png'), png1);
+    fs.writeFileSync(path.join(baseDir, 'preview.png'), png1);
+    fs.writeFileSync(path.join(baseDir, 'clips', 'wave.webm'), webmBase);
+    fs.writeFileSync(path.join(baseDir, 'clips', 'zipperResist.webm'), webmBase);
+    fs.writeFileSync(path.join(baseDir, 'c.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'c.moc3', Textures: ['tex.png'] } }));
+    fs.writeFileSync(path.join(baseDir, 'pet.json'), JSON.stringify({
+      name: 'OutfitHost',
+      desk: { scale: 0.8, offsetX: 10 },
+      live2d: {
+        model: 'c.model3.json',
+        scale: 1,
+        actionClips: { wave: 'clips/wave.webm', zipperResist: 'clips/zipperResist.webm' },
+      },
+    }));
+    const host = packs.importPetPack(baseDir);
+    assert.equal(packs.listPetPacks().find(p => p.id === host.id).outfits, undefined, '无服装宠物不附加 outfits 字段');
+    assert.deepEqual(packs.listPetOutfits(host.id), []);
+
+    // Non-Live2D pet rejection
+    const imgPetDir = path.join(root, 'outfit-img-pet');
+    fs.mkdirSync(imgPetDir, { recursive: true });
+    fs.writeFileSync(path.join(imgPetDir, 'idle.png'), png1);
+    fs.writeFileSync(path.join(imgPetDir, 'pet.json'), JSON.stringify({ name: 'ImgOnly', states: { idle: 'idle.png' } }));
+    const imgPet = packs.importPetPack(imgPetDir);
+    const badDir = path.join(root, 'outfit-bad');
+    fs.mkdirSync(badDir, { recursive: true });
+    assert.throws(() => packs.importPetOutfit(imgPet.id, badDir), /Live2D/);
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /outfit\.json/);
+
+    // Path traversal & invalid field rejections
+    fs.writeFileSync(path.join(badDir, 'outfit.json'), JSON.stringify({ name: 'Bad', type: 'model', model: '../escape.model3.json' }));
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /上级目录/);
+    fs.writeFileSync(path.join(badDir, 'outfit.json'), JSON.stringify({ name: 'Bad', type: 'textures', textures: ['../escape.png'] }));
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /上级目录/);
+    fs.writeFileSync(path.join(badDir, 'outfit.json'), JSON.stringify({ name: 'Bad', type: 'toggle', handStyle: { mode: 'invalid' } }));
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /handStyle\.mode/);
+    fs.writeFileSync(path.join(badDir, 'outfit.json'), JSON.stringify({ name: 'Bad', type: 'toggle', handStyle: { mode: 'bare', palette: { skin: 'url(x)' } } }));
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /颜色值/);
+    fs.writeFileSync(path.join(badDir, 'outfit.json'), JSON.stringify({ id: '../evil', name: 'Bad', type: 'toggle' }));
+    assert.throws(() => packs.importPetOutfit(host.id, badDir), /id/);
+
+    // 3) Import model outfit (native-only + fingerless handStyle + desk override)
+    const mDir = path.join(root, 'outfit-model-src');
+    fs.mkdirSync(mDir, { recursive: true });
+    fs.writeFileSync(path.join(mDir, 'o.moc3'), moc3Alt);
+    fs.writeFileSync(path.join(mDir, 'otex.png'), png2);
+    fs.writeFileSync(path.join(mDir, 'preview.png'), png2);
+    fs.writeFileSync(path.join(mDir, 'o.model3.json'), JSON.stringify({ Version: 3, FileReferences: { Moc: 'o.moc3', Textures: ['otex.png'] } }));
+    fs.writeFileSync(path.join(mDir, 'outfit.json'), JSON.stringify({
+      id: 'sport_tank',
+      name: 'Sport Tank',
+      type: 'model',
+      model: 'o.model3.json',
+      preview: 'preview.png',
+      clipPolicy: 'native-only',
+      disabledActions: ['zipperResist'],
+      desk: { offsetY: 14 },
+      live2dOverrides: { deskScale: 1.3 },
+      handStyle: {
+        mode: 'fingerless',
+        palette: { skin: '#fce1ca', accent: '#2563eb' },
+        wristBand: { color: '#111827', accent: '#2563eb', height: 3.5 },
+        cuffWidthRange: [10, 22],
+        overlapY: 4,
+      },
+    }));
+    const mOut = packs.importPetOutfit(host.id, mDir);
+    assert.equal(mOut.id, 'sport_tank');
+    assert.equal(mOut.type, 'model');
+    assert.ok(mOut.previewDataUrl && mOut.previewDataUrl.startsWith('data:image/png;base64,'));
+    // Duplicate id generates fresh outfit-xxxxxxxx
+    const mDup = packs.importPetOutfit(host.id, mDir);
+    assert.match(mDup.id, /^outfit-[a-f0-9]{8}$/);
+    assert.equal(packs.removePetOutfit(host.id, mDup.id), true);
+
+    const mBundle = packs.petLive2dData(host.id, 'sport_tank');
+    assert.ok(mBundle && Buffer.from(mBundle.moc3).equals(moc3Alt));
+    assert.equal(mBundle.outfitId, 'sport_tank');
+    assert.equal(mBundle.outfitType, 'model');
+    assert.equal(mBundle.actionClips, undefined, 'native-only 不下发基础动作视频');
+    assert.equal(mBundle.config.deskScale, 1.3);
+    assert.equal(mBundle.config.handStyle.mode, 'fingerless');
+    assert.equal(packs.petLive2dClip(host.id, 'clips/wave.webm', 'sport_tank'), null, 'native-only 禁止懒加载基础视频');
+
+    // 4) Import toggle outfit (inherit + skipBaseModel/skipBaseClips)
+    const tDir = path.join(root, 'outfit-toggle-src');
+    fs.mkdirSync(tDir, { recursive: true });
+    fs.writeFileSync(path.join(tDir, 'outfit.json'), JSON.stringify({
+      id: 'no_jacket',
+      name: 'No Jacket',
+      type: 'toggle',
+      clipPolicy: 'inherit',
+      partOpacities: { 'PartJacket*': 0 },
+      params: { ParamCoat: 0 },
+    }));
+    packs.importPetOutfit(host.id, tDir);
+    const tBundle = packs.petLive2dData(host.id, 'no_jacket', { skipBaseModel: true, skipBaseClips: true });
+    assert.equal(tBundle.reuseBaseModel, true);
+    assert.equal(tBundle.keepBaseClips, true);
+    assert.equal(tBundle.moc3.byteLength, 0);
+    assert.equal(tBundle.actionClips, undefined);
+
+    // 5) Import textures outfit (override-or-disable + outfit clip)
+    const xDir = path.join(root, 'outfit-tex-src');
+    fs.mkdirSync(path.join(xDir, 'clips'), { recursive: true });
+    fs.writeFileSync(path.join(xDir, 'alt.png'), png2);
+    fs.writeFileSync(path.join(xDir, 'clips', 'wave.webm'), webmOutfit);
+    fs.writeFileSync(path.join(xDir, 'outfit.json'), JSON.stringify({
+      id: 'recolor',
+      name: 'Recolor',
+      type: 'textures',
+      textures: ['alt.png'],
+      clipPolicy: 'override-or-disable',
+      actionClips: { wave: 'clips/wave.webm' },
+    }));
+    packs.importPetOutfit(host.id, xDir);
+    const xBundle = packs.petLive2dData(host.id, 'recolor', { skipBaseModel: true });
+    assert.equal(xBundle.reuseBaseModel, true);
+    assert.equal(xBundle.textures.length, 1);
+    assert.ok(Buffer.from(xBundle.textures[0].data).equals(png2));
+    assert.deepEqual(Object.keys(xBundle.actionClips), ['wave']);
+    assert.equal(xBundle.actionClips.wave.source, 'outfit');
+    const fetchedOutClip = packs.petLive2dClip(host.id, 'clips/wave.webm', 'recolor');
+    assert.ok(fetchedOutClip && Buffer.from(fetchedOutClip.data).equals(webmOutfit));
+    assert.equal(packs.petLive2dClip(host.id, 'clips/zipperResist.webm', 'recolor'), null, 'override-or-disable 拦截未覆盖的基础视频');
+
+    // 6) petLive2dClip cache avoids scanning unrelated clips + pet.json re-reads
+    const hostDir = path.join(packs.petsDir(), host.id);
+    assert.ok(live2dCore.readStoredLive2dConfigFast(hostDir));
+    const origOpen = fs.openSync;
+    let openCalls = 0;
+    fs.openSync = function (...args) { openCalls++; return origOpen.apply(this, args); };
+    try {
+      const c = packs.petLive2dClip(host.id, 'clips/wave.webm');
+      assert.ok(c && Buffer.from(c.data).equals(webmBase));
+    } finally {
+      fs.openSync = origOpen;
+    }
+    assert.ok(openCalls <= 1, `petLive2dClip 命中清单缓存后不应扫描其余文件（openCalls=${openCalls}）`);
+
+    // 7) Live2dController persistent partOpacities + restore & Live2dView handStyle modes
+    const pIds = ['ParamAngleX', 'ParamCoat'];
+    const mockModel = {
+      parameters: { count: 2, ids: pIds, values: new Float32Array([0, 1]), defaultValues: new Float32Array([0, 1]), minimumValues: new Float32Array([-30, 0]), maximumValues: new Float32Array([30, 1]) },
+      parts: { count: 2, ids: ['PartJacketA', 'PartHead'], opacities: new Float32Array([1, 1]) },
+      drawables: { count: 0, ids: [], opacities: new Float32Array(0) },
+      update() {},
+    };
+    const oCtrl = new L2D.Live2dController(mockModel, { modelJson: { FileReferences: {} }, config: { eyeBlink: false, breath: false }, expressions: {}, motions: {} });
+    oCtrl.applyOutfitConfig({ eyeBlink: false, breath: false, partOpacities: { 'PartJacket*': 0 }, params: { ParamCoat: 0 } });
+    assert.equal(mockModel.parts.opacities[0], 0);
+    assert.equal(mockModel.parts.opacities[1], 1);
+    assert.equal(mockModel.parameters.values[1], 0);
+    oCtrl.applyOutfitConfig({ eyeBlink: false, breath: false });
+    assert.equal(mockModel.parts.opacities[0], 1, '切回默认服装后恢复被覆盖的部件不透明度');
+    const oCtrl2 = new L2D.Live2dController(mockModel, { modelJson: { FileReferences: {} }, config: {}, expressions: {}, motions: {} });
+    oCtrl.deskBlend = 0.85; oCtrl.lookX = 0.4;
+    oCtrl2.copyContinuityFrom(oCtrl);
+    assert.equal(oCtrl2.deskBlend, 0.85);
+    assert.equal(oCtrl2.lookX, 0.4);
+
+    // Live2dView disabledActions + paintArticulatedHands across all 4 modes
+    const view = new L2D.Live2dView(null);
+    view.status = 'ready'; view.model = mockModel; view.ctrl = oCtrl; view.gl = { isContextLost: () => false };
+    view.actionClips.set('wave', { key: 'wave', failed: false, durationMs: 1000 });
+    view.actionClips.set('zipperResist', { key: 'zipperResist', failed: false, durationMs: 1000 });
+    view.disabledActions = new Set(['zipperResist']);
+    assert.equal(view.hasActionClip('wave'), true);
+    assert.equal(view.hasActionClip('zipperResist'), false);
+    assert.deepEqual(Object.keys(view.actionClipDurations()), ['wave']);
+    const noop = () => {};
+    const fills = [];
+    const mockCtx = {
+      globalAlpha: 1, lineJoin: '', lineCap: '', lineWidth: 1, strokeStyle: '',
+      set fillStyle(v) { fills.push(v); }, get fillStyle() { return fills[fills.length - 1]; },
+      save: noop, restore: noop, beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop,
+      quadraticCurveTo: noop, arc: noop, ellipse: noop, rect: noop, roundRect: noop,
+      fill: noop, stroke: noop, fillRect: noop, clip: noop, translate: noop, rotate: noop, scale: noop,
+      createLinearGradient: () => ({ addColorStop: noop }),
+    };
+    const mkJoint = () => ({ kx: 100, ky: 180, pipX: 100, pipY: 184, dipX: 100, dipY: 188, tipX: 100, tipY: 192, bw: 4, tw: 3.2, press: 0.6, rawPress: 0.6 });
+    const mkHand = () => ({
+      sideSign: -1, isMouse: false, anc: { alpha: 1 }, wx: 100, wy: 175, palmW: 20, palmH: 8, wristHalfW: 8,
+      palmCx: 100, palmBaseY: 175, palmCy: 179, tiltRad: 0,
+      mcp: { index: { x: 96, y: 182 }, middle: { x: 99, y: 183 }, ring: { x: 102, y: 182 }, pinky: { x: 105, y: 180 } },
+      joints: { thumb: mkJoint(), index: mkJoint(), middle: mkJoint(), ring: mkJoint(), pinky: mkJoint() },
+    });
+    view._articulatedHandsReady = true; oCtrl.deskBlend = 1;
+    view._artFrameCache = { now: 123, hs: 1, left: mkHand(), right: mkHand() };
+    for (const mode of ['glove', 'fingerless', 'bare', 'paw']) {
+      fills.length = 0;
+      view.config = { handStyle: { mode, wristBand: { color: '#111827', accent: '#2563eb' }, palette: { skin: '#fce1ca', pad: '#f4a6b8' } } };
+      assert.equal(view.paintArticulatedHands(mockCtx, { now: 123 }), true, `handStyle ${mode} 绘制成功`);
+      assert.ok(fills.length > 0);
+    }
+
+    // 8) Cleanup & tamper check
+    assert.equal(packs.removePetOutfit(host.id, 'recolor'), true);
+    assert.equal(packs.listPetOutfits(host.id).length, 2);
+    assert.equal(packs.listPetPacks().find(p => p.id === host.id).outfits.length, 2);
+    assert.equal(packs.petPackImages(host.id).outfits.length, 2);
+    packs.removePetPack(host.id);
+    packs.removePetPack(imgPet.id);
+  });
+
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 临时目录删不掉不影响结果 */ }
   if (failed) process.exit(1);
   process.exit(0);

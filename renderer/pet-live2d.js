@@ -1510,6 +1510,8 @@
       if (parts?.count) {
         for (let i = 0; i < parts.count; i++) this.partIndex.set(parts.ids[i], i);
       }
+      this._defaultPartOpacities = parts?.opacities ? Float32Array.from(parts.opacities) : null;
+      this._appliedPartOverrides = new Set();
 
       // 合并自定义 paramMap 与默认候选表
       this.slots = {};
@@ -8011,8 +8013,101 @@
 
       // 部件互斥
       this._stepPose(dt);
+      // 服装/模型持久覆盖（partOpacities / params / expression），置于动作与互斥之后
+      this._applyOutfitOverrides();
 
       if (typeof this.model.update === 'function') this.model.update();
+    }
+
+    /** 切换 toggle / textures 服装时原地更新配置并恢复旧的部件覆盖。 */
+    applyOutfitConfig(nextConfig) {
+      const parts = this.model?.parts;
+      if (parts?.opacities && this._appliedPartOverrides?.size) {
+        for (const idx of this._appliedPartOverrides) {
+          parts.opacities[idx] = this._defaultPartOpacities ? this._defaultPartOpacities[idx] : 1;
+        }
+        this._appliedPartOverrides.clear();
+      }
+      this.config = nextConfig && typeof nextConfig === 'object' ? { ...nextConfig } : {};
+      this.frontMask = buildFrontMask(this.model, this.config.frontParts);
+      this.groundMask = buildFrontMask(this.model, this.config.groundParts);
+      this._handMap = null;
+      this._applyOutfitOverrides();
+      try { if (typeof this.model?.update === 'function') this.model.update(); } catch { /* ignore */ }
+    }
+
+    /** 在每帧动作与互斥之后持久施加服装的参数、表情与部件不透明度覆盖。 */
+    _applyOutfitOverrides() {
+      const cfg = this.config;
+      if (!cfg) return;
+      const p = this.model?.parameters;
+      if (p && cfg.params && typeof cfg.params === 'object') {
+        for (const [id, rawVal] of Object.entries(cfg.params)) {
+          const idx = this.paramIndex.get(id);
+          const v = Number(rawVal);
+          if (idx != null && Number.isFinite(v)) {
+            p.values[idx] = clamp(v, p.minimumValues[idx], p.maximumValues[idx]);
+          }
+        }
+      }
+      if (p && typeof cfg.expression === 'string' && cfg.expression) {
+        const key = this._resolveExpression(cfg.expression);
+        const expr = key ? this.expressions?.[key] : null;
+        if (expr && Array.isArray(expr.Parameters)) {
+          for (const param of expr.Parameters) {
+            const idx = this.paramIndex.get(param?.Id);
+            const v = Number(param?.Value);
+            if (idx == null || !Number.isFinite(v)) continue;
+            const blend = param.Blend || 'Add';
+            let cur = p.values[idx];
+            if (blend === 'Multiply') cur = cur * v;
+            else if (blend === 'Overwrite') cur = v;
+            else cur = cur + v;
+            p.values[idx] = clamp(cur, p.minimumValues[idx], p.maximumValues[idx]);
+          }
+        }
+      }
+      const parts = this.model?.parts;
+      if (parts?.opacities && cfg.partOpacities && typeof cfg.partOpacities === 'object') {
+        const entries = Object.entries(cfg.partOpacities);
+        for (let e = 0; e < entries.length; e++) {
+          const [pat, rawOp] = entries[e];
+          const op = clamp(Number(rawOp), 0, 1);
+          if (!Number.isFinite(op)) continue;
+          if (pat.endsWith('*')) {
+            const prefix = pat.slice(0, -1);
+            for (let i = 0; i < (parts.count || 0); i++) {
+              const id = parts.ids?.[i];
+              if (typeof id === 'string' && id.startsWith(prefix)) {
+                parts.opacities[i] = op;
+                this._appliedPartOverrides.add(i);
+              }
+            }
+          } else {
+            const idx = this.partIndex.get(pat);
+            if (idx != null) {
+              parts.opacities[idx] = op;
+              this._appliedPartOverrides.add(idx);
+            }
+          }
+        }
+      }
+    }
+
+    /** 双缓冲换装时从旧控制器继承镜头、视线、呼吸与桌面状态，避免切换瞬跳。 */
+    copyContinuityFrom(prev) {
+      if (!prev) return;
+      const keys = [
+        'deskBlend', 'deskPose', 'deskTarget', 'onDesk', 'lookX', 'lookY',
+        'elapsed', 'eyeOpen', 'nextBlinkAt', 'blinkPhase', 'miniEdge',
+        'privacy', 'privActive', 'workModeVal', 'r4WorkMode', 'r4SleepStage',
+        'deskLeanX', 'deskLeanY', 'deskLeanRad', 'deskLeanNorm', 'typeEnergy',
+        '_artLastPressedAt', 'hasStepped',
+      ];
+      for (const k of keys) {
+        if (prev[k] !== undefined) this[k] = prev[k];
+      }
+      if (prev.artHands) this.artHands = prev.artHands;
     }
 
     /** 更新真 10 指独立关节运动学：10 根手指各自独立按压/抬起/跟随键帽或鼠标按键，零离散猫爪硬切。 */
@@ -8367,12 +8462,19 @@
       this._articulatedHandsReady = false;
       this.order = [];
       this.packId = '';
+      this.outfitId = '';
+      this._hasPristineBaseModel = false;
+      this._baseClipsIntact = false;
+      this.clipPolicy = 'inherit';
+      this.disabledActions = new Set();
       this.config = null;
       this.status = 'idle'; // idle | loading | ready | missing-core | error
       this.error = '';
       this.coreSource = '';
       this.loadSeq = 0;
       this.lastBundle = null;
+      this._fetchCore = null;
+      this._fetchBundle = null;
 
       if (canvas && canvas.addEventListener) {
         this._onLost = (ev) => {
@@ -8399,22 +8501,24 @@
           this._onStatus?.(this.status, this.error);
         };
         this._onRestored = () => {
-          if (!this.lastBundle || !this.core) return;
-          const bundle = this.lastBundle;
-          const core = this.core;
-          const seq = ++this.loadSeq;
-          this._releaseModelResources();
-          this._mount(bundle, core, seq).then(() => {
-            if (seq !== this.loadSeq) return;
-            this._clipDirty = true;
-            this._onStatus?.(this.status, this.error);
-            this._onClipFrame?.('');
-          }).catch((err) => {
-            if (seq !== this.loadSeq) return;
-            this.status = 'error';
-            this.error = err?.message || 'WebGL restore failed';
-            this._onStatus?.(this.status, this.error);
-          });
+          if (!this.core || !this.packId || !this._fetchBundle || !this.config) return;
+          const prevOnStatus = this._onStatus;
+          this._hasPristineBaseModel = false;
+          this._baseClipsIntact = false;
+          this.load(this.packId, this.config, {
+            outfitId: this.outfitId,
+            fetchCore: this._fetchCore,
+            fetchBundle: this._fetchBundle,
+            fetchClip: this._fetchClip,
+            onClipFrame: this._onClipFrame,
+            onStatus: (st, err) => {
+              if (st === 'ready') {
+                this._clipDirty = true;
+                this._onClipFrame?.('');
+              }
+              prevOnStatus?.(st, err);
+            },
+          }).catch(() => undefined);
         };
         canvas.addEventListener('webglcontextlost', this._onLost);
         canvas.addEventListener('webglcontextrestored', this._onRestored);
@@ -8447,7 +8551,8 @@
     }
 
     hasActionClip(action) {
-      const c = action ? this.actionClips.get(action) : null;
+      if (!action || this.disabledActions?.has(action)) return false;
+      const c = this.actionClips.get(action);
       return Boolean(c && !c.failed);
     }
 
@@ -8457,6 +8562,7 @@
 
     resolveDirectTransition(fromAction, toAction) {
       if (!fromAction || !toAction || fromAction === toAction) return null;
+      if (this.disabledActions?.has(fromAction) || this.disabledActions?.has(toAction)) return null;
       const entry = this.actionTransitions.get(`${fromAction}->${toAction}`);
       if (entry && !entry.failed) return entry;
       return null;
@@ -8581,7 +8687,7 @@
     actionClipDurations() {
       const out = {};
       for (const [k, c] of this.actionClips) {
-        if (!c || c.failed) continue;
+        if (!c || c.failed || this.disabledActions?.has(k)) continue;
         const ms = c.durationMs || c.naturalDurationMs || 0;
         if (ms > 0) out[k] = ms;
       }
@@ -8726,35 +8832,23 @@
       this.maskH = mh;
     }
 
-    _releaseModelResources() {
+    _releaseClipEntry(c) {
+      if (!c) return;
       const gl = this.gl;
-      if (gl && !gl.isContextLost?.()) {
-        for (const t of this.textures) if (t) gl.deleteTexture(t);
-        if (this.bgTex?.tex) gl.deleteTexture(this.bgTex.tex);
-        if (this.workLaptopTex?.tex) gl.deleteTexture(this.workLaptopTex.tex);
-        for (const t of this.leftKeyTex.values()) if (t?.tex) gl.deleteTexture(t.tex);
-        for (const t of this.rightKeyTex.values()) if (t?.tex) gl.deleteTexture(t.tex);
-        for (const c of this.actionClips.values()) if (c?.tex) gl.deleteTexture(c.tex);
-        for (const c of this._transitionClipsByKey.values()) if (c?.tex) gl.deleteTexture(c.tex);
-        for (const b of this.uvBufs) if (b) gl.deleteBuffer(b);
-        for (const b of this.idxBufs) if (b) gl.deleteBuffer(b);
+      if (c.tex && gl && !gl.isContextLost?.()) {
+        try { gl.deleteTexture(c.tex); } catch { /* ignore */ }
       }
-      this.textures = [];
-      this.bgTex = null;
-      this.workLaptopTex = null;
-      this._workLaptopActive = false;
-      this.leftKeyTex.clear();
-      this.rightKeyTex.clear();
-      const releaseClipMedia = (c) => {
-        if (c?.video) {
-          try { c.video.pause(); c.video.removeAttribute('src'); c.video.load(); } catch { /* ignore */ }
-        }
-        if (c?.url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-          try { URL.revokeObjectURL(c.url); } catch { /* ignore */ }
-        }
-      };
-      for (const c of this.actionClips.values()) releaseClipMedia(c);
-      for (const c of this._transitionClipsByKey.values()) releaseClipMedia(c);
+      if (c.video) {
+        try { c.video.pause(); c.video.removeAttribute('src'); c.video.load(); } catch { /* ignore */ }
+      }
+      if (c.url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try { URL.revokeObjectURL(c.url); } catch { /* ignore */ }
+      }
+    }
+
+    _releaseClipPool() {
+      for (const c of this.actionClips.values()) this._releaseClipEntry(c);
+      for (const c of this._transitionClipsByKey.values()) this._releaseClipEntry(c);
       this.actionClips.clear();
       this.actionTransitions.clear();
       this._transitionClipsByKey.clear();
@@ -8770,6 +8864,30 @@
       this._absorbedWakeSerial = -1;
       this._absorbedFlopSerial = -1;
       this._clipDirty = false;
+      this._baseClipsIntact = false;
+    }
+
+    _releaseModelResources(opts = {}) {
+      const keepClips = opts.keepClips === true;
+      const gl = this.gl;
+      if (gl && !gl.isContextLost?.()) {
+        for (const t of this.textures) if (t) gl.deleteTexture(t);
+        if (this.bgTex?.tex) gl.deleteTexture(this.bgTex.tex);
+        if (!opts.keepWorkLaptop && this.workLaptopTex?.tex) gl.deleteTexture(this.workLaptopTex.tex);
+        for (const t of this.leftKeyTex.values()) if (t?.tex) gl.deleteTexture(t.tex);
+        for (const t of this.rightKeyTex.values()) if (t?.tex) gl.deleteTexture(t.tex);
+        for (const b of this.uvBufs) if (b) gl.deleteBuffer(b);
+        for (const b of this.idxBufs) if (b) gl.deleteBuffer(b);
+      }
+      this.textures = [];
+      this.bgTex = null;
+      if (!opts.keepWorkLaptop) {
+        this.workLaptopTex = null;
+        this._workLaptopActive = false;
+      }
+      this.leftKeyTex.clear();
+      this.rightKeyTex.clear();
+      if (!keepClips) this._releaseClipPool();
       this.uvBufs = [];
       this.idxBufs = [];
       this.order = [];
@@ -8785,6 +8903,7 @@
         this.moc = null;
       }
       this.ctrl = null;
+      this._hasPristineBaseModel = false;
       this._fingerStickerMask = null;
       this._leftFingerStickers = null;
       this._rightFingerStickers = null;
@@ -8797,8 +8916,14 @@
       this.loadSeq++;
       this._releaseModelResources();
       this.packId = '';
+      this.outfitId = '';
+      this.clipPolicy = 'inherit';
+      this.disabledActions = new Set();
       this.config = null;
       this.lastBundle = null;
+      this._fetchCore = null;
+      this._fetchBundle = null;
+      this._fetchClip = null;
       this.status = 'idle';
       this.error = '';
       if (this.canvas && (this.canvas.width !== 0 || this.canvas.height !== 0)) {
@@ -8829,21 +8954,41 @@
 
     async load(packId, config, loaders) {
       const seq = ++this.loadSeq;
-      this._releaseModelResources();
-      this.packId = packId || '';
-      this.config = config || null;
-      this.lastBundle = null;
+      const outfitId = typeof loaders?.outfitId === 'string' ? loaders.outfitId : '';
+      const hotSwap = Boolean(
+        loaders?.hotSwap
+        && this.ready
+        && packId
+        && this.packId === packId
+        && this.core
+        && this.gl
+        && !this.gl.isContextLost?.()
+      );
       this._onClipFrame = typeof loaders?.onClipFrame === 'function' ? loaders.onClipFrame : null;
       this._onStatus = typeof loaders?.onStatus === 'function' ? loaders.onStatus : null;
       this._fetchClip = typeof loaders?.fetchClip === 'function' ? loaders.fetchClip : null;
-      this.status = 'loading';
-      this.error = '';
+      this._fetchCore = typeof loaders?.fetchCore === 'function' ? loaders.fetchCore : null;
+      this._fetchBundle = typeof loaders?.fetchBundle === 'function' ? loaders.fetchBundle : null;
       if (!packId || !config || !loaders?.fetchBundle) {
+        this._releaseModelResources();
+        this.packId = '';
+        this.outfitId = '';
+        this.config = null;
         this.status = 'idle';
+        this.error = '';
         return false;
       }
+      if (!hotSwap) {
+        this._releaseModelResources();
+        this.packId = packId;
+        this.outfitId = outfitId;
+        this.config = config;
+        this.lastBundle = null;
+        this.status = 'loading';
+        this.error = '';
+      }
       try {
-        const coreRes = await ensureCore(() => loaders.fetchCore?.(packId));
+        const coreRes = hotSwap ? { core: this.core, source: this.coreSource } : await ensureCore(() => loaders.fetchCore?.(packId));
         if (seq !== this.loadSeq) return false;
         if (!coreRes.core) {
           this.status = coreRes.reason === 'missing-core' ? 'missing-core' : 'error';
@@ -8853,18 +8998,27 @@
         }
         this.core = coreRes.core;
         this.coreSource = coreRes.source || '';
-        const bundle = await loaders.fetchBundle(packId);
+        const fetchOpts = hotSwap
+          ? { skipBaseClips: this._baseClipsIntact, skipBaseModel: this._hasPristineBaseModel }
+          : undefined;
+        const bundle = await loaders.fetchBundle(packId, outfitId, fetchOpts);
         if (seq !== this.loadSeq) return false;
-        if (!bundle || !bundle.moc3) {
+        if (!bundle || (!bundle.reuseBaseModel && !bundle.moc3)) {
+          if (hotSwap) return false;
           this.status = 'error';
           this.error = '读取 Live2D 模型数据失败';
           loaders.onStatus?.(this.status, this.error);
           return false;
         }
-        await this._mount(bundle, coreRes.core, seq);
+        this.packId = packId;
+        await this._mount(bundle, coreRes.core, seq, { hotSwap });
         if (seq !== this.loadSeq) return false;
       } catch (err) {
         if (seq !== this.loadSeq) return false;
+        if (hotSwap) {
+          if (typeof console !== 'undefined' && console.warn) console.warn('[TokenPulse Live2D hotSwap]', err);
+          return false;
+        }
         this.status = 'error';
         this.error = err?.message || 'Live2D 模型加载失败';
         if (typeof console !== 'undefined' && console.warn) console.warn('[TokenPulse Live2D]', this.error, err);
@@ -8875,88 +9029,10 @@
       return this.ready;
     }
 
-    async _mount(bundle, core, seq = this.loadSeq) {
-      const bongoRes = bundle?.resources || null;
-      const leftEntries = bongoRes?.leftKeys ? Object.entries(bongoRes.leftKeys) : [];
-      const rightEntries = bongoRes?.rightKeys ? Object.entries(bongoRes.rightKeys) : [];
-      const [imgs, bgImg, workLaptopImg, leftImgs, rightImgs] = await Promise.all([
-        Promise.all((bundle.textures || []).map((t) => loadImageFromBytes(t.data, t.mime))),
-        bongoRes?.background ? loadImageFromBytes(bongoRes.background.data, bongoRes.background.mime) : Promise.resolve(null),
-        bundle?.workLaptopOverlay ? loadImageFromBytes(bundle.workLaptopOverlay.data, bundle.workLaptopOverlay.mime) : Promise.resolve(null),
-        Promise.all(leftEntries.map(([, a]) => loadImageFromBytes(a.data, a.mime))),
-        Promise.all(rightEntries.map(([, a]) => loadImageFromBytes(a.data, a.mime))),
-      ]);
-      if (seq !== this.loadSeq) return;
-      if (this.model || this.moc || this.actionClips.size || this._transitionClipsByKey.size) this._releaseModelResources();
-
-      const mocBytes = bundle.moc3 instanceof Uint8Array ? bundle.moc3 : new Uint8Array(bundle.moc3);
-      const ab = mocBytes.buffer.slice(mocBytes.byteOffset, mocBytes.byteOffset + mocBytes.byteLength);
-      const moc = core.Moc.fromArrayBuffer(ab);
-      if (!moc) throw new Error('无法解析 .moc3（可能版本高于当前 live2dcubismcore.min.js）');
-      const model = core.Model.fromMoc(moc);
-      if (!model) {
-        try { (moc.release || moc._release)?.call(moc); } catch { /* ignore */ }
-        throw new Error('无法创建 Live2D 模型实例');
-      }
-
-      const gl = this._initGl();
-      this.flags = flagChecks(core);
-      this.moc = moc;
-      this.model = model;
-      this.lastBundle = bundle;
-      this.config = bundle.config || this.config;
-      this.ctrl = new Live2dController(model, bundle);
-      this._detectFingerStickers();
-
-      // 上传预乘 Alpha 贴图（2 的幂次自动生成 mipmap，非 2 的幂次用 LINEAR + CLAMP_TO_EDGE）
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-      const isPow2 = (n) => n > 0 && (n & (n - 1)) === 0;
-      const uploadTex = (img) => {
-        const tex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-        const w = img.naturalWidth || img.width || 0;
-        const h = img.naturalHeight || img.height || 0;
-        if (isPow2(w) && isPow2(h)) {
-          gl.generateMipmap(gl.TEXTURE_2D);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-        } else {
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        }
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        return { tex, w, h };
-      };
-      this.textures = imgs.map((img) => uploadTex(img).tex);
-      this.bgTex = bgImg ? uploadTex(bgImg) : null;
-      this.workLaptopTex = workLaptopImg ? uploadTex(workLaptopImg) : null;
-      this._workLaptopActive = false;
-      this.leftKeyTex.clear();
-      for (let i = 0; i < leftEntries.length; i++) this.leftKeyTex.set(leftEntries[i][0], uploadTex(leftImgs[i]));
-      this.rightKeyTex.clear();
-      for (let i = 0; i < rightEntries.length; i++) this.rightKeyTex.set(rightEntries[i][0], uploadTex(rightImgs[i]));
-
-      // 为每个 Drawable 预上传静态 UV 与三角形索引缓冲
-      const d = model.drawables;
-      this.uvBufs = new Array(d.count);
-      this.idxBufs = new Array(d.count);
-      this.order = new Array(d.count);
-      for (let i = 0; i < d.count; i++) {
-        this.order[i] = i;
-        const uv = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, uv);
-        gl.bufferData(gl.ARRAY_BUFFER, d.vertexUvs[i], gl.STATIC_DRAW);
-        this.uvBufs[i] = uv;
-
-        const ib = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, d.indices[i], gl.STATIC_DRAW);
-        this.idxBufs[i] = ib;
-      }
-
-      // 挂载与 Live2D 同舞台坐标系对齐的可选透明动作片段与 A → B 直达过渡片段（WebM VP9+Alpha / 动图）
+    _syncClipPool(bundle, keepBaseClips) {
+      const nextCfg = bundle?.config || this.config || {};
+      this.clipPolicy = nextCfg.clipPolicy || 'inherit';
+      this.disabledActions = new Set(Array.isArray(nextCfg.disabledActions) ? nextCfg.disabledActions : []);
       const canMountMedia = typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
       const mountClipItem = (mapRef, storageKey, item, extra = {}) => {
         if (!item) return null;
@@ -8972,6 +9048,7 @@
           key: storageKey,
           path: String(item.path || ''),
           relUrl: String(item.relUrl || ''),
+          source: item.source === 'outfit' ? 'outfit' : 'base',
           mime,
           url: '',
           video: null,
@@ -9002,7 +9079,47 @@
         }
         return entry;
       };
+
       const clipMap = bundle?.actionClips || null;
+      const transMap = bundle?.actionTransitions || null;
+      if (keepBaseClips) {
+        if (clipMap && canMountMedia) {
+          for (const [key, item] of Object.entries(clipMap)) {
+            if (!item || (!item.data && !item.lazy && !item.relUrl)) continue;
+            const old = this.actionClips.get(key);
+            if (old) this._releaseClipEntry(old);
+            const entry = mountClipItem(this.actionClips, key, item, { isTransition: false });
+            if (entry) {
+              const parsed = parseDirectTransitionKey(key);
+              if (parsed) this.actionTransitions.set(`${parsed.from}->${parsed.to}`, entry);
+            }
+          }
+        }
+        if (transMap && canMountMedia) {
+          for (const [rawPairKey, item] of Object.entries(transMap)) {
+            if (!item || (!item.data && !item.lazy && !item.relUrl)) continue;
+            const parsed = parseDirectTransitionKey(rawPairKey);
+            if (!parsed) continue;
+            const pairKey = `${parsed.from}->${parsed.to}`;
+            const storageKey = `tr:${pairKey}`;
+            const old = this._transitionClipsByKey.get(storageKey);
+            if (old) this._releaseClipEntry(old);
+            const entry = mountClipItem(this._transitionClipsByKey, storageKey, item, { isTransition: true });
+            if (entry) this.actionTransitions.set(pairKey, entry);
+          }
+        }
+        if (this._clipPlay?.active && !this.hasActionClip(this._clipPlay.action)) {
+          this._pauseActiveClip();
+          this._clipPlay = null;
+        }
+        const hasOutfitOverride = Boolean((clipMap && Object.keys(clipMap).length) || (transMap && Object.keys(transMap).length));
+        this._baseClipsIntact = this._baseClipsIntact && !hasOutfitOverride;
+        return;
+      }
+
+      if (this.actionClips.size || this._transitionClipsByKey.size || this._clipPlay) {
+        this._releaseClipPool();
+      }
       if (clipMap && canMountMedia) {
         for (const [key, item] of Object.entries(clipMap)) {
           if (!item || (!item.data && !item.lazy && !item.relUrl)) continue;
@@ -9015,7 +9132,6 @@
           }
         }
       }
-      const transMap = bundle?.actionTransitions || null;
       if (transMap && canMountMedia) {
         for (const [rawPairKey, item] of Object.entries(transMap)) {
           if (!item || (!item.data && !item.lazy && !item.relUrl)) continue;
@@ -9027,7 +9143,147 @@
           if (entry) this.actionTransitions.set(pairKey, entry);
         }
       }
+      const oid = typeof bundle?.outfitId === 'string' ? bundle.outfitId : '';
+      const hasOutfitOverride = Boolean(
+        Object.values(clipMap || {}).some((c) => c?.source === 'outfit')
+        || Object.values(transMap || {}).some((c) => c?.source === 'outfit')
+      );
+      this._baseClipsIntact = this.clipPolicy === 'inherit' && (!oid || (this.disabledActions.size === 0 && !hasOutfitOverride));
+    }
 
+    async _mount(bundle, core, seq = this.loadSeq, mountOpts = {}) {
+      const hotSwap = mountOpts.hotSwap === true;
+      const keepBaseClips = Boolean(hotSwap && bundle?.keepBaseClips);
+      const keepWorkLaptop = Boolean(hotSwap && bundle?.keepWorkLaptop && !bundle?.workLaptopOverlay);
+      const reuseBaseModel = Boolean(hotSwap && bundle?.reuseBaseModel && this.model && this.ctrl && this.gl && !this.gl.isContextLost?.());
+      const nextOutfitId = typeof bundle?.outfitId === 'string' ? bundle.outfitId : '';
+      const nextConfig = bundle?.config || this.config;
+
+      const isPow2 = (n) => n > 0 && (n & (n - 1)) === 0;
+      const uploadTex = (gl, img) => {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        const w = img.naturalWidth || img.width || 0;
+        const h = img.naturalHeight || img.height || 0;
+        if (isPow2(w) && isPow2(h)) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        } else {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        }
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return { tex, w, h };
+      };
+
+      // 快路径：toggle / textures 服装或切回同模型默认态，复用现有 .moc3 零重载
+      if (reuseBaseModel) {
+        const repTex = bundle.outfitType === 'textures' && Array.isArray(bundle.textures) && bundle.textures.length ? bundle.textures : [];
+        const [imgs, workLaptopImg] = await Promise.all([
+          Promise.all(repTex.map((t) => loadImageFromBytes(t.data, t.mime))),
+          (!keepWorkLaptop && bundle?.workLaptopOverlay) ? loadImageFromBytes(bundle.workLaptopOverlay.data, bundle.workLaptopOverlay.mime) : Promise.resolve(null),
+        ]);
+        if (seq !== this.loadSeq) return;
+        const gl = this.gl;
+        if (imgs.length) {
+          const oldTex = this.textures;
+          this.textures = imgs.map((img) => uploadTex(gl, img).tex);
+          for (const t of oldTex) if (t) gl.deleteTexture(t);
+          this._hasPristineBaseModel = false;
+        } else {
+          this._hasPristineBaseModel = !nextOutfitId || bundle.outfitType === 'toggle';
+        }
+        if (!keepWorkLaptop) {
+          if (this.workLaptopTex?.tex) gl.deleteTexture(this.workLaptopTex.tex);
+          this.workLaptopTex = workLaptopImg ? uploadTex(gl, workLaptopImg) : null;
+          this._workLaptopActive = false;
+        }
+        this.config = nextConfig;
+        this.outfitId = nextOutfitId;
+        this.lastBundle = null;
+        this.ctrl.applyOutfitConfig(nextConfig);
+        this._detectFingerStickers();
+        this._syncClipPool(bundle, keepBaseClips);
+        this.status = 'ready';
+        this.error = '';
+        return;
+      }
+
+      const bongoRes = bundle?.resources || null;
+      const leftEntries = bongoRes?.leftKeys ? Object.entries(bongoRes.leftKeys) : [];
+      const rightEntries = bongoRes?.rightKeys ? Object.entries(bongoRes.rightKeys) : [];
+      const [imgs, bgImg, workLaptopImg, leftImgs, rightImgs] = await Promise.all([
+        Promise.all((bundle.textures || []).map((t) => loadImageFromBytes(t.data, t.mime))),
+        bongoRes?.background ? loadImageFromBytes(bongoRes.background.data, bongoRes.background.mime) : Promise.resolve(null),
+        (!keepWorkLaptop && bundle?.workLaptopOverlay) ? loadImageFromBytes(bundle.workLaptopOverlay.data, bundle.workLaptopOverlay.mime) : Promise.resolve(null),
+        Promise.all(leftEntries.map(([, a]) => loadImageFromBytes(a.data, a.mime))),
+        Promise.all(rightEntries.map(([, a]) => loadImageFromBytes(a.data, a.mime))),
+      ]);
+      if (seq !== this.loadSeq) return;
+
+      // 在旧模型仍保持显示的情况下先解析新 .moc3 与创建新模型（失败时不破坏旧帧）
+      const mocBytes = bundle.moc3 instanceof Uint8Array ? bundle.moc3 : new Uint8Array(bundle.moc3);
+      const ab = mocBytes.buffer.slice(mocBytes.byteOffset, mocBytes.byteOffset + mocBytes.byteLength);
+      const moc = core.Moc.fromArrayBuffer(ab);
+      if (!moc) throw new Error('无法解析 .moc3（可能版本高于当前 live2dcubismcore.min.js）');
+      const model = core.Model.fromMoc(moc);
+      if (!model) {
+        try { (moc.release || moc._release)?.call(moc); } catch { /* ignore */ }
+        throw new Error('无法创建 Live2D 模型实例');
+      }
+
+      const gl = this._initGl();
+      const prevCtrl = hotSwap ? this.ctrl : null;
+      if (this.model || this.moc || this.actionClips.size || this._transitionClipsByKey.size) {
+        this._releaseModelResources({ keepClips: keepBaseClips, keepWorkLaptop });
+      }
+
+      this.flags = flagChecks(core);
+      this.moc = moc;
+      this.model = model;
+      this.lastBundle = null;
+      this.config = nextConfig;
+      this.outfitId = nextOutfitId;
+      this._hasPristineBaseModel = !nextOutfitId || bundle.outfitType === 'toggle';
+      this.ctrl = new Live2dController(model, bundle);
+      if (prevCtrl) this.ctrl.copyContinuityFrom(prevCtrl);
+      this.ctrl._applyOutfitOverrides();
+      this._detectFingerStickers();
+
+      this.textures = imgs.map((img) => uploadTex(gl, img).tex);
+      this.bgTex = bgImg ? uploadTex(gl, bgImg) : null;
+      if (!keepWorkLaptop) {
+        this.workLaptopTex = workLaptopImg ? uploadTex(gl, workLaptopImg) : null;
+        this._workLaptopActive = false;
+      }
+      this.leftKeyTex.clear();
+      for (let i = 0; i < leftEntries.length; i++) this.leftKeyTex.set(leftEntries[i][0], uploadTex(gl, leftImgs[i]));
+      this.rightKeyTex.clear();
+      for (let i = 0; i < rightEntries.length; i++) this.rightKeyTex.set(rightEntries[i][0], uploadTex(gl, rightImgs[i]));
+
+      // 为每个 Drawable 预上传静态 UV 与三角形索引缓冲
+      const d = model.drawables;
+      this.uvBufs = new Array(d.count);
+      this.idxBufs = new Array(d.count);
+      this.order = new Array(d.count);
+      for (let i = 0; i < d.count; i++) {
+        this.order[i] = i;
+        const uv = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, uv);
+        gl.bufferData(gl.ARRAY_BUFFER, d.vertexUvs[i], gl.STATIC_DRAW);
+        this.uvBufs[i] = uv;
+
+        const ib = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, d.indices[i], gl.STATIC_DRAW);
+        this.idxBufs[i] = ib;
+      }
+
+      this._syncClipPool(bundle, keepBaseClips);
       this.status = 'ready';
       this.error = '';
     }
@@ -9141,7 +9397,8 @@
       const seq = this.loadSeq;
       if (entry.path && this._fetchClip && this.packId) {
         entry.loading = true;
-        Promise.resolve(this._fetchClip(this.packId, entry.path)).then((res) => {
+        const clipOutfit = entry.source === 'outfit' ? this.outfitId : '';
+        Promise.resolve(this._fetchClip(this.packId, entry.path, clipOutfit)).then((res) => {
           entry.loading = false;
           if (seq !== this.loadSeq || mapRef.get(entry.key) !== entry) return;
           if (!res || !res.data) {
@@ -10361,6 +10618,13 @@
         p.values.set(saved);
         try { m.update(); } catch { /* ignore */ }
       }
+      if (!this._articulatedHandsReady) {
+        const hsCfg = this.config?.handStyle;
+        if (Array.isArray(hsCfg?.wristAnchorL) && Array.isArray(hsCfg?.wristAnchorR)) {
+          this._articulatedHandsReady = true;
+          this._handCalibKey = '';
+        }
+      }
       if (this._articulatedHandsReady) this._ensureHandProjectionCalib();
     }
 
@@ -10479,10 +10743,37 @@
 
     /** 采样指定手在当前帧的实时袖口中心与可见度（精确投影 Live2D 网格顶点，像素级咬合袖口无接缝）。 */
     _sampleWristAnchor(side, tf) {
+      const hsCfg = this.config?.handStyle;
+      const [cuffMin, cuffMax] = Array.isArray(hsCfg?.cuffWidthRange) && hsCfg.cuffWidthRange.length === 2
+        ? [Number(hsCfg.cuffWidthRange[0]) || 12, Number(hsCfg.cuffWidthRange[1]) || 26]
+        : [12, 26];
       const hoverIdx = side === 'left' ? this._leftHoverIdx : this._rightHoverIdx;
       const stickers = side === 'left' ? this._leftFingerStickers : this._rightFingerStickers;
       const d = this.model?.drawables;
-      if (!d || hoverIdx < 0 || !stickers?.length) return null;
+      if (!d || hoverIdx < 0 || !stickers?.length) {
+        const explicit = side === 'left' ? hsCfg?.wristAnchorL : hsCfg?.wristAnchorR;
+        if (Array.isArray(explicit) && explicit.length === 2 && this.ctrl) {
+          const alpha = clamp(Number(this.ctrl.deskBlend) || 0, 0, 1);
+          if (alpha <= 0.02) return null;
+          const xSlot = side === 'left' ? 'handLX' : 'handRX';
+          const ySlot = side === 'left' ? 'handLY' : 'handRY';
+          const p = this.model?.parameters;
+          const xi = this.ctrl.slots?.[xSlot]?.[0];
+          const yi = this.ctrl.slots?.[ySlot]?.[0];
+          const sx = (xi != null && p) ? (p.values[xi] - (p.defaultValues?.[xi] ?? explicit[0]) + explicit[0]) : explicit[0];
+          const sy = (yi != null && p) ? (p.values[yi] - (p.defaultValues?.[yi] ?? explicit[1]) + explicit[1]) : explicit[1];
+          const { leanVec, scaleVec, leanPivotX, leanPivotY } = tf;
+          const dx = (sx - leanPivotX) * scaleVec[0];
+          const dy = (sy - leanPivotY) * scaleVec[1];
+          return {
+            wx: leanPivotX + leanVec[0] + dx * leanVec[2] - dy * leanVec[3],
+            wy: leanPivotY + leanVec[1] + dx * leanVec[3] + dy * leanVec[2],
+            cuffW: clamp((cuffMin + cuffMax) * 0.5, cuffMin, cuffMax),
+            alpha,
+          };
+        }
+        return null;
+      }
       let maxOp = 0;
       for (let k = 0; k < stickers.length; k++) {
         const op = d.opacities[stickers[k]] || 0;
@@ -10521,7 +10812,7 @@
       }
       const wristX = cnt > 0 ? sumX / cnt : (pts[0] || 0);
       const wristY = minY + spanY * 0.28;
-      const cuffW = cnt > 1 ? clamp(tx1 - tx0, 12, 26) : 17;
+      const cuffW = cnt > 1 ? clamp(tx1 - tx0, cuffMin, cuffMax) : clamp(17, cuffMin, cuffMax);
       return { wx: wristX, wy: wristY, cuffW, alpha: clamp(maxOp, 0, 1) };
     }
 
@@ -10762,6 +11053,22 @@
         : this._computeArtHandLayout(opts);
       if (!layout) return false;
       const hs = layout.hs;
+      const hsCfg = this.config?.handStyle && typeof this.config.handStyle === 'object' ? this.config.handStyle : null;
+      const handMode = hsCfg?.mode === 'fingerless' || hsCfg?.mode === 'bare' || hsCfg?.mode === 'paw' ? hsCfg.mode : 'glove';
+      const pal = hsCfg?.palette && typeof hsCfg.palette === 'object' ? hsCfg.palette : {};
+      const wristBand = hsCfg?.wristBand && typeof hsCfg.wristBand === 'object' && hsCfg.wristBand.color ? hsCfg.wristBand : null;
+      const overlapY = Number.isFinite(Number(hsCfg?.overlapY)) ? clamp(Number(hsCfg.overlapY), -4, 24) : 4.8;
+      const inkCol = pal.ink || (handMode === 'bare' ? '#2d201c' : '#0b0c10');
+      const skinCol = pal.skin || '#fce1ca';
+      const skinLight = pal.skinLight || '#fee4cd';
+      const skinShadow = pal.skinShadow || '#e6bfaa';
+      const gDark = pal.gloveDark || (handMode === 'paw' ? '#dfd4c9' : '#1c1b24');
+      const gBase = pal.gloveBase || (handMode === 'paw' ? '#f2ece6' : '#2b2936');
+      const gMid = pal.gloveMid || (handMode === 'paw' ? '#e7ddd3' : '#211f2b');
+      const gLight = pal.gloveLight || (handMode === 'paw' ? '#fffaf5' : '#3e4051');
+      const seamCol = pal.seam || '#191a27';
+      const accentCol = pal.accent || '#557bb7';
+      const padCol = pal.pad || '#f4a6b8';
 
       // 指节处稍宽，远端收细再过渡至圆形指腹。
       const knuckle = [0, 0.03, 0.17, 0.06, -0.16, -0.11, 0.08, 0.02, 0];
@@ -10808,32 +11115,97 @@
           ctx.fill();
           ctx.restore();
         }
-        // 2) 纤巧渐变填充主体（冷调炭黑，与深黑袖口保持清晰明度层次，按下指略提亮便于辨认）
-        const fg = ctx.createLinearGradient(j.kx, j.ky, j.tipX, j.tipY);
-        fg.addColorStop(0, '#282632');
-        fg.addColorStop(0.32, '#414254');
-        fg.addColorStop(0.55, '#20212f');
-        fg.addColorStop(0.76, '#313143');
-        fg.addColorStop(1, '#14141e');
-        buildTaperedFingerPath(j, 0);
-        ctx.fillStyle = fg;
-        ctx.fill();
+        // 2) 纤巧渐变填充主体（按 handStyle.mode 渲染 glove / fingerless / bare / paw）
+        if (handMode === 'glove') {
+          const fg = ctx.createLinearGradient(j.kx, j.ky, j.tipX, j.tipY);
+          fg.addColorStop(0, pal.gloveBase || '#282632');
+          fg.addColorStop(0.32, pal.gloveLight || '#414254');
+          fg.addColorStop(0.55, pal.gloveMid || '#20212f');
+          fg.addColorStop(0.76, pal.gloveBase || '#313143');
+          fg.addColorStop(1, pal.gloveTip || '#14141e');
+          buildTaperedFingerPath(j, 0);
+          ctx.fillStyle = fg;
+          ctx.fill();
+        } else if (handMode === 'fingerless') {
+          ctx.save();
+          buildTaperedFingerPath(j, 0);
+          ctx.clip();
+          const sg = ctx.createLinearGradient(j.kx, j.ky, j.tipX, j.tipY);
+          sg.addColorStop(0, skinShadow);
+          sg.addColorStop(0.45, skinCol);
+          sg.addColorStop(0.82, skinLight);
+          sg.addColorStop(1, skinShadow);
+          ctx.fillStyle = sg;
+          ctx.fillRect(Math.min(j.kx, j.tipX) - 10 * hs, Math.min(j.ky, j.tipY) - 10 * hs, Math.abs(j.tipX - j.kx) + 20 * hs, Math.abs(j.tipY - j.ky) + 20 * hs);
+          // 近节指套覆盖（至 t≈0.44）
+          const sx = lerp(j.kx, j.pipX, 0.85);
+          const sy = lerp(j.ky, j.pipY, 0.85);
+          const ddx = j.tipX - j.kx, ddy = j.tipY - j.ky;
+          const dlen = Math.hypot(ddx, ddy) || 1;
+          const nx = -ddy / dlen, ny = ddx / dlen;
+          const hw = j.bw * 1.1;
+          const bx = j.kx - (ddx / dlen) * 3 * hs, by = j.ky - (ddy / dlen) * 3 * hs;
+          const cg = ctx.createLinearGradient(bx, by, sx, sy);
+          cg.addColorStop(0, gDark);
+          cg.addColorStop(0.65, gBase);
+          cg.addColorStop(1, gLight);
+          ctx.fillStyle = cg;
+          ctx.beginPath();
+          ctx.moveTo(bx + nx * hw, by + ny * hw);
+          ctx.lineTo(sx + nx * hw, sy + ny * hw);
+          ctx.lineTo(sx - nx * hw, sy - ny * hw);
+          ctx.lineTo(bx - nx * hw, by - ny * hw);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = inkCol;
+          ctx.lineWidth = Math.max(0.7, 0.85 * hs);
+          ctx.beginPath();
+          ctx.moveTo(sx + nx * hw, sy + ny * hw);
+          ctx.lineTo(sx - nx * hw, sy - ny * hw);
+          ctx.stroke();
+          ctx.restore();
+          buildTaperedFingerPath(j, 0);
+        } else {
+          const bg = ctx.createLinearGradient(j.kx, j.ky, j.tipX, j.tipY);
+          if (handMode === 'bare') {
+            bg.addColorStop(0, skinShadow);
+            bg.addColorStop(0.35, skinCol);
+            bg.addColorStop(0.78, skinLight);
+            bg.addColorStop(1, skinShadow);
+          } else {
+            bg.addColorStop(0, gDark);
+            bg.addColorStop(0.4, gBase);
+            bg.addColorStop(0.85, gLight);
+            bg.addColorStop(1, gMid);
+          }
+          buildTaperedFingerPath(j, 0);
+          ctx.fillStyle = bg;
+          ctx.fill();
+          if (handMode === 'paw') {
+            ctx.fillStyle = padCol;
+            ctx.beginPath();
+            ctx.arc(j.tipX, j.tipY, j.tw * 0.28, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
         // 3) 细腻薄墨线勾边（清晰分指但不臃肿）
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
         ctx.lineWidth = ink;
-        ctx.strokeStyle = '#0b0c10';
+        ctx.strokeStyle = inkCol;
         ctx.stroke();
         // 4) 柔和动漫指背高光带（沿指背拱脊轻扫，赋予立体质感）
-        ctx.strokeStyle = `rgba(174, 194, 233, ${0.23 + 0.28 * j.rawPress})`;
+        ctx.strokeStyle = pal.highlight || (handMode === 'glove'
+          ? `rgba(174, 194, 233, ${0.23 + 0.28 * j.rawPress})`
+          : `rgba(255, 246, 236, ${0.28 + 0.22 * j.rawPress})`);
         ctx.lineWidth = Math.max(0.72, j.tw * 0.29);
         ctx.beginPath();
         ctx.moveTo(lerp(j.kx, j.pipX, 0.58) - 0.38 * hs, lerp(j.ky, j.pipY, 0.58));
         ctx.quadraticCurveTo(j.pipX - 0.4 * hs, j.pipY, lerp(j.pipX, j.tipX, 0.25), lerp(j.pipY, j.tipY, 0.25));
         ctx.stroke();
-        // 指腹边缘的冷色反光随落指深度变化。
+        // 指腹边缘的反光随落指深度变化。
         if (j.rawPress > 0.45) {
-          ctx.strokeStyle = `rgba(87, 161, 255, ${0.7 * smoothstep(0.45, 1, j.rawPress)})`;
+          ctx.strokeStyle = pal.pressGlow || `rgba(87, 161, 255, ${0.7 * smoothstep(0.45, 1, j.rawPress)})`;
           ctx.lineWidth = 0.9 * hs;
           ctx.beginPath();
           ctx.arc(j.tipX, j.tipY, j.tw * 0.32, 0.23 * Math.PI, 0.81 * Math.PI);
@@ -10853,7 +11225,7 @@
         ctx.ellipse(palmCx, palmBaseY + palmH * 1.05, palmW * 0.56, palmH * 0.52, tiltRad * 0.5, 0, Math.PI * 2);
         ctx.fill();
 
-        const wristTopY = wy - 4.8 * hs;
+        const wristTopY = wy - overlapY * hs;
         const wInner = { x: wx - wristHalfW * sideSign, y: wristTopY };
         const wOuter = { x: wx + wristHalfW * sideSign, y: wristTopY };
         const idx = mcp.index, mid = mcp.middle, rng = mcp.ring, pnk = mcp.pinky;
@@ -10877,22 +11249,28 @@
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
         ctx.lineWidth = inkOuter * 1.7;
-        ctx.strokeStyle = '#0b0c10';
+        ctx.strokeStyle = inkCol;
         ctx.stroke();
         for (const f of ART_FINGER_ORDER) {
           buildTaperedFingerPath(joints[f], inkOuter * 0.65);
-          ctx.fillStyle = '#0b0c10';
+          ctx.fillStyle = inkCol;
           ctx.fill();
         }
 
         // 3) 内侧拇指着色
         drawFingerShaded(joints.thumb);
 
-        // 4) 手背炭黑体积渐变填充（略带冷灰高光，与袖口分清层次）
+        // 4) 手背体积渐变填充
         const grad = ctx.createLinearGradient(palmCx, wristTopY, palmCx, palmBaseY + palmH * 1.15);
-        grad.addColorStop(0, '#1c1b24');
-        grad.addColorStop(0.46, '#2b2936');
-        grad.addColorStop(1, '#211f2b');
+        if (handMode === 'bare') {
+          grad.addColorStop(0, skinShadow);
+          grad.addColorStop(0.46, skinCol);
+          grad.addColorStop(1, skinLight);
+        } else {
+          grad.addColorStop(0, gDark);
+          grad.addColorStop(0.46, gBase);
+          grad.addColorStop(1, gMid);
+        }
         buildPalmPath();
         ctx.fillStyle = grad;
         ctx.fill();
@@ -10902,7 +11280,7 @@
         for (const f of four) drawFingerShaded(joints[f]);
 
         // 6) 手背顺着掌骨弧线覆盖指根，外侧收暗，内侧留一道折光。
-        ctx.fillStyle = '#282633';
+        ctx.fillStyle = handMode === 'bare' ? skinCol : (pal.gloveBase || (handMode === 'paw' ? gBase : '#282633'));
         ctx.beginPath();
         ctx.moveTo(idxSide.x, idxSide.y);
         ctx.quadraticCurveTo(mid.x, mid.y + 2.1 * hs, pnkSide.x, pnkSide.y);
@@ -10910,32 +11288,60 @@
         ctx.lineTo(idxSide.x + sideSign * hs, palmCy);
         ctx.closePath();
         ctx.fill();
-        ctx.fillStyle = '#3e4051';
+        ctx.fillStyle = handMode === 'bare' ? skinLight : gLight;
         ctx.beginPath();
         ctx.moveTo(idx.x, idx.y - 1.5 * hs);
         ctx.quadraticCurveTo(palmCx, palmCy - 2.8 * hs, rng.x + 1.5 * sideSign * hs, rng.y - 1.6 * hs);
         ctx.quadraticCurveTo(mid.x, mid.y - 0.1 * hs, idx.x, idx.y - 1.5 * hs);
         ctx.fill();
 
-        // 手背皮革拼缝顺着指根弯曲，内侧缝线接袖口的蓝色反光。
-        ctx.save();
-        ctx.translate(palmCx, palmCy);
-        ctx.rotate(tiltRad);
-        ctx.scale(sideSign * hs, hs);
-        ctx.strokeStyle = '#191a27';
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.moveTo(-8, 1.6);
-        ctx.quadraticCurveTo(-4, -3.4, 5.6, -1.4);
-        ctx.lineTo(7.7, 0.6);
-        ctx.stroke();
-        ctx.strokeStyle = '#557bb7';
-        ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.moveTo(-7.2, 1.8);
-        ctx.quadraticCurveTo(-6.0, 0.2, -3.3, -0.5);
-        ctx.stroke();
-        ctx.restore();
+        if (handMode === 'glove' || handMode === 'fingerless') {
+          // 手背拼缝顺着指根弯曲，内侧缝线带点缀反光。
+          ctx.save();
+          ctx.translate(palmCx, palmCy);
+          ctx.rotate(tiltRad);
+          ctx.scale(sideSign * hs, hs);
+          ctx.strokeStyle = seamCol;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.moveTo(-8, 1.6);
+          ctx.quadraticCurveTo(-4, -3.4, 5.6, -1.4);
+          ctx.lineTo(7.7, 0.6);
+          ctx.stroke();
+          ctx.strokeStyle = accentCol;
+          ctx.lineWidth = 0.9;
+          ctx.beginPath();
+          ctx.moveTo(-7.2, 1.8);
+          ctx.quadraticCurveTo(-6.0, 0.2, -3.3, -0.5);
+          ctx.stroke();
+          ctx.restore();
+        } else if (handMode === 'paw') {
+          ctx.fillStyle = padCol;
+          ctx.beginPath();
+          ctx.ellipse(palmCx, palmCy + 0.5 * hs, palmW * 0.22, palmH * 0.26, tiltRad, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 7) 可选护腕/手套腕带（如无指训练手套的钴蓝魔术贴腕带）
+        if (wristBand) {
+          const bandH = clamp(Number(wristBand.height ?? 3.6), 1, 16) * hs;
+          const bw = wristHalfW + 0.8 * hs;
+          const by = wristTopY + 0.6 * hs;
+          ctx.save();
+          ctx.fillStyle = wristBand.color;
+          ctx.strokeStyle = inkCol;
+          ctx.lineWidth = Math.max(0.75, 0.9 * hs);
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(wx - bw, by, bw * 2, bandH, 1.4 * hs);
+          else ctx.rect(wx - bw, by, bw * 2, bandH);
+          ctx.fill();
+          ctx.stroke();
+          if (wristBand.accent) {
+            ctx.fillStyle = wristBand.accent;
+            ctx.fillRect(wx - bw * 0.72, by + bandH * 0.28, bw * 1.44, Math.max(1, bandH * 0.44));
+          }
+          ctx.restore();
+        }
 
         ctx.restore();
       };

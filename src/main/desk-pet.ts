@@ -25,9 +25,9 @@ import { invalidateAntigravitySwarmCache, noteAntigravityFileChanged } from "../
 import { listPetSounds } from "../core/pet-sound-file";
 import { accountIdOf } from "../core/accounts";
 import { authFile, claudeProfileFile, readCliAccounts } from "../core/credentials";
-import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_STYLES, edgeReached, flingPath, GRID, gripOffset, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetGrip, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
+import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_PET_OUTFITS_ENABLED, DESK_STYLES, edgeReached, flingPath, GRID, gripOffset, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetGrip, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
 import { deskPackData, listDeskPacks } from "../core/desk-pack";
-import { live2dCoreStatus, petPackImages } from "../core/pet-pack";
+import { listPetOutfits, live2dCoreStatus, petPackImages } from "../core/pet-pack";
 import { DeskPetInputMonitor, type DeskPetInputEvent } from "./desk-pet-input";
 import { tr } from "./i18n";
 
@@ -486,7 +486,7 @@ export function deskPetView() {
   const quota = petQuota({ accounts: allPetAccounts() }, prefs.deskPetAccount, options.title, prefs.deskPetAccount ? undefined : petUsing());
   const running = activity?.running ?? [];
   return {
-    pet: prefs.deskPetKind, scale: prefs.deskPetScale, theme: prefs.theme, fidget: prefs.deskPetFidget, badge: prefs.deskPetBadge, fps: prefs.deskPetFps,
+    pet: prefs.deskPetKind, outfit: DESK_PET_OUTFITS_ENABLED && PACK_ID.test(prefs.deskPetKind) ? (prefs.deskPetOutfits?.[prefs.deskPetKind] || "") : "", outfitsEnabled: DESK_PET_OUTFITS_ENABLED, scale: prefs.deskPetScale, theme: prefs.theme, fidget: prefs.deskPetFidget, badge: prefs.deskPetBadge, fps: prefs.deskPetFps,
     desk: prefs.deskPetDesk !== false, deskStyle: prefs.deskPetDeskStyle || "white", privacy: prefs.deskPetPrivacy === true,
     sound: prefs.deskPetSound, volume: prefs.deskPetVolume, mute: prefs.deskPetMute,
     // 换成自己音频的提示音：种类 → 导入时间（变了宠物窗口重新要一次数据）
@@ -511,7 +511,11 @@ export function pushDeskPet(force = false) {
     if (lastQuota && lastQuota.id === id && view.mood === "empty" && lastQuota.mood !== "empty") sendEvent({ type: "alert", kind: "empty" });
     lastQuota = { id, quota: view.quota, mood: view.mood };
   }
-  if (view.pet !== lastKind) { lastKind = view.pet; pet.webContents.send("desk-pet-pack", PACK_ID.test(view.pet) ? petPackImages(view.pet) : null); }
+  if (view.pet !== lastKind) {
+    lastKind = view.pet;
+    const nextPack = PACK_ID.test(view.pet) ? petPackImages(view.pet) : null;
+    pet.webContents.send("desk-pet-pack", packForRenderer(nextPack, view.outfit));
+  }
   if (view.deskStyle !== lastDeskStyle || (force && DESK_PACK_ID.test(view.deskStyle))) {
     lastDeskStyle = view.deskStyle;
     pet.webContents.send("desk-pet-desk-pack", DESK_PACK_ID.test(view.deskStyle) ? deskPackData(view.deskStyle) : null);
@@ -528,6 +532,14 @@ function sendEvent(event: { type: "celebrate" } | { type: "restock"; from: numbe
   if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-event", event);
 }
 
+function packForRenderer(raw: ReturnType<typeof petPackImages>, activeOutfit: string) {
+  if (!raw) return null;
+  if (DESK_PET_OUTFITS_ENABLED) return { ...raw, activeOutfit };
+  const copy = { ...raw } as Record<string, unknown>;
+  delete copy.outfits;
+  return { ...copy, activeOutfit: "" };
+}
+
 /** 宠物窗口加载好了来要第一份数据。 */
 export function deskPetReady() {
   lastView = "";
@@ -538,7 +550,7 @@ export function deskPetReady() {
   if (view) lastView = JSON.stringify(view);
   return {
     view,
-    pack: view && PACK_ID.test(view.pet) ? petPackImages(view.pet) : null,
+    pack: packForRenderer(view && PACK_ID.test(view.pet) ? petPackImages(view.pet) : null, view?.outfit || ""),
     deskPack: view && DESK_PACK_ID.test(view.deskStyle) ? deskPackData(view.deskStyle) : null,
   };
 }
@@ -546,6 +558,18 @@ export function deskPetReady() {
 /** 设置页导入或移除 Live2D 核心文件后，通知桌宠窗口即时重载当前模型。 */
 export function notifyDeskPetLive2dCore() {
   if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-live2d-core", live2dCoreStatus());
+}
+
+/** 导入或删除服装后，若当前桌宠正显示该宠物，推送最新包元数据（含 outfits 列表）。 */
+export function notifyDeskPetPack(petId?: string) {
+  if (!DESK_PET_OUTFITS_ENABLED || !pet || pet.isDestroyed() || !options) return;
+  const prefs = options.prefs();
+  if (!PACK_ID.test(prefs.deskPetKind)) return;
+  if (petId && prefs.deskPetKind !== petId) return;
+  const nextPack = petPackImages(prefs.deskPetKind);
+  if (nextPack) {
+    pet.webContents.send("desk-pet-pack", { ...nextPack, activeOutfit: prefs.deskPetOutfits?.[prefs.deskPetKind] || "" });
+  }
 }
 
 /** 鼠标在不在宠物身上：在的时候接鼠标，不在的时候点击穿透到后面。 */
@@ -702,6 +726,26 @@ export function deskPetMenu() {
       })),
     ] : []),
   ];
+  const petOutfits = DESK_PET_OUTFITS_ENABLED && PACK_ID.test(prefs.deskPetKind) ? listPetOutfits(prefs.deskPetKind) : [];
+  const activeOutfit = DESK_PET_OUTFITS_ENABLED && PACK_ID.test(prefs.deskPetKind) ? (prefs.deskPetOutfits?.[prefs.deskPetKind] || "") : "";
+  const pickOutfit = (outfitId: string) => {
+    const next = { ...(o.prefs().deskPetOutfits || {}) };
+    if (outfitId) next[prefs.deskPetKind] = outfitId;
+    else delete next[prefs.deskPetKind];
+    o.savePrefs?.({ deskPetOutfits: next });
+  };
+  const outfitSubmenu = [
+    { label: tr("默认"), type: "radio" as const, checked: !activeOutfit, click: () => pickOutfit("") },
+    ...(petOutfits.length ? [
+      { type: "separator" as const },
+      ...petOutfits.map((item) => ({
+        label: item.name,
+        type: "radio" as const,
+        checked: activeOutfit === item.id,
+        click: () => pickOutfit(item.id),
+      })),
+    ] : []),
+  ];
   const menu = Menu.buildFromTemplate([
     { label: tr("查看额度"), click: () => openDeskPetBubble("quota") },
     { label: tr("查看任务"), click: () => openDeskPetBubble("tasks") },
@@ -711,8 +755,9 @@ export function deskPetMenu() {
       { label: tr("键鼠互动桌面"), type: "checkbox" as const, checked: prefs.deskPetDesk !== false, click: () => o.savePrefs?.({ deskPetDesk: prefs.deskPetDesk === false }) },
       ...(prefs.deskPetDesk !== false ? [
         { label: tr("键鼠样式"), submenu: styleSubmenu },
+        ...(petOutfits.length ? [{ label: tr("服装"), submenu: outfitSubmenu }] : []),
         { label: tr("隐私捂眼"), type: "checkbox" as const, checked: prefs.deskPetPrivacy === true, click: () => o.savePrefs?.({ deskPetPrivacy: !prefs.deskPetPrivacy }) },
-      ] : []),
+      ] : (petOutfits.length ? [{ label: tr("服装"), submenu: outfitSubmenu }] : [])),
       { type: "separator" as const },
     ] : []),
     prefs.deskPetMini

@@ -262,8 +262,8 @@ export function passSpeed(days = 7, now = Date.now()): PassSpeedRow[] {
       const via = speedVia(row);
       const app = String(row.app || ""), model = String(row.requestModel || row.model || "").slice(0, 120);
       if (!model) continue;
-      // 快速模式（Codex 的 priority / fast、Claude 的 fast）单独算，不和普通模式混在一起
-      const fast = row.tier === "priority" || row.tier === "fast";
+      // 快速模式（Codex 的 priority / fast / ultrafast、Claude 的 fast）单独算，不和普通模式混在一起
+      const fast = row.tier === "priority" || row.tier === "fast" || row.tier === "ultrafast";
       const effort = typeof row.effort === "string" ? row.effort.slice(0, 20) : "";
       const key = [app, model, fast ? "fast" : "", effort, via].join("\n");
       const group = groups.get(key) ?? { app, model, fast, effort, via, speeds: [], firsts: [], output: 0, lastAt: 0 };
@@ -323,7 +323,7 @@ function returnedIndex(name: string): Map<string, RouteReturned> | null {
       const num = (key: string) => (typeof row[key] === "number" && Number.isFinite(row[key] as number) && (row[key] as number) >= 0 ? { [key]: row[key] as number } : {});
       const timing: RouteTiming = { ...num("ms"), ...num("firstByteMs"), ...num("firstTokenMs"), ...num("tokensPerSec"), ...(typeof row.stream === "boolean" ? { stream: row.stream } : {}),
         ...(typeof row.path === "string" ? { path: row.path.slice(0, 200) } : {}), ...(row.pass === true ? { pass: true } : {}), ...(typeof row.provider === "string" ? { provider: row.provider.slice(0, 120) } : {}),
-        ...(row.tier === "priority" || row.tier === "fast" ? { fast: true } : {}) };
+        ...(row.tier === "priority" || row.tier === "fast" || row.tier === "ultrafast" ? { fast: true } : {}) };
       // 型号核验与计时相互独立：未返回型号也可测速，只有型号元数据时不能压掉日志估算。
       const measured = timing.ms != null || timing.firstByteMs != null || timing.firstTokenMs != null || timing.tokensPerSec != null;
       if (!returned && !measured) continue;

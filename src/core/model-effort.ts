@@ -1,5 +1,5 @@
 /** 思考等级是配置元数据，不是 reasoning token 数量。未知值不猜、不套用现时配置。 */
-export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "auto", "adaptive", "enabled", "disabled", "not_supported", "unknown"] as const;
+export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "auto", "adaptive", "enabled", "disabled", "not_supported", "unknown"] as const;
 export function normalizeEffort(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim().toLowerCase();

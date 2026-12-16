@@ -492,6 +492,7 @@
 .pv-codex-context-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .pv-codex-context-head b { font-size: 13px; }
 .pv-codex-context-head small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.pv-codex-context-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex: none; }
 .pv-codex-onem { flex: none; }
 .pv-codex-context-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .pv-codex-context-fields code { color: var(--muted); font-size: 11px; }

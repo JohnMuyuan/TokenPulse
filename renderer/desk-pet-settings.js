@@ -18,7 +18,7 @@
     { id: 'hamster', name: '仓鼠 · 豆豆', line: '腮帮子越鼓额度越多，干活时在跑轮里冲刺。' },
     { id: 'octopus', name: '章鱼 · 墨墨', line: '身体颜色表示额度，每条举起的触手抱着一个任务。' },
   ];
-  const S = { prefs: null, packs: [], deskPacks: [], deskPackData: {}, accounts: [], view: null, visible: false, images: {}, sounds: {}, live2dCore: { installed: false } };
+  const S = { prefs: null, packs: [], deskPacks: [], deskPackData: {}, outfits: {}, outfitsEnabled: false, accounts: [], view: null, visible: false, images: {}, sounds: {}, live2dCore: { installed: false } };
   const N = {};
   const SCALE_MIN = 1, SCALE_MAX = 8, SCALE_STEP = 0.25;
   let built = false, frameTimer = 0, statusTimer = 0, loadSeq = 0, saving = 0, lastDeskTheme = '';
@@ -30,11 +30,12 @@
     built = true;
     N.hero = el('div', { class: 'panel dps-hero' });
     N.choices = el('div', { class: 'dps-choices', role: 'group', 'aria-label': '选一只宠物' });
+    N.outfits = el('div', { class: 'dps-outfits-wrap', hidden: '' });
     N.options = el('div', { class: 'dps-options' });
     N.about = el('div', { class: 'panel dps-about' });
     $('page-pet').replaceChildren(
       N.hero,
-      el('section', { class: 'panel dps-section' }, [el('h2', { class: 'dps-title', text: '选一只' }), N.choices]),
+      el('section', { class: 'panel dps-section' }, [el('h2', { class: 'dps-title', text: '选一只' }), N.choices, N.outfits]),
       el('section', { class: 'panel dps-section' }, [el('h2', { class: 'dps-title', text: '外观和行为' }), N.options]),
       N.about,
     );
@@ -69,7 +70,11 @@
       if (Object.prototype.hasOwnProperty.call(S.images, kind)) show(S.images[kind]);
       else {
         show(null);
-        pet.packImages(kind).then(data => { S.images[kind] = data?.images || null; if (wrap.isConnected) show(S.images[kind]); }).catch(() => undefined);
+        pet.packImages(kind).then(data => {
+          S.images[kind] = data?.images || null;
+          if (wrap.isConnected) show(S.images[kind]);
+          if (S.prefs?.deskPetKind === kind && N.outfits && !N.outfits.hidden) outfitPicker();
+        }).catch(() => undefined);
       }
       return wrap;
     }
@@ -154,7 +159,7 @@
           setTimeout(() => { if (remove.isConnected) { remove.classList.remove('armed'); remove.textContent = '删除'; } }, 3000);
           return;
         }
-        pet.removePack(pack.id).then(packs => { S.packs = packs; delete S.images[pack.id]; return load(); }).catch(() => toast(api.isDemo?.() ? '演示模式下不能更改' : '删除失败，请检查数据目录权限', { kind: 'warning' }));
+        pet.removePack(pack.id).then(packs => { S.packs = packs; delete S.images[pack.id]; delete S.outfits[pack.id]; return load(); }).catch(() => toast(api.isDemo?.() ? '演示模式下不能更改' : '删除失败，请检查数据目录权限', { kind: 'warning' }));
       });
       const by = pack.author
         ? L(`作者：${pack.author}`, `By ${pack.author}`)
@@ -172,6 +177,103 @@
     ]);
     add.addEventListener('click', importPack);
     N.choices.replaceChildren(...BUILT_IN.map(item => choiceCard(item.id, item.name, item.line, current === item.id)), ...custom, add);
+  }
+
+  function outfitThumb(src, label) {
+    if (src) return el('img', { class: 'dps-outfit-img', src, alt: '' });
+    return el('span', { class: 'dps-live2d-placeholder dps-outfit-placeholder', translate: 'no', text: label || 'Live2D' });
+  }
+
+  function selectOutfit(petId, outfitId) {
+    if (!S.outfitsEnabled) return Promise.resolve(false);
+    const next = { ...(S.prefs?.deskPetOutfits || {}) };
+    if (outfitId) next[petId] = outfitId;
+    else delete next[petId];
+    return save({ deskPetOutfits: next });
+  }
+
+  async function importOutfit(petId) {
+    if (!S.outfitsEnabled || !pet.importOutfit) return;
+    let result;
+    try { result = await pet.importOutfit(petId); } catch { toast(api.isDemo?.() ? '演示模式下不能导入' : '导入失败', { kind: 'warning' }); return; }
+    if (!result || result.canceled) return;
+    if (!result.ok) { toast(result.error || '导入失败', { kind: 'warning' }); return; }
+    S.outfits[petId] = result.outfits || [];
+    toast(L(`已导入服装「${result.outfit.name}」`, `Imported outfit “${result.outfit.name}”`) + (result.outfit.warning ? `（${result.outfit.warning}）` : ''), result.outfit.warning ? { kind: 'warning' } : undefined);
+    await selectOutfit(petId, result.outfit.id);
+  }
+
+  function outfitPicker() {
+    if (!N.outfits || !S.prefs) return;
+    const petId = S.prefs.deskPetKind;
+    const packMeta = S.packs.find(p => p.id === petId);
+    if (!S.outfitsEnabled || !packMeta || (packMeta.kind !== 'live2d' && !packMeta.live2d) || !pet.outfits) {
+      N.outfits.hidden = true;
+      N.outfits.replaceChildren();
+      return;
+    }
+    N.outfits.hidden = false;
+    if (!Object.prototype.hasOwnProperty.call(S.outfits, petId)) {
+      S.outfits[petId] = Array.isArray(packMeta.outfits) ? packMeta.outfits : [];
+      pet.outfits(petId).then(list => {
+        S.outfits[petId] = Array.isArray(list) ? list : [];
+        if (S.prefs?.deskPetKind === petId && N.outfits.isConnected) outfitPicker();
+      }).catch(() => undefined);
+    }
+    const items = Array.isArray(S.outfits[petId]) ? S.outfits[petId] : [];
+    const active = S.prefs.deskPetOutfits?.[petId] || '';
+    const typeLabel = t => (t === 'toggle' ? L('部件切换', 'Part toggle') : t === 'textures' ? L('贴图替换', 'Texture swap') : L('独立模型', 'Full model'));
+    const makeCard = (id, name, line, on, thumbSrc, builtIn, extra = []) => {
+      const card = el('div', { class: 'dps-outfit-card' + (on ? ' on' : ''), 'data-outfit': id });
+      const pick = el('button', { type: 'button', class: 'dps-pick', 'aria-pressed': String(on), 'aria-label': L(`选择服装 ${name}`, `Choose outfit ${T(name)}`), translate: 'no' });
+      pick.addEventListener('click', () => { if (!on) selectOutfit(petId, id); });
+      card.append(...[
+        el('div', { class: 'dps-outfit-stage' }, [outfitThumb(thumbSrc)]),
+        el('div', { class: 'dps-choice-text' }, [
+          el('b', { text: name, translate: builtIn ? null : 'no' }),
+          el('small', { text: line, translate: builtIn ? null : 'no' }),
+        ]),
+        on ? el('span', { class: 'dps-chip', text: '正在用' }) : null,
+        ...extra,
+        pick,
+      ].filter(Boolean));
+      return card;
+    };
+    const defaultCard = makeCard('', '默认', '默认外观', !active, S.images[petId]?.idle || '', true);
+    const cards = items.map(item => {
+      const remove = el('button', { type: 'button', class: 'text-btn dps-remove', 'data-remove-outfit': item.id, text: '删除' });
+      remove.addEventListener('click', event => {
+        event.stopPropagation();
+        if (!remove.classList.contains('armed')) {
+          remove.classList.add('armed'); remove.textContent = '再点一次删除';
+          setTimeout(() => { if (remove.isConnected) { remove.classList.remove('armed'); remove.textContent = '删除'; } }, 3000);
+          return;
+        }
+        pet.removeOutfit(petId, item.id).then(res => {
+          S.outfits[petId] = Array.isArray(res?.outfits) ? res.outfits : [];
+          toast('已删除服装');
+          return load();
+        }).catch(() => toast(api.isDemo?.() ? '演示模式下不能更改' : '删除失败，请检查数据目录权限', { kind: 'warning' }));
+      });
+      const sub = item.author ? L(`作者：${item.author}`, `By ${item.author}`) : typeLabel(item.type);
+      return makeCard(item.id, item.name, sub, active === item.id, item.previewDataUrl || '', false, [remove]);
+    });
+    const add = el('button', { type: 'button', class: 'dps-outfit-card dps-outfit-add', id: 'dps-import-outfit' }, [
+      icon('plus'),
+      el('b', { text: '导入服装' }),
+      el('small', { text: '选含 outfit.json 的文件夹' }),
+    ]);
+    add.addEventListener('click', () => importOutfit(petId));
+    N.outfits.replaceChildren(
+      el('div', { class: 'dps-outfit-head' }, [
+        el('div', { class: 'setting-title setting-title-row' }, [
+          el('span', { text: '服装' }),
+          typeof infoTip === 'function' ? infoTip('支持为 Live2D 桌宠增量导入独立模型、部件切换或贴图替换服装；切换时无闪烁热更新，右键桌宠也可快速换装。', '服装说明', '', 'help') : null,
+        ].filter(Boolean)),
+        el('p', { class: 'setting-hint', text: '为当前 Live2D 桌宠切换或导入服装，右键点击桌宠也可快速切换' }),
+      ]),
+      el('div', { class: 'dps-outfit-grid', role: 'group', 'aria-label': '选择服装' }, [defaultCard, ...cards, add]),
+    );
   }
 
   function row(id, title, hint, value, options, onChange, tip = '') {
@@ -710,7 +812,7 @@
     if (!S.prefs) return;
     previews = [];
     deskPreviews = [];
-    hero(); choices(); options();
+    hero(); choices(); outfitPicker(); options();
   }
 
   async function save(patch) {
@@ -722,6 +824,9 @@
       if (seq === loadSeq) {
         S.prefs = nextPrefs;
         S.view = nextStatus?.view || S.view;
+        if (nextStatus && ('outfitsEnabled' in nextStatus || nextStatus.view)) {
+          S.outfitsEnabled = Boolean(nextStatus.outfitsEnabled ?? nextStatus.view?.outfitsEnabled);
+        }
         render();
       }
       return true;
@@ -751,7 +856,7 @@
       pet.live2dCoreStatus ? pet.live2dCoreStatus() : Promise.resolve({ installed: false }),
     ]);
     if (seq !== loadSeq) return;
-    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.accounts = accounts || []; S.view = status?.view || null; S.sounds = sounds || {}; S.live2dCore = live2dCore || { installed: false };
+    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.outfits = {}; S.outfitsEnabled = Boolean(status?.outfitsEnabled ?? status?.view?.outfitsEnabled); S.accounts = accounts || []; S.view = status?.view || null; S.sounds = sounds || {}; S.live2dCore = live2dCore || { installed: false };
     lastDeskTheme = currentTheme();
     loadSounds();
     render();

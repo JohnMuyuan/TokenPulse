@@ -2,11 +2,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { copyIntoData, dataFile, removeFromData, writeJson } from "./paths";
-import { copyLive2dFiles, findStandaloneModel3, importLive2dCore, live2dCoreStatus, live2dImportWarnings, LIVE2D_PACK_MAX, readLive2dCoreScript, readLive2dModel, readStoredLive2dBundle, readStoredLive2dClip, readStoredLive2dPreview, removeLive2dCore, verifyStoredLive2d, type Live2dBundle, type Live2dConfig, type Live2dCoreStatus, type Live2dReadPlan } from "./pet-live2d";
+import {
+  checkLive2dLocalCore, clearStoredLive2dCache, copyLive2dFiles, copyLive2dOutfitFiles, findStandaloneModel3,
+  importLive2dCore, live2dCoreStatus, live2dImportWarnings, LIVE2D_OUTFITS_MAX, LIVE2D_PACK_MAX,
+  readLive2dCoreScript, readLive2dModel, readLive2dOutfitFolder, readStoredLive2dBundle, readStoredLive2dClip,
+  readStoredLive2dConfigFast, readStoredLive2dMedia, readStoredLive2dPreview, readStoredOutfitConfigFast,
+  readStoredOutfitPreview, readStoredOutfitTextures, removeLive2dCore, verifyStoredLive2d, verifyStoredLive2dOutfit,
+  type Live2dActionClipAsset, type Live2dActionTransitionAsset, type Live2dBundle, type Live2dConfig,
+  type Live2dCoreStatus, type Live2dOutfitConfig, type Live2dOutfitSummary, type Live2dReadPlan,
+} from "./pet-live2d";
+import { OUTFIT_ID } from "./desk-pet-model";
 import { normalizeTheme, readThemeFolder, THEME_FILE, themeFiles, themeFileType, type PetTheme } from "./pet-theme";
 import { sanitizeSvg, SVG_FILE_MAX } from "./svg-sanitize";
 
-export { importLive2dCore, live2dCoreStatus, removeLive2dCore, type Live2dBundle, type Live2dConfig, type Live2dCoreStatus };
+export {
+  clearStoredLive2dCache, importLive2dCore, live2dCoreStatus, removeLive2dCore,
+  type Live2dBundle, type Live2dConfig, type Live2dCoreStatus, type Live2dOutfitConfig, type Live2dOutfitSummary,
+};
 
 /**
  * 自定义桌宠（0.3.61）：用户选一个文件夹，里面有 pet.json 和各个状态的图片。
@@ -94,7 +106,7 @@ export type PetDeskConfig = {
   rig?: PetDeskRig;
   images?: Partial<Record<PetDeskImageSlot, string>>;
 };
-export type PetPack = { id: string; name: string; author: string; states: Partial<Record<PetState, string>>; desk?: PetDeskConfig; live2d?: Live2dConfig; kind?: "theme" | "live2d" };
+export type PetPack = { id: string; name: string; author: string; states: Partial<Record<PetState, string>>; desk?: PetDeskConfig; live2d?: Live2dConfig; outfits?: Live2dOutfitSummary[]; kind?: "theme" | "live2d" };
 type ImageType = "png" | "gif" | "webp" | "jpeg";
 const SAFE_COLOR = /^(?:#[0-9a-f]{3}|#[0-9a-f]{6}|#[0-9a-f]{8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
 const clampNum = (v: number, lo: number, hi: number, digits: number) => {
@@ -123,6 +135,111 @@ export function imageType(head: Buffer): ImageType | null {
 function readHead(file: string) {
   const fd = fs.openSync(file, "r");
   try { const buffer = Buffer.alloc(16); const n = fs.readSync(fd, buffer, 0, 16, 0); return buffer.subarray(0, n); } finally { fs.closeSync(fd); }
+}
+
+function parsePetDeskObject(
+  rawDesk: unknown,
+  readImageSlot?: (label: string, value: unknown) => { file: string; type: ImageType },
+): { desk: Omit<PetDeskConfig, "images">; deskFiles: Partial<Record<PetDeskImageSlot, { file: string; type: ImageType }>> } {
+  const desk: Omit<PetDeskConfig, "images"> = {};
+  const deskFiles: Partial<Record<PetDeskImageSlot, { file: string; type: ImageType }>> = {};
+  if (rawDesk == null) return { desk, deskFiles };
+  if (typeof rawDesk !== "object" || Array.isArray(rawDesk)) throw new Error("pet.json 的 desk 必须是对象");
+  const d = rawDesk as Record<string, unknown>;
+  if (d.hands != null) {
+    if (typeof d.hands !== "string" || !(PET_DESK_HANDS as readonly string[]).includes(d.hands)) {
+      throw new Error(`desk.hands 只能是 ${PET_DESK_HANDS.join(" / ")}`);
+    }
+    desk.hands = d.hands as PetDeskHandsMode;
+  }
+  if (d.offsetX != null) { const n = Number(d.offsetX); if (Number.isFinite(n)) desk.offsetX = clampNum(n, -64, 64, 1); }
+  if (d.offsetY != null) { const n = Number(d.offsetY); if (Number.isFinite(n)) desk.offsetY = clampNum(n, -96, 24, 1); }
+  if (d.scale != null) { const n = Number(d.scale); if (Number.isFinite(n)) desk.scale = clampNum(n, 0.5, 1.25, 2); }
+  if (d.track != null) { const n = Number(d.track); if (Number.isFinite(n)) desk.track = clampNum(n, 0, 1, 2); }
+  if (d.mouseSide != null) {
+    if (d.mouseSide !== "left" && d.mouseSide !== "right") throw new Error("desk.mouseSide 只能是 left / right");
+    desk.mouseSide = d.mouseSide;
+  }
+  if (d.mouseOffsetX != null) { const n = Number(d.mouseOffsetX); if (Number.isFinite(n)) desk.mouseOffsetX = clampNum(n, -36, 36, 1); }
+  if (d.pawColor != null && d.pawColor !== "") {
+    if (typeof d.pawColor !== "string" || d.pawColor.trim().length > 48 || !SAFE_COLOR.test(d.pawColor.trim())) {
+      throw new Error("desk.pawColor 必须是有效的颜色值（如 #1f1d23 或 rgba(31,29,35,0.95)）");
+    }
+    desk.pawColor = d.pawColor.trim();
+  }
+  if (d.eyeBox != null) {
+    if (typeof d.eyeBox !== "object" || Array.isArray(d.eyeBox)) throw new Error("desk.eyeBox 必须是对象");
+    const eb = d.eyeBox as Record<string, unknown>;
+    const cx = Number(eb.cx), cy = Number(eb.cy), halfSpan = Number(eb.halfSpan);
+    if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(halfSpan)) {
+      desk.eyeBox = { cx: clampNum(cx, 0, 288, 1), cy: clampNum(cy, 0, 224, 1), halfSpan: clampNum(halfSpan, 4, 80, 1) };
+    }
+  }
+  if (d.rig != null) {
+    if (typeof d.rig !== "object" || Array.isArray(d.rig)) throw new Error("desk.rig 必须是对象");
+    const r = d.rig as Record<string, unknown>;
+    const readPt = (val: unknown, label: string): PetDeskPt | null => {
+      if (val == null) return null;
+      if (typeof val !== "object" || Array.isArray(val)) throw new Error(`${label} 必须是 { x, y } 坐标对象`);
+      const o = val as Record<string, unknown>;
+      const x = Number(o.x), y = Number(o.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${label} 的 x / y 必须是有效数字`);
+      return { x: clampNum(x, -64, 352, 1), y: clampNum(y, -64, 288, 1) };
+    };
+    const readArm = (val: unknown, label: string, defBend: -1 | 1): PetDeskArmRig | null => {
+      if (val == null) return null;
+      if (typeof val !== "object" || Array.isArray(val)) throw new Error(`${label} 必须是对象`);
+      const a = val as Record<string, unknown>;
+      const elbow = readPt(a.elbow, `${label}.elbow`);
+      const tip = readPt(a.tip, `${label}.tip`);
+      if (!elbow || !tip) throw new Error(`${label} 需要包含 elbow 与 tip 坐标`);
+      const out: PetDeskArmRig = { elbow, tip };
+      const shoulder = readPt(a.shoulder, `${label}.shoulder`); if (shoulder) out.shoulder = shoulder;
+      const mouseElbow = readPt(a.mouseElbow, `${label}.mouseElbow`); if (mouseElbow) out.mouseElbow = mouseElbow;
+      const mouseTip = readPt(a.mouseTip, `${label}.mouseTip`); if (mouseTip) out.mouseTip = mouseTip;
+      if (a.maxDeg != null) { const n = Number(a.maxDeg); if (Number.isFinite(n)) out.maxDeg = clampNum(n, 0, 75, 1); }
+      if (a.minScale != null) { const n = Number(a.minScale); if (Number.isFinite(n)) out.minScale = clampNum(n, 0.6, 1, 2); }
+      if (a.maxScale != null) { const n = Number(a.maxScale); if (Number.isFinite(n)) out.maxScale = clampNum(n, 1, 1.5, 2); }
+      if (a.bend === -1 || a.bend === 1) out.bend = a.bend;
+      else if (a.bend != null) out.bend = Number(a.bend) < 0 ? -1 : (Number(a.bend) > 0 ? 1 : defBend);
+      return out;
+    };
+    const rig: PetDeskRig = {};
+    const neck = readPt(r.neck, "desk.rig.neck"); if (neck) rig.neck = neck;
+    const earLeft = readPt(r.earLeft, "desk.rig.earLeft"); if (earLeft) rig.earLeft = earLeft;
+    const earRight = readPt(r.earRight, "desk.rig.earRight"); if (earRight) rig.earRight = earRight;
+    const frontHair = readPt(r.frontHair, "desk.rig.frontHair"); if (frontHair) rig.frontHair = frontHair;
+    const acc = readPt(r.acc, "desk.rig.acc"); if (acc) rig.acc = acc;
+    if (r.eyeRange != null) {
+      if (typeof r.eyeRange !== "object" || Array.isArray(r.eyeRange)) throw new Error("desk.rig.eyeRange 必须是对象");
+      const er = r.eyeRange as Record<string, unknown>;
+      const x = Number(er.x), y = Number(er.y);
+      if (Number.isFinite(x) && Number.isFinite(y)) rig.eyeRange = { x: clampNum(x, 0, 16, 1), y: clampNum(y, 0, 16, 1) };
+    }
+    if (r.headDeg != null) { const n = Number(r.headDeg); if (Number.isFinite(n)) rig.headDeg = clampNum(n, 0, 25, 1); }
+    if (r.headShift != null) { const n = Number(r.headShift); if (Number.isFinite(n)) rig.headShift = clampNum(n, 0, 12, 1); }
+    if (r.breath != null) { const n = Number(r.breath); if (Number.isFinite(n)) rig.breath = clampNum(n, 0, 2, 2); }
+    if (r.physics != null) { const n = Number(r.physics); if (Number.isFinite(n)) rig.physics = clampNum(n, 0, 2, 2); }
+    if (typeof r.blink === "boolean") rig.blink = r.blink;
+    const leftArm = readArm(r.leftArm, "desk.rig.leftArm", -1); if (leftArm) rig.leftArm = leftArm;
+    const rightArm = readArm(r.rightArm, "desk.rig.rightArm", 1); if (rightArm) rig.rightArm = rightArm;
+    if (Object.keys(rig).length > 0) desk.rig = rig;
+  }
+  if (readImageSlot && d.images != null) {
+    if (typeof d.images !== "object" || Array.isArray(d.images)) throw new Error("pet.json 的 desk.images 必须是对象");
+    const imgObj = d.images as Record<string, unknown>;
+    for (const slot of PET_DESK_IMAGES) {
+      const value = imgObj[slot];
+      if (value == null || value === "") continue;
+      deskFiles[slot] = readImageSlot(`desk.${slot}`, value);
+    }
+  }
+  return { desk, deskFiles };
+}
+
+function normalizeOutfitDesk(rawDesk: unknown): Record<string, unknown> | undefined {
+  const { desk } = parsePetDeskObject(rawDesk);
+  return Object.keys(desk).length ? (desk as Record<string, unknown>) : undefined;
 }
 
 /** 读并校验一个宠物文件夹。出错时抛出给用户看的中文说明。 */
@@ -171,118 +288,7 @@ export function readPetFolder(dir: string, opts?: { stored?: boolean }): {
       files[state] = readImageSlot(state, value);
     }
   }
-  const desk: Omit<PetDeskConfig, "images"> = {};
-  const deskFiles: Partial<Record<PetDeskImageSlot, { file: string; type: ImageType }>> = {};
-  if (raw.desk != null) {
-    if (typeof raw.desk !== "object" || Array.isArray(raw.desk)) throw new Error("pet.json 的 desk 必须是对象");
-    const d = raw.desk as Record<string, unknown>;
-    if (d.hands != null) {
-      if (typeof d.hands !== "string" || !(PET_DESK_HANDS as readonly string[]).includes(d.hands)) {
-        throw new Error(`desk.hands 只能是 ${PET_DESK_HANDS.join(" / ")}`);
-      }
-      desk.hands = d.hands as PetDeskHandsMode;
-    }
-    if (d.offsetX != null) {
-      const n = Number(d.offsetX);
-      if (Number.isFinite(n)) desk.offsetX = clampNum(n, -64, 64, 1);
-    }
-    if (d.offsetY != null) {
-      const n = Number(d.offsetY);
-      if (Number.isFinite(n)) desk.offsetY = clampNum(n, -96, 24, 1);
-    }
-    if (d.scale != null) {
-      const n = Number(d.scale);
-      if (Number.isFinite(n)) desk.scale = clampNum(n, 0.5, 1.25, 2);
-    }
-    if (d.track != null) {
-      const n = Number(d.track);
-      if (Number.isFinite(n)) desk.track = clampNum(n, 0, 1, 2);
-    }
-    if (d.mouseSide != null) {
-      if (d.mouseSide !== "left" && d.mouseSide !== "right") throw new Error("desk.mouseSide 只能是 left / right");
-      desk.mouseSide = d.mouseSide;
-    }
-    if (d.mouseOffsetX != null) {
-      const n = Number(d.mouseOffsetX);
-      if (Number.isFinite(n)) desk.mouseOffsetX = clampNum(n, -36, 36, 1);
-    }
-    if (d.pawColor != null && d.pawColor !== "") {
-      if (typeof d.pawColor !== "string" || d.pawColor.trim().length > 48 || !SAFE_COLOR.test(d.pawColor.trim())) {
-        throw new Error("desk.pawColor 必须是有效的颜色值（如 #1f1d23 或 rgba(31,29,35,0.95)）");
-      }
-      desk.pawColor = d.pawColor.trim();
-    }
-    if (d.eyeBox != null) {
-      if (typeof d.eyeBox !== "object" || Array.isArray(d.eyeBox)) throw new Error("desk.eyeBox 必须是对象");
-      const eb = d.eyeBox as Record<string, unknown>;
-      const cx = Number(eb.cx), cy = Number(eb.cy), halfSpan = Number(eb.halfSpan);
-      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(halfSpan)) {
-        desk.eyeBox = { cx: clampNum(cx, 0, 288, 1), cy: clampNum(cy, 0, 224, 1), halfSpan: clampNum(halfSpan, 4, 80, 1) };
-      }
-    }
-    if (d.rig != null) {
-      if (typeof d.rig !== "object" || Array.isArray(d.rig)) throw new Error("desk.rig 必须是对象");
-      const r = d.rig as Record<string, unknown>;
-      const readPt = (val: unknown, label: string): PetDeskPt | null => {
-        if (val == null) return null;
-        if (typeof val !== "object" || Array.isArray(val)) throw new Error(`${label} 必须是 { x, y } 坐标对象`);
-        const o = val as Record<string, unknown>;
-        const x = Number(o.x), y = Number(o.y);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${label} 的 x / y 必须是有效数字`);
-        return { x: clampNum(x, -64, 352, 1), y: clampNum(y, -64, 288, 1) };
-      };
-      const readArm = (val: unknown, label: string, defBend: -1 | 1): PetDeskArmRig | null => {
-        if (val == null) return null;
-        if (typeof val !== "object" || Array.isArray(val)) throw new Error(`${label} 必须是对象`);
-        const a = val as Record<string, unknown>;
-        const elbow = readPt(a.elbow, `${label}.elbow`);
-        const tip = readPt(a.tip, `${label}.tip`);
-        if (!elbow || !tip) throw new Error(`${label} 需要包含 elbow 与 tip 坐标`);
-        const out: PetDeskArmRig = { elbow, tip };
-        const shoulder = readPt(a.shoulder, `${label}.shoulder`);
-        if (shoulder) out.shoulder = shoulder;
-        const mouseElbow = readPt(a.mouseElbow, `${label}.mouseElbow`);
-        if (mouseElbow) out.mouseElbow = mouseElbow;
-        const mouseTip = readPt(a.mouseTip, `${label}.mouseTip`);
-        if (mouseTip) out.mouseTip = mouseTip;
-        if (a.maxDeg != null) { const n = Number(a.maxDeg); if (Number.isFinite(n)) out.maxDeg = clampNum(n, 0, 75, 1); }
-        if (a.minScale != null) { const n = Number(a.minScale); if (Number.isFinite(n)) out.minScale = clampNum(n, 0.6, 1, 2); }
-        if (a.maxScale != null) { const n = Number(a.maxScale); if (Number.isFinite(n)) out.maxScale = clampNum(n, 1, 1.5, 2); }
-        if (a.bend === -1 || a.bend === 1) out.bend = a.bend;
-        else if (a.bend != null) out.bend = Number(a.bend) < 0 ? -1 : (Number(a.bend) > 0 ? 1 : defBend);
-        return out;
-      };
-      const rig: PetDeskRig = {};
-      const neck = readPt(r.neck, "desk.rig.neck"); if (neck) rig.neck = neck;
-      const earLeft = readPt(r.earLeft, "desk.rig.earLeft"); if (earLeft) rig.earLeft = earLeft;
-      const earRight = readPt(r.earRight, "desk.rig.earRight"); if (earRight) rig.earRight = earRight;
-      const frontHair = readPt(r.frontHair, "desk.rig.frontHair"); if (frontHair) rig.frontHair = frontHair;
-      const acc = readPt(r.acc, "desk.rig.acc"); if (acc) rig.acc = acc;
-      if (r.eyeRange != null) {
-        if (typeof r.eyeRange !== "object" || Array.isArray(r.eyeRange)) throw new Error("desk.rig.eyeRange 必须是对象");
-        const er = r.eyeRange as Record<string, unknown>;
-        const x = Number(er.x), y = Number(er.y);
-        if (Number.isFinite(x) && Number.isFinite(y)) rig.eyeRange = { x: clampNum(x, 0, 16, 1), y: clampNum(y, 0, 16, 1) };
-      }
-      if (r.headDeg != null) { const n = Number(r.headDeg); if (Number.isFinite(n)) rig.headDeg = clampNum(n, 0, 25, 1); }
-      if (r.headShift != null) { const n = Number(r.headShift); if (Number.isFinite(n)) rig.headShift = clampNum(n, 0, 12, 1); }
-      if (r.breath != null) { const n = Number(r.breath); if (Number.isFinite(n)) rig.breath = clampNum(n, 0, 2, 2); }
-      if (r.physics != null) { const n = Number(r.physics); if (Number.isFinite(n)) rig.physics = clampNum(n, 0, 2, 2); }
-      if (typeof r.blink === "boolean") rig.blink = r.blink;
-      const leftArm = readArm(r.leftArm, "desk.rig.leftArm", -1); if (leftArm) rig.leftArm = leftArm;
-      const rightArm = readArm(r.rightArm, "desk.rig.rightArm", 1); if (rightArm) rig.rightArm = rightArm;
-      if (Object.keys(rig).length > 0) desk.rig = rig;
-    }
-    if (d.images != null) {
-      if (typeof d.images !== "object" || Array.isArray(d.images)) throw new Error("desk.images 必须是对象");
-      const imgObj = d.images as Record<string, unknown>;
-      for (const slot of PET_DESK_IMAGES) {
-        const value = imgObj[slot];
-        if (value == null || value === "") continue;
-        deskFiles[slot] = readImageSlot(`desk.${slot}`, value);
-      }
-    }
-  }
+  const { desk, deskFiles } = parsePetDeskObject(raw.desk, readImageSlot);
   if (total > PET_PACK_MAX) throw new Error("整套图片超过 20 MB");
   let live2dPlan: Live2dReadPlan | undefined;
   let live2d: Live2dConfig | undefined;
@@ -458,12 +464,18 @@ export function listPetPacks(): PetPack[] {
         const folder = readPetFolder(dir, { stored: true });
         if (!folder.live2d) continue;
         const statesMap = Object.fromEntries(Object.entries(folder.files).map(([state, item]) => [state, path.basename(item!.file)]));
-        packs.push({ id, name: folder.name, author: folder.author, states: statesMap, kind: "live2d", live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) });
+        const outfits = listOutfitsInDir(dir, false);
+        packs.push({
+          id, name: folder.name, author: folder.author, states: statesMap, kind: "live2d", live2d: folder.live2d,
+          ...(folder.desk ? { desk: folder.desk } : {}),
+          ...(outfits.length ? { outfits } : {}),
+        });
         continue;
       }
       const folder = readPetFolder(dir, { stored: true });
       const deskImages = folder.deskFiles ? Object.fromEntries(Object.entries(folder.deskFiles).map(([slot, item]) => [slot, path.basename(item!.file)])) : null;
       const desk: PetDeskConfig | undefined = folder.desk || deskImages ? { ...(folder.desk || {}), ...(deskImages ? { images: deskImages } : {}) } : undefined;
+      const outfits = folder.live2d ? listOutfitsInDir(dir, false) : [];
       packs.push({
         id,
         name: folder.name,
@@ -471,6 +483,7 @@ export function listPetPacks(): PetPack[] {
         states: Object.fromEntries(Object.entries(folder.files).map(([state, item]) => [state, path.basename(item!.file)])),
         ...(desk ? { desk } : {}),
         ...(folder.live2d ? { live2d: folder.live2d } : {}),
+        ...(outfits.length ? { outfits } : {}),
       });
     } catch { /* 跳过 */ }
   }
@@ -482,11 +495,118 @@ export function removePetPack(id: unknown): boolean {
   const target = path.join(petsDir(), id);
   if (!fs.existsSync(target)) return false;
   removeFromData(target);
+  clearStoredLive2dCache(target);
+  return true;
+}
+
+function summarizeOutfit(cfg: Live2dOutfitConfig, outfitDir: string, includePreview: boolean): Live2dOutfitSummary {
+  const previewDataUrl = includePreview ? readStoredOutfitPreview(outfitDir, cfg.preview) : null;
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    ...(cfg.author ? { author: cfg.author } : {}),
+    type: cfg.type,
+    ...(cfg.preview ? { preview: cfg.preview } : {}),
+    ...(previewDataUrl ? { previewDataUrl } : {}),
+    ...(cfg.clipPolicy ? { clipPolicy: cfg.clipPolicy } : {}),
+    ...(cfg.disabledActions ? { disabledActions: cfg.disabledActions } : {}),
+    ...(cfg.desk ? { desk: cfg.desk } : {}),
+    ...(cfg.live2dOverrides ? { live2dOverrides: cfg.live2dOverrides } : {}),
+    ...(cfg.handStyle ? { handStyle: cfg.handStyle } : {}),
+  };
+}
+
+function listOutfitsInDir(packDir: string, includePreviews: boolean): Live2dOutfitSummary[] {
+  const root = path.join(packDir, "outfits");
+  let entries: string[];
+  try {
+    const st = fs.lstatSync(root);
+    if (!st.isDirectory()) return [];
+    entries = fs.readdirSync(root).filter((name) => OUTFIT_ID.test(name)).sort();
+  } catch {
+    return [];
+  }
+  const out: Live2dOutfitSummary[] = [];
+  for (const outfitId of entries) {
+    const outfitDir = path.join(root, outfitId);
+    try {
+      if (!fs.lstatSync(outfitDir).isDirectory()) continue;
+      const cfg = verifyStoredLive2dOutfit(outfitDir, outfitId, normalizeOutfitDesk);
+      out.push(summarizeOutfit(cfg, outfitDir, includePreviews));
+    } catch { /* 损坏的服装跳过，不影响基础宠物 */ }
+  }
+  return out;
+}
+
+/** 列出指定自定义宠物已导入的服装（坏掉的自动跳过）。 */
+export function listPetOutfits(petId: unknown, opts?: { includePreviews?: boolean }): Live2dOutfitSummary[] {
+  if (typeof petId !== "string" || !ID.test(petId)) return [];
+  const dir = path.join(petsDir(), petId);
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  return listOutfitsInDir(dir, opts?.includePreviews === true);
+}
+
+/** 增量导入一套服装到 ~/.tokenpulse/pets/<petId>/outfits/<outfitId>/（不触碰基础宠物与 pet.json）。 */
+export function importPetOutfit(petId: unknown, dir: unknown): Live2dOutfitSummary & { warning?: string } {
+  if (typeof petId !== "string" || !ID.test(petId)) throw new Error("宠物 ID 无效");
+  if (typeof dir !== "string" || !dir) throw new Error("没有选文件夹");
+  const packDir = path.join(petsDir(), petId);
+  const baseCfg = readStoredLive2dConfigFast(packDir);
+  if (!baseCfg) throw new Error("只有已导入的 Live2D 宠物支持导入服装");
+  const source = path.resolve(dir);
+  const plan = readLive2dOutfitFolder(source, normalizeOutfitDesk);
+  const existing = listOutfitsInDir(packDir, false);
+  if (existing.length >= LIVE2D_OUTFITS_MAX) {
+    throw new Error(`单只宠物最多导入 ${LIVE2D_OUTFITS_MAX} 套服装，先删掉几套不用的`);
+  }
+  const outfitsRoot = path.join(packDir, "outfits");
+  let existingNames = new Set<string>();
+  try {
+    existingNames = new Set(fs.readdirSync(outfitsRoot).map((n) => n.toLowerCase()));
+  } catch { /* 尚无 outfits 目录 */ }
+  const preferred = plan.config.id !== "outfit-pending" && OUTFIT_ID.test(plan.config.id) ? plan.config.id : "";
+  const outfitId = preferred && !existingNames.has(preferred.toLowerCase())
+    ? preferred
+    : `outfit-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+  const target = path.join(outfitsRoot, outfitId);
+  fs.mkdirSync(target, { recursive: true });
+  const savedConfig: Live2dOutfitConfig = { ...plan.config, id: outfitId };
+  try {
+    copyLive2dOutfitFiles(plan, target);
+    writeJson(path.join(target, "outfit.json"), savedConfig);
+  } catch (error) {
+    try { removeFromData(target); } catch { /* 清不掉也报原来的错 */ }
+    throw error;
+  }
+  clearStoredLive2dCache(target);
+  const summary = summarizeOutfit(savedConfig, target, true);
+  return {
+    ...summary,
+    ...(plan.missing.length ? { warning: `有 ${plan.missing.length} 个可选动作/表情文件未找到，已自动跳过` } : {}),
+  };
+}
+
+/** 删除指定宠物的一套已导入服装。 */
+export function removePetOutfit(petId: unknown, outfitId: unknown): boolean {
+  if (typeof petId !== "string" || !ID.test(petId)) return false;
+  if (typeof outfitId !== "string" || !OUTFIT_ID.test(outfitId)) return false;
+  const target = path.join(petsDir(), petId, "outfits", outfitId);
+  try {
+    if (!fs.lstatSync(target).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  removeFromData(target);
+  clearStoredLive2dCache(target);
   return true;
 }
 
 export type ThemePackData = { name: string; kind: "theme"; images: { idle: string }; theme: PetTheme; files: Record<string, { svg: string } | { src: string }> };
-export type Live2dPackMeta = { id: string; name: string; kind: "live2d"; images: Partial<Record<PetState, string>>; live2d: Live2dConfig; desk?: PetDeskConfig };
+export type Live2dPackMeta = { id: string; name: string; kind: "live2d"; images: Partial<Record<PetState, string>>; live2d: Live2dConfig; desk?: PetDeskConfig; outfits?: Live2dOutfitSummary[] };
 
 /**
  * 桌宠窗口要的图片：data URL（窗口的内容安全策略不允许读数据目录里的文件）。
@@ -509,7 +629,8 @@ export function petPackImages(id: unknown): { id?: string; name: string; images:
       }
       const preview = readStoredLive2dPreview(dir, folder.live2d);
       if (!images.idle && preview) images.idle = preview;
-      return { id, name: folder.name, kind: "live2d", images, live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}) };
+      const outfits = listOutfitsInDir(dir, false);
+      return { id, name: folder.name, kind: "live2d", images, live2d: folder.live2d, ...(folder.desk ? { desk: folder.desk } : {}), ...(outfits.length ? { outfits } : {}) };
     }
     const images: Partial<Record<PetState, string>> = {};
     for (const [state, item] of Object.entries(folder.files) as [PetState, { file: string; type: ImageType }][]) images[state] = `data:${MIME[item.type]};base64,${fs.readFileSync(item.file).toString("base64")}`;
@@ -523,36 +644,215 @@ export function petPackImages(id: unknown): { id?: string; name: string; images:
       }
       desk = { ...(folder.desk || {}), ...(Object.keys(deskImages).length ? { images: deskImages } : {}) };
     }
+    const outfits = folder.live2d ? listOutfitsInDir(dir, false) : [];
     return {
       ...(folder.live2d ? { id, live2d: folder.live2d } : {}),
       name: folder.name,
       images,
       ...(desk ? { desk } : {}),
+      ...(outfits.length ? { outfits } : {}),
     };
   } catch { return null; }
 }
 
-/** 按需读取已导入宠物的 Live2D 完整数据包（.moc3、贴图、物理/表情/动作 JSON）。 */
-export function petLive2dData(id: unknown): Live2dBundle | null {
+export type PetLive2dDataOpts = {
+  skipBaseClips?: boolean;
+  skipBaseModel?: boolean;
+};
+
+/** 按需读取已导入宠物的 Live2D 完整数据包（可选指定 outfitId 增量读取服装并复用未变基础片段池）。 */
+export function petLive2dData(id: unknown, outfitId?: unknown, opts?: PetLive2dDataOpts): Live2dBundle | null {
   if (typeof id !== "string" || !ID.test(id)) return null;
+  const oid = typeof outfitId === "string" ? outfitId.trim() : "";
+  if (oid && !OUTFIT_ID.test(oid)) return null;
+  const skipBaseClips = opts?.skipBaseClips === true;
+  const skipBaseModel = opts?.skipBaseModel === true;
   try {
     const dir = path.join(petsDir(), id);
     const folder = readPetFolder(dir, { stored: true });
-    if (!folder.live2d) return null;
-    return readStoredLive2dBundle(dir, folder.live2d);
+    const baseCfg = folder.live2d;
+    if (!baseCfg) return null;
+    if (!oid) {
+      if (skipBaseModel) {
+        const media = skipBaseClips ? {} : readStoredLive2dMedia(dir, baseCfg, "base");
+        return {
+          modelPath: baseCfg.model,
+          modelJson: {},
+          moc3: new Uint8Array(0),
+          textures: [],
+          expressions: {},
+          motions: {},
+          ...(media.actionClips ? { actionClips: media.actionClips } : {}),
+          ...(media.actionTransitions ? { actionTransitions: media.actionTransitions } : {}),
+          ...(media.workLaptopOverlay ? { workLaptopOverlay: media.workLaptopOverlay } : {}),
+          config: baseCfg,
+          hasLocalCore: checkLive2dLocalCore(dir),
+          hasGlobalCore: live2dCoreStatus().installed,
+          outfitId: "",
+          reuseBaseModel: true,
+          keepBaseClips: skipBaseClips,
+          keepWorkLaptop: skipBaseClips,
+        };
+      }
+      const bundle = readStoredLive2dBundle(dir, baseCfg, {
+        includeClips: !skipBaseClips,
+        includeTransitions: !skipBaseClips,
+        includeWorkLaptop: !skipBaseClips,
+        clipSource: "base",
+      });
+      return {
+        ...bundle,
+        outfitId: "",
+        ...(skipBaseClips ? { keepBaseClips: true, keepWorkLaptop: true } : {}),
+      };
+    }
+
+    const outfitDir = path.join(dir, "outfits", oid);
+    if (!fs.lstatSync(outfitDir).isDirectory()) return null;
+    const outfit = verifyStoredLive2dOutfit(outfitDir, oid, normalizeOutfitDesk);
+    const clipPolicy = outfit.clipPolicy || "inherit";
+    const disabledSet = new Set(outfit.disabledActions || []);
+    const mergedConfig: Live2dConfig = {
+      ...baseCfg,
+      ...(outfit.live2dOverrides || {}),
+      ...(outfit.frontParts ? { frontParts: outfit.frontParts } : {}),
+      ...(outfit.groundParts ? { groundParts: outfit.groundParts } : {}),
+      ...(outfit.armIk ? { armIk: outfit.armIk } : {}),
+      ...(outfit.hang ? { hang: outfit.hang } : {}),
+      ...(outfit.handStyle ? { handStyle: outfit.handStyle } : {}),
+      clipPolicy,
+      ...(outfit.disabledActions?.length ? { disabledActions: outfit.disabledActions } : {}),
+      ...(outfit.partOpacities ? { partOpacities: outfit.partOpacities } : {}),
+      ...(outfit.params ? { params: outfit.params } : {}),
+      ...(outfit.expression ? { expression: outfit.expression } : {}),
+    };
+    if (clipPolicy === "native-only") {
+      delete mergedConfig.actionClips;
+      delete mergedConfig.actionTransitions;
+      if (!outfit.workLaptopOverlay) delete mergedConfig.workLaptopOverlay;
+    }
+
+    let actionClips: Record<string, Live2dActionClipAsset> | undefined;
+    let actionTransitions: Record<string, Live2dActionTransitionAsset> | undefined;
+    let workLaptopOverlay = undefined as Live2dBundle["workLaptopOverlay"];
+    let keepBaseClips = false;
+    let keepWorkLaptop = false;
+    if (clipPolicy === "inherit") {
+      keepBaseClips = skipBaseClips;
+      const baseMedia = skipBaseClips
+        ? {}
+        : readStoredLive2dMedia(dir, baseCfg, "base", { disabledActions: disabledSet, includeWorkLaptop: !outfit.workLaptopOverlay });
+      const outfitMedia = readStoredLive2dMedia(outfitDir, outfit, "outfit", { disabledActions: disabledSet });
+      const clips = { ...(baseMedia.actionClips || {}), ...(outfitMedia.actionClips || {}) };
+      const trans = { ...(baseMedia.actionTransitions || {}), ...(outfitMedia.actionTransitions || {}) };
+      if (Object.keys(clips).length) actionClips = clips;
+      if (Object.keys(trans).length) actionTransitions = trans;
+      if (outfitMedia.workLaptopOverlay) workLaptopOverlay = outfitMedia.workLaptopOverlay;
+      else if (skipBaseClips) keepWorkLaptop = true;
+      else workLaptopOverlay = baseMedia.workLaptopOverlay;
+    } else if (clipPolicy === "override-or-disable") {
+      const outfitMedia = readStoredLive2dMedia(outfitDir, outfit, "outfit", { disabledActions: disabledSet });
+      actionClips = outfitMedia.actionClips;
+      actionTransitions = outfitMedia.actionTransitions;
+      workLaptopOverlay = outfitMedia.workLaptopOverlay;
+    } else if (outfit.workLaptopOverlay) {
+      workLaptopOverlay = readStoredLive2dMedia(outfitDir, outfit, "outfit", { includeClips: false, includeTransitions: false }).workLaptopOverlay;
+    }
+
+    const hasLocalCore = checkLive2dLocalCore(dir);
+    const hasGlobalCore = live2dCoreStatus().installed;
+    if (outfit.type === "model" && outfit.model) {
+      const modelCfg: Live2dConfig = { ...mergedConfig, model: outfit.model };
+      const baseBundle = readStoredLive2dBundle(outfitDir, modelCfg, {
+        includeClips: false,
+        includeTransitions: false,
+        includeWorkLaptop: false,
+        localCoreDir: dir,
+      });
+      return {
+        ...baseBundle,
+        ...(actionClips ? { actionClips } : {}),
+        ...(actionTransitions ? { actionTransitions } : {}),
+        ...(workLaptopOverlay ? { workLaptopOverlay } : {}),
+        config: { ...mergedConfig, model: outfit.model, ...(hasLocalCore ? { hasLocalCore: true } : {}) },
+        hasLocalCore,
+        hasGlobalCore,
+        outfitId: oid,
+        outfitType: "model",
+        keepBaseClips,
+        keepWorkLaptop,
+      };
+    }
+
+    const replacementTextures = outfit.type === "textures" && outfit.textures
+      ? readStoredOutfitTextures(outfitDir, outfit.textures)
+      : undefined;
+    if (skipBaseModel) {
+      return {
+        modelPath: baseCfg.model,
+        modelJson: {},
+        moc3: new Uint8Array(0),
+        textures: replacementTextures || [],
+        expressions: {},
+        motions: {},
+        ...(actionClips ? { actionClips } : {}),
+        ...(actionTransitions ? { actionTransitions } : {}),
+        ...(workLaptopOverlay ? { workLaptopOverlay } : {}),
+        config: mergedConfig,
+        hasLocalCore,
+        hasGlobalCore,
+        outfitId: oid,
+        outfitType: outfit.type,
+        reuseBaseModel: true,
+        keepBaseClips,
+        keepWorkLaptop,
+      };
+    }
+    const baseBundle = readStoredLive2dBundle(dir, baseCfg, {
+      includeClips: false,
+      includeTransitions: false,
+      includeWorkLaptop: false,
+    });
+    return {
+      ...baseBundle,
+      ...(replacementTextures ? { textures: replacementTextures } : {}),
+      ...(actionClips ? { actionClips } : {}),
+      ...(actionTransitions ? { actionTransitions } : {}),
+      ...(workLaptopOverlay ? { workLaptopOverlay } : {}),
+      config: mergedConfig,
+      hasLocalCore,
+      hasGlobalCore,
+      outfitId: oid,
+      outfitType: outfit.type,
+      keepBaseClips,
+      keepWorkLaptop,
+    };
   } catch {
     return null;
   }
 }
 
-/** 按需读取已导入宠物的单个 Live2D 动作/过渡片段（用于 500+ 过渡包懒加载）。 */
-export function petLive2dClip(id: unknown, relPath: unknown): { path: string; mime: string; data: Uint8Array } | null {
+/** 按需读取已导入宠物的单个 Live2D 动作/过渡片段（按 manifest 缓存白名单，避免全目录同步扫描）。 */
+export function petLive2dClip(id: unknown, relPath: unknown, outfitId?: unknown): { path: string; mime: string; data: Uint8Array } | null {
   if (typeof id !== "string" || !ID.test(id)) return null;
+  const oid = typeof outfitId === "string" ? outfitId.trim() : "";
+  if (oid && !OUTFIT_ID.test(oid)) return null;
   try {
     const dir = path.join(petsDir(), id);
-    const folder = readPetFolder(dir, { stored: true });
-    if (!folder.live2d) return null;
-    return readStoredLive2dClip(dir, folder.live2d, relPath);
+    if (oid) {
+      const outfitDir = path.join(dir, "outfits", oid);
+      if (!fs.lstatSync(outfitDir).isDirectory()) return null;
+      const outfitCfg = readStoredOutfitConfigFast(outfitDir, oid);
+      if (!outfitCfg) return null;
+      const clipPolicy = outfitCfg.clipPolicy || "inherit";
+      if (clipPolicy === "native-only") return null;
+      const fromOutfit = readStoredLive2dClip(outfitDir, outfitCfg, relPath);
+      if (fromOutfit) return fromOutfit;
+      if (clipPolicy !== "inherit") return null;
+    }
+    const config = readStoredLive2dConfigFast(dir);
+    if (!config) return null;
+    return readStoredLive2dClip(dir, config, relPath);
   } catch {
     return null;
   }

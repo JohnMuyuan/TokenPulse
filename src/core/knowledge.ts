@@ -122,7 +122,7 @@ export function parseKnowledge(value: unknown): Knowledge | null {
   return { schema: 1, version: input.version, updatedAt: text(input.updatedAt, 40), prices, aliases, ...(capabilities ? { capabilities } : {}), ...(effortUsage ? { effortUsage } : {}), ...(labels.length ? { labels } : {}), ...(displayNames.length ? { displayNames } : {}) };
 }
 
-const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive", "auto", "not_supported"]);
+const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "adaptive", "auto", "not_supported"]);
 const USAGE_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 /** 等级消耗表：只收认识的等级名、正的有限数字，型号 id 限长、数量有上限。 */
 function parseEffortUsage(value: unknown): EffortUsage | undefined {

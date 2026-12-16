@@ -15,6 +15,28 @@ import { copyIntoData, dataFile, removeFromData, writeJson } from "./paths";
 export type Live2dImageType = "png" | "gif" | "webp" | "jpeg";
 export type Live2dMode = "full" | "desk";
 export type Live2dHideDesk = "auto" | boolean;
+export type Live2dOutfitType = "model" | "toggle" | "textures";
+export type Live2dClipPolicy = "inherit" | "override-or-disable" | "native-only";
+export type Live2dHandStyleMode = "glove" | "fingerless" | "bare" | "paw";
+
+export const LIVE2D_HAND_PALETTE_KEYS = [
+  "gloveBase", "gloveLight", "gloveDark", "gloveMid", "gloveTip",
+  "seam", "accent", "ink",
+  "skin", "skinLight", "skinShadow",
+  "highlight", "pressGlow", "pad",
+] as const;
+export type Live2dHandPaletteKey = (typeof LIVE2D_HAND_PALETTE_KEYS)[number];
+export type Live2dHandPalette = Partial<Record<Live2dHandPaletteKey, string>>;
+export type Live2dHandWristBand = { color: string; accent?: string; height?: number };
+export type Live2dHandStyle = {
+  mode: Live2dHandStyleMode;
+  palette?: Live2dHandPalette;
+  wristBand?: Live2dHandWristBand;
+  wristAnchorL?: [number, number];
+  wristAnchorR?: [number, number];
+  cuffWidthRange?: [number, number];
+  overlapY?: number;
+};
 
 export type Live2dArmIk = {
   shoulder: [number, number];
@@ -112,6 +134,62 @@ export type Live2dConfig = {
   workLaptopOverlay?: string;
   /** 模型包目录内是否附带了经过标记校验的 live2dcubismcore.min.js。 */
   hasLocalCore?: boolean;
+  /** 可选：程序化 10 指关节手部的渲染样式（缺省为 tactical glove，兼容既有模型）。 */
+  handStyle?: Live2dHandStyle;
+  /** 可选：服装/模型的动作视频策略。 */
+  clipPolicy?: Live2dClipPolicy;
+  /** 可选：需要禁用的动作键（同步关闭对应点击热区与过渡）。 */
+  disabledActions?: string[];
+  /** 可选：每帧动作/互斥之后持久覆盖的 Part 不透明度（支持末尾 * 通配，0..1）。 */
+  partOpacities?: Record<string, number>;
+  /** 可选：每帧动作之后持久覆盖的参数值。 */
+  params?: Record<string, number>;
+  /** 可选：每帧持久叠加的表情名。 */
+  expression?: string;
+};
+
+export type Live2dOutfitOverrides = Partial<Pick<
+  Live2dConfig,
+  "scale" | "offsetX" | "offsetY" | "deskScale" | "deskOffsetX" | "deskOffsetY" | "idleDeskMs" | "deskLean" | "hideDesk" | "eyeBlink" | "breath" | "physics"
+>>;
+
+export type Live2dOutfitConfig = {
+  id: string;
+  name: string;
+  author?: string;
+  type: Live2dOutfitType;
+  preview?: string;
+  model?: string;
+  textures?: string[];
+  frontParts?: string[];
+  groundParts?: string[];
+  armIk?: { left?: Live2dArmIk; right?: Live2dArmIk };
+  hang?: Live2dHang;
+  desk?: Record<string, unknown>;
+  live2dOverrides?: Live2dOutfitOverrides;
+  handStyle?: Live2dHandStyle;
+  partOpacities?: Record<string, number>;
+  params?: Record<string, number>;
+  expression?: string;
+  clipPolicy?: Live2dClipPolicy;
+  disabledActions?: string[];
+  actionClips?: Record<string, Live2dActionClipConfig>;
+  actionTransitions?: Record<string, Live2dActionTransitionConfig>;
+  workLaptopOverlay?: string;
+};
+
+export type Live2dOutfitSummary = {
+  id: string;
+  name: string;
+  author?: string;
+  type: Live2dOutfitType;
+  preview?: string;
+  previewDataUrl?: string;
+  clipPolicy?: Live2dClipPolicy;
+  disabledActions?: string[];
+  desk?: Record<string, unknown>;
+  live2dOverrides?: Live2dOutfitOverrides;
+  handStyle?: Live2dHandStyle;
 };
 
 export type Live2dActionClipConfig = {
@@ -141,6 +219,7 @@ export type Live2dActionClipAsset = {
   path: string;
   mime: string;
   data: Uint8Array;
+  source?: "base" | "outfit";
   durationMs?: number;
   stillMs?: number;
   loop?: boolean;
@@ -152,6 +231,7 @@ export type Live2dActionTransitionAsset = {
   mime: string;
   data?: Uint8Array;
   lazy?: boolean;
+  source?: "base" | "outfit";
   durationMs?: number;
   stillMs?: number;
   bottomShow?: number;
@@ -196,6 +276,11 @@ export type Live2dBundle = {
   config: Live2dConfig;
   hasLocalCore: boolean;
   hasGlobalCore: boolean;
+  outfitId?: string;
+  outfitType?: Live2dOutfitType;
+  reuseBaseModel?: boolean;
+  keepBaseClips?: boolean;
+  keepWorkLaptop?: boolean;
 };
 
 export type Live2dReadPlan = {
@@ -219,7 +304,11 @@ export const LIVE2D_ACTION_CLIPS_MAX = 1024;
 export const LIVE2D_ACTION_TRANSITIONS_MAX = 1024;
 export const LIVE2D_FILES_MAX = 1200;
 export const LIVE2D_EAGER_TRANSITIONS_MAX_BYTES = 32 * 1024 * 1024;
+export const LIVE2D_OUTFITS_MAX = 40;
+export const LIVE2D_OUTFIT_MANIFEST_MAX = 1024 * 1024;
+export const LIVE2D_OUTFIT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
 
+const SAFE_COLOR = /^(?:#[0-9a-f]{3}|#[0-9a-f]{6}|#[0-9a-f]{8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
 const IMAGE_MIME: Record<Live2dImageType, string> = {
   png: "image/png",
   gif: "image/gif",
@@ -235,6 +324,74 @@ const SAFE_PARAM_ID = /^[A-Za-z0-9_.:/\- ]{1,80}$/;
 const SAFE_PART_PATTERN = /^[A-Za-z0-9_.:/\- ]{1,80}\*?$/;
 const SAFE_SLOT_KEY = /^[A-Za-z0-9_-]{1,80}$/;
 const SAFE_TRANSITION_KEY = /^([A-Za-z0-9_-]{1,40})(?:->|__to__)([A-Za-z0-9_-]{1,40})$/;
+
+const FILE_HEADER_CACHE_MAX = 4096;
+const MANIFEST_CACHE_MAX = 128;
+const fileHeaderCache = new Map<string, { sig: string; value: string | boolean | null }>();
+const manifestConfigCache = new Map<string, { sig: string; config: Live2dConfig }>();
+
+function statSig(st: fs.Stats): string {
+  return `${st.mtimeMs}|${st.ctimeMs}|${st.size}|${st.ino}`;
+}
+
+function cacheSet<V>(map: Map<string, V>, key: string, value: V, max: number) {
+  if (map.size >= max && !map.has(key)) {
+    const first = map.keys().next().value;
+    if (first !== undefined) map.delete(first);
+  }
+  map.set(key, value);
+}
+
+/** 清理已存储 Live2D 文件头与清单校验缓存（删除包/服装或测试篡改时调用）。 */
+export function clearStoredLive2dCache(dirPrefix?: string) {
+  if (!dirPrefix) {
+    fileHeaderCache.clear();
+    manifestConfigCache.clear();
+    return;
+  }
+  const norm = path.resolve(dirPrefix).toLowerCase();
+  const normSep = norm.endsWith(path.sep) ? norm : norm + path.sep;
+  const match = (k: string) => {
+    const kl = k.replace(/^(?:clip|img|moc|outfit):/, "").toLowerCase();
+    return kl === norm || kl.startsWith(normSep);
+  };
+  for (const k of Array.from(fileHeaderCache.keys())) if (match(k)) fileHeaderCache.delete(k);
+  for (const k of Array.from(manifestConfigCache.keys())) if (match(k)) manifestConfigCache.delete(k);
+}
+
+function cachedClipMime(full: string, st: fs.Stats): string | null {
+  const key = `clip:${full}`;
+  const sig = statSig(st);
+  const hit = fileHeaderCache.get(key);
+  if (hit && hit.sig === sig) return hit.value as string | null;
+  const val = detectClipMime(readHead(full, 128));
+  cacheSet(fileHeaderCache, key, { sig, value: val }, FILE_HEADER_CACHE_MAX);
+  return val;
+}
+
+function cachedImageType(full: string, st: fs.Stats): Live2dImageType | null {
+  const key = `img:${full}`;
+  const sig = statSig(st);
+  const hit = fileHeaderCache.get(key);
+  if (hit && hit.sig === sig) return hit.value as Live2dImageType | null;
+  const val = detectImageType(readHead(full));
+  cacheSet(fileHeaderCache, key, { sig, value: val }, FILE_HEADER_CACHE_MAX);
+  return val;
+}
+
+function cachedIsMoc3(full: string, st: fs.Stats): boolean {
+  const key = `moc:${full}`;
+  const sig = statSig(st);
+  const hit = fileHeaderCache.get(key);
+  if (hit && hit.sig === sig) return hit.value === true;
+  const val = isMoc3Head(readHead(full, 8));
+  cacheSet(fileHeaderCache, key, { sig, value: val }, FILE_HEADER_CACHE_MAX);
+  return val;
+}
+
+export function isSafeLive2dColor(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.trim().length <= 48 && SAFE_COLOR.test(value.trim());
+}
 
 const clampNum = (v: number, lo: number, hi: number, digits: number) => {
   const f = 10 ** digits;
@@ -723,6 +880,107 @@ export function normalizeLive2dConfig(
     out.preview = obj.preview;
   }
   if (obj.hasLocalCore === true) out.hasLocalCore = true;
+  if (obj.handStyle != null) {
+    out.handStyle = normalizeHandStyle(obj.handStyle, "live2d.handStyle");
+  }
+  if (obj.clipPolicy != null) {
+    if (obj.clipPolicy !== "inherit" && obj.clipPolicy !== "override-or-disable" && obj.clipPolicy !== "native-only") {
+      throw new Error("live2d.clipPolicy 只能是 inherit、override-or-disable 或 native-only");
+    }
+    out.clipPolicy = obj.clipPolicy;
+  }
+  if (obj.disabledActions != null) {
+    if (!Array.isArray(obj.disabledActions)) throw new Error("live2d.disabledActions 必须是字符串数组");
+    const list = [...new Set(obj.disabledActions.filter((x): x is string => typeof x === "string" && SAFE_SLOT_KEY.test(x.trim())).map((x) => x.trim()))].slice(0, 256);
+    if (list.length) out.disabledActions = list;
+  }
+  if (obj.partOpacities != null) {
+    if (typeof obj.partOpacities !== "object" || Array.isArray(obj.partOpacities)) throw new Error("live2d.partOpacities 必须是对象");
+    const map: Record<string, number> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(obj.partOpacities as Record<string, unknown>)) {
+      if (count >= 256 || !SAFE_PART_PATTERN.test(k.trim())) continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) { map[k.trim()] = clampNum(n, 0, 1, 3); count++; }
+    }
+    if (count > 0) out.partOpacities = map;
+  }
+  if (obj.params != null) {
+    if (typeof obj.params !== "object" || Array.isArray(obj.params)) throw new Error("live2d.params 必须是对象");
+    const map: Record<string, number> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(obj.params as Record<string, unknown>)) {
+      if (count >= 256 || !SAFE_PARAM_ID.test(k.trim())) continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) { map[k.trim()] = clampNum(n, -1000, 1000, 4); count++; }
+    }
+    if (count > 0) out.params = map;
+  }
+  if (typeof obj.expression === "string") {
+    const ex = obj.expression.trim();
+    if (ex && ex.length <= 80 && !/[\x00-\x1f]/.test(ex)) out.expression = ex;
+  }
+  return out;
+}
+
+export function normalizeHandStyle(raw: unknown, label = "handStyle"): Live2dHandStyle {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${label} 必须是对象`);
+  const obj = raw as Record<string, unknown>;
+  const modeRaw = obj.mode == null ? "glove" : obj.mode;
+  if (modeRaw !== "glove" && modeRaw !== "fingerless" && modeRaw !== "bare" && modeRaw !== "paw") {
+    throw new Error(`${label}.mode 只能是 glove、fingerless、bare 或 paw`);
+  }
+  const out: Live2dHandStyle = { mode: modeRaw };
+  if (obj.palette != null) {
+    if (typeof obj.palette !== "object" || Array.isArray(obj.palette)) throw new Error(`${label}.palette 必须是对象`);
+    const pal: Live2dHandPalette = {};
+    const po = obj.palette as Record<string, unknown>;
+    for (const key of LIVE2D_HAND_PALETTE_KEYS) {
+      const v = po[key];
+      if (v == null || v === "") continue;
+      if (!isSafeLive2dColor(v)) throw new Error(`${label}.palette.${key} 必须是有效的颜色值`);
+      pal[key] = v.trim();
+    }
+    if (Object.keys(pal).length) out.palette = pal;
+  }
+  if (obj.wristBand != null) {
+    if (typeof obj.wristBand !== "object" || Array.isArray(obj.wristBand)) throw new Error(`${label}.wristBand 必须是对象`);
+    const wb = obj.wristBand as Record<string, unknown>;
+    if (!isSafeLive2dColor(wb.color)) throw new Error(`${label}.wristBand.color 必须是有效的颜色值`);
+    const band: Live2dHandWristBand = { color: wb.color.trim() };
+    if (wb.accent != null && wb.accent !== "") {
+      if (!isSafeLive2dColor(wb.accent)) throw new Error(`${label}.wristBand.accent 必须是有效的颜色值`);
+      band.accent = wb.accent.trim();
+    }
+    if (wb.height != null) {
+      const h = Number(wb.height);
+      if (Number.isFinite(h)) band.height = clampNum(h, 1, 16, 2);
+    }
+    out.wristBand = band;
+  }
+  const readAnchor = (v: unknown, aLabel: string): [number, number] | undefined => {
+    if (v == null) return undefined;
+    if (!Array.isArray(v) || v.length !== 2) throw new Error(`${aLabel} 必须是 [x, y] 数组`);
+    const x = Number(v[0]), y = Number(v[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${aLabel} 坐标必须是有效数字`);
+    return [clampNum(x, -128, 416, 2), clampNum(y, -128, 352, 2)];
+  };
+  const al = readAnchor(obj.wristAnchorL, `${label}.wristAnchorL`);
+  if (al) out.wristAnchorL = al;
+  const ar = readAnchor(obj.wristAnchorR, `${label}.wristAnchorR`);
+  if (ar) out.wristAnchorR = ar;
+  if (obj.cuffWidthRange != null) {
+    if (!Array.isArray(obj.cuffWidthRange) || obj.cuffWidthRange.length !== 2) throw new Error(`${label}.cuffWidthRange 必须是 [min, max] 数组`);
+    const lo = Number(obj.cuffWidthRange[0]), hi = Number(obj.cuffWidthRange[1]);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) throw new Error(`${label}.cuffWidthRange 必须是有效数字`);
+    const cLo = clampNum(lo, 4, 48, 2);
+    const cHi = clampNum(Math.max(cLo, hi), 4, 48, 2);
+    out.cuffWidthRange = [cLo, cHi];
+  }
+  if (obj.overlapY != null) {
+    const oy = Number(obj.overlapY);
+    if (Number.isFinite(oy)) out.overlapY = clampNum(oy, -4, 24, 2);
+  }
   return out;
 }
 
@@ -1077,14 +1335,14 @@ export function verifyStoredLive2d(packDir: string, rawConfig: unknown, defaultM
   const modelDirRel = path.posix.dirname(modelRel) === "." ? "" : path.posix.dirname(modelRel);
   const mocRel = joinRel(modelDirRel, fr.Moc, "Moc");
   const mocInfo = resolveSafeFile(root, mocRel, "Moc");
-  if (!isMoc3Head(readHead(mocInfo.full, 8))) throw new Error("Moc 文件已损坏");
+  if (!cachedIsMoc3(mocInfo.full, mocInfo.stat)) throw new Error("Moc 文件已损坏");
   if (!Array.isArray(fr.Textures) || fr.Textures.length === 0) throw new Error("缺少贴图");
   const firstTexRel = joinRel(modelDirRel, fr.Textures[0], "Textures[0]");
   resolveSafeFile(root, firstTexRel, "Textures[0]");
   if (config.actionClips) {
     for (const [key, clip] of Object.entries(config.actionClips)) {
       const info = resolveSafeFile(root, clip.file, `actionClips.${key}`);
-      if (info.stat.size > LIVE2D_CLIP_MAX || !detectClipMime(readHead(info.full, 128))) {
+      if (info.stat.size > LIVE2D_CLIP_MAX || !cachedClipMime(info.full, info.stat)) {
         throw new Error(`动作片段已损坏：${clip.file}`);
       }
     }
@@ -1092,14 +1350,14 @@ export function verifyStoredLive2d(packDir: string, rawConfig: unknown, defaultM
   if (config.actionTransitions) {
     for (const [key, clip] of Object.entries(config.actionTransitions)) {
       const info = resolveSafeFile(root, clip.file, `actionTransitions.${key}`);
-      if (info.stat.size > LIVE2D_CLIP_MAX || !detectClipMime(readHead(info.full, 128))) {
+      if (info.stat.size > LIVE2D_CLIP_MAX || !cachedClipMime(info.full, info.stat)) {
         throw new Error(`动作过渡片段已损坏：${clip.file}`);
       }
     }
   }
   if (config.workLaptopOverlay) {
     const info = resolveSafeFile(root, config.workLaptopOverlay, "live2d.workLaptopOverlay");
-    const type = detectImageType(readHead(info.full));
+    const type = cachedImageType(info.full, info.stat);
     if (info.stat.size > 5 * 1024 * 1024 || !type || type === "jpeg") {
       throw new Error(`工作态笔记本叠图已损坏：${config.workLaptopOverlay}`);
     }
@@ -1113,8 +1371,45 @@ export function verifyStoredLive2d(packDir: string, rawConfig: unknown, defaultM
   return config;
 }
 
+export type ReadStoredBundleOpts = {
+  includeClips?: boolean;
+  includeTransitions?: boolean;
+  includeWorkLaptop?: boolean;
+  localCoreDir?: string;
+  clipSource?: "base" | "outfit";
+};
+
+/** 快速读取并按 manifest mtime/size 缓存已存储宠物的 live2d 配置（避免每次按需拉取单个片段时全目录扫描 500+ 文件）。 */
+export function readStoredLive2dConfigFast(packDir: string): Live2dConfig | null {
+  const manifest = path.resolve(packDir, "pet.json");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(manifest); } catch { return null; }
+  if (!st.isFile() || st.size > LIVE2D_JSON_MAX) return null;
+  const sig = statSig(st);
+  const hit = manifestConfigCache.get(manifest);
+  if (hit && hit.sig === sig) return hit.config;
+  try {
+    const raw = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.live2d || typeof raw.live2d !== "object") return null;
+    const l2d = raw.live2d as Record<string, unknown>;
+    const modelRel = safeRelPath(l2d.model, "live2d.model");
+    const states = raw.states && typeof raw.states === "object" && !Array.isArray(raw.states) ? raw.states as Record<string, unknown> : null;
+    const hasIdle = Boolean(states && typeof states.idle === "string" && states.idle.trim());
+    const config = normalizeLive2dConfig(l2d, modelRel, hasIdle ? "desk" : "full");
+    cacheSet(manifestConfigCache, manifest, { sig, config }, MANIFEST_CACHE_MAX);
+    return config;
+  } catch {
+    return null;
+  }
+}
+
 /** 读取已存储 Live2D 模型的完整数据包（仅在桌宠窗口实际挂载该模型时调用）。 */
-export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): Live2dBundle {
+export function readStoredLive2dBundle(packDir: string, config: Live2dConfig, opts?: ReadStoredBundleOpts): Live2dBundle {
+  const includeClips = opts?.includeClips !== false;
+  const includeTransitions = opts?.includeTransitions !== false;
+  const includeWorkLaptop = opts?.includeWorkLaptop !== false;
+  const clipSource = opts?.clipSource;
+  const coreDir = opts?.localCoreDir || packDir;
   const root = path.join(packDir, "live2d");
   const modelRel = safeRelPath(config.model, "live2d.model");
   const modelDirRel = path.posix.dirname(modelRel) === "." ? "" : path.posix.dirname(modelRel);
@@ -1218,7 +1513,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
   }
 
   let actionClips: Record<string, Live2dActionClipAsset> | undefined;
-  if (config.actionClips) {
+  if (includeClips && config.actionClips) {
     const map: Record<string, Live2dActionClipAsset> = {};
     for (const [key, clip] of Object.entries(config.actionClips)) {
       const info = resolveSafeFile(root, clip.file, `actionClips.${key}`);
@@ -1231,6 +1526,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
         path: clip.file,
         mime,
         data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        ...(clipSource ? { source: clipSource } : {}),
         ...(clip.durationMs != null ? { durationMs: clip.durationMs } : {}),
         ...(clip.stillMs != null ? { stillMs: clip.stillMs } : {}),
         ...(clip.loop ? { loop: true } : {}),
@@ -1241,7 +1537,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
   }
 
   let actionTransitions: Record<string, Live2dActionTransitionAsset> | undefined;
-  if (config.actionTransitions) {
+  if (includeTransitions && config.actionTransitions) {
     const entries: Array<{ key: string; clip: Live2dActionTransitionConfig; full: string; size: number; mime: string }> = [];
     let transitionBytes = 0;
     for (const [key, clip] of Object.entries(config.actionTransitions)) {
@@ -1265,6 +1561,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
         path: item.clip.file,
         mime: item.mime,
         ...(data ? { data } : { lazy: true }),
+        ...(clipSource ? { source: clipSource } : {}),
         ...(item.clip.durationMs != null ? { durationMs: item.clip.durationMs } : {}),
         ...(item.clip.stillMs != null ? { stillMs: item.clip.stillMs } : {}),
         ...(item.clip.bottomShow != null ? { bottomShow: item.clip.bottomShow } : {}),
@@ -1277,7 +1574,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
   }
 
   let workLaptopOverlay: Live2dImageAsset | undefined;
-  if (config.workLaptopOverlay) {
+  if (includeWorkLaptop && config.workLaptopOverlay) {
     const info = resolveSafeFile(root, config.workLaptopOverlay, "live2d.workLaptopOverlay");
     if (info.stat.size > 5 * 1024 * 1024) throw new Error("工作态笔记本叠图超出大小限制");
     checkBudget(info.stat.size);
@@ -1289,7 +1586,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
 
   let hasLocalCore = false;
   try {
-    validateLive2dCoreFile(path.join(packDir, LIVE2D_CORE_FILE));
+    validateLive2dCoreFile(path.join(coreDir, LIVE2D_CORE_FILE));
     hasLocalCore = true;
   } catch { /* absent */ }
 
@@ -1316,7 +1613,7 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig): L
 /** 按需读取单个已声明的 Live2D 动作/过渡片段（用于 500+ 过渡包懒加载，严格白名单校验）。 */
 export function readStoredLive2dClip(
   packDir: string,
-  config: Live2dConfig,
+  config: Pick<Live2dConfig, "actionClips" | "actionTransitions">,
   relPath: unknown,
 ): { path: string; mime: string; data: Uint8Array } | null {
   let norm: string;
@@ -1339,5 +1636,424 @@ export function readStoredLive2dClip(
     return { path: norm, mime, data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
   } catch {
     return null;
+  }
+}
+
+export type Live2dOutfitReadPlan = {
+  config: Live2dOutfitConfig;
+  files: Map<string, string>;
+  totalBytes: number;
+  preview?: { file: string; type: Live2dImageType };
+  missing: string[];
+};
+
+const OUTFIT_OVERRIDE_KEYS: readonly (keyof Live2dOutfitOverrides)[] = [
+  "scale", "offsetX", "offsetY", "deskScale", "deskOffsetX", "deskOffsetY",
+  "idleDeskMs", "deskLean", "hideDesk", "eyeBlink", "breath", "physics",
+];
+
+function normalizeOutfitManifest(
+  raw: Record<string, unknown>,
+  fallbackId: string,
+  normalizeDesk?: (rawDesk: unknown) => Record<string, unknown> | undefined,
+): Live2dOutfitConfig {
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name || name.length > 40) throw new Error("outfit.json 里要写名字（name），最多 40 个字");
+  const author = typeof raw.author === "string" ? raw.author.trim().slice(0, 40) : "";
+  let id = fallbackId;
+  if (typeof raw.id === "string" && raw.id.trim()) {
+    const candidate = raw.id.trim();
+    if (!LIVE2D_OUTFIT_ID.test(candidate)) throw new Error("outfit.json 的 id 只能包含字母、数字、下划线或短横线，且以字母或数字开头");
+    id = candidate;
+  }
+  let type: Live2dOutfitType;
+  if (raw.type != null) {
+    if (raw.type !== "model" && raw.type !== "toggle" && raw.type !== "textures") {
+      throw new Error("outfit.json 的 type 只能是 model、toggle 或 textures");
+    }
+    type = raw.type;
+  } else if (typeof raw.model === "string" && raw.model.trim()) {
+    type = "model";
+  } else if (Array.isArray(raw.textures) && raw.textures.length > 0) {
+    type = "textures";
+  } else if (raw.partOpacities != null || raw.params != null || raw.expression != null) {
+    type = "toggle";
+  } else {
+    throw new Error("outfit.json 需要指定 type（model / toggle / textures）或对应的模型/贴图/部件字段");
+  }
+
+  let modelRel: string | undefined;
+  if (type === "model") {
+    if (typeof raw.model !== "string" || !raw.model.trim()) throw new Error("outfit.json 的 type 为 model 时必须填写 model（.model3.json）");
+    modelRel = safeRelPath(raw.model, "outfit.model");
+    if (!/\.model3\.json$/i.test(modelRel)) throw new Error("outfit.model 必须指向 .model3.json 文件");
+  }
+
+  let textures: string[] | undefined;
+  if (type === "textures") {
+    if (!Array.isArray(raw.textures) || raw.textures.length === 0 || raw.textures.length > 32) {
+      throw new Error("outfit.json 的 type 为 textures 时必须填写 1～32 张 textures 贴图路径");
+    }
+    textures = raw.textures.map((t, i) => safeRelPath(t, `outfit.textures[${i}]`));
+  }
+
+  const ovRaw = raw.live2dOverrides != null ? raw.live2dOverrides : undefined;
+  if (ovRaw != null && (typeof ovRaw !== "object" || Array.isArray(ovRaw))) {
+    throw new Error("outfit.json 的 live2dOverrides 必须是对象");
+  }
+  const mergedForNorm: Record<string, unknown> = {
+    ...(ovRaw as Record<string, unknown> | undefined),
+    ...(raw.frontParts != null ? { frontParts: raw.frontParts } : {}),
+    ...(raw.groundParts != null ? { groundParts: raw.groundParts } : {}),
+    ...(raw.armIk != null ? { armIk: raw.armIk } : {}),
+    ...(raw.hang != null ? { hang: raw.hang } : {}),
+    ...(raw.handStyle != null ? { handStyle: raw.handStyle } : {}),
+    ...(raw.clipPolicy != null ? { clipPolicy: raw.clipPolicy } : {}),
+    ...(raw.disabledActions != null ? { disabledActions: raw.disabledActions } : {}),
+    ...(raw.partOpacities != null ? { partOpacities: raw.partOpacities } : {}),
+    ...(raw.params != null ? { params: raw.params } : {}),
+    ...(raw.expression != null ? { expression: raw.expression } : {}),
+    ...(raw.actionClips != null ? { actionClips: raw.actionClips } : {}),
+    ...(raw.actionTransitions != null ? { actionTransitions: raw.actionTransitions } : {}),
+    ...(raw.workLaptopOverlay != null ? { workLaptopOverlay: raw.workLaptopOverlay } : {}),
+  };
+  const norm = normalizeLive2dConfig(mergedForNorm, modelRel || "outfit.model3.json", "full");
+  const live2dOverrides: Live2dOutfitOverrides = {};
+  if (ovRaw) {
+    for (const k of OUTFIT_OVERRIDE_KEYS) {
+      if (k in (ovRaw as Record<string, unknown>) && norm[k] !== undefined) {
+        (live2dOverrides as Record<string, unknown>)[k] = norm[k];
+      }
+    }
+  }
+  const desk = raw.desk != null && normalizeDesk ? normalizeDesk(raw.desk) : undefined;
+  const preview = typeof raw.preview === "string" && raw.preview.trim() && !/[\\/]/.test(raw.preview.trim()) && raw.preview.trim().length <= 100
+    ? raw.preview.trim()
+    : undefined;
+
+  return {
+    id,
+    name,
+    ...(author ? { author } : {}),
+    type,
+    ...(preview ? { preview } : {}),
+    ...(modelRel ? { model: modelRel } : {}),
+    ...(textures ? { textures } : {}),
+    ...(norm.frontParts ? { frontParts: norm.frontParts } : {}),
+    ...(norm.groundParts ? { groundParts: norm.groundParts } : {}),
+    ...(norm.armIk ? { armIk: norm.armIk } : {}),
+    ...(norm.hang ? { hang: norm.hang } : {}),
+    ...(desk && Object.keys(desk).length ? { desk } : {}),
+    ...(Object.keys(live2dOverrides).length ? { live2dOverrides } : {}),
+    ...(norm.handStyle ? { handStyle: norm.handStyle } : {}),
+    ...(norm.partOpacities ? { partOpacities: norm.partOpacities } : {}),
+    ...(norm.params ? { params: norm.params } : {}),
+    ...(norm.expression ? { expression: norm.expression } : {}),
+    ...(norm.clipPolicy ? { clipPolicy: norm.clipPolicy } : {}),
+    ...(norm.disabledActions ? { disabledActions: norm.disabledActions } : {}),
+    ...(norm.actionClips ? { actionClips: norm.actionClips } : {}),
+    ...(norm.actionTransitions ? { actionTransitions: norm.actionTransitions } : {}),
+    ...(norm.workLaptopOverlay ? { workLaptopOverlay: norm.workLaptopOverlay } : {}),
+  };
+}
+
+/** 校验并规划待导入的服装文件夹（每套服装独立享有 LIVE2D_FILES_MAX / LIVE2D_PACK_MAX 预算）。 */
+export function readLive2dOutfitFolder(
+  dir: string,
+  normalizeDesk?: (rawDesk: unknown) => Record<string, unknown> | undefined,
+): Live2dOutfitReadPlan {
+  const manifest = path.join(dir, "outfit.json");
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(manifest); } catch { throw new Error("这个文件夹里没有 outfit.json"); }
+  if (!stat.isFile() || stat.size > LIVE2D_OUTFIT_MANIFEST_MAX) throw new Error("outfit.json 不是普通文件，或者太大了");
+  const raw = readJsonFile(manifest, stat, "outfit.json");
+  const config = normalizeOutfitManifest(raw, "outfit-pending", normalizeDesk);
+  const files = new Map<string, string>();
+  const missing: string[] = [];
+  let totalBytes = 0;
+  const fileMaxMb = Math.round(LIVE2D_FILE_MAX / (1024 * 1024));
+  const packMaxMb = Math.round(LIVE2D_PACK_MAX / (1024 * 1024));
+  const track = (rel: string, full: string, size: number, label: string) => {
+    if (size > LIVE2D_FILE_MAX) throw new Error(`「${label}」超过 ${fileMaxMb} MB：${rel}`);
+    if (files.has(rel)) return;
+    if (files.size >= LIVE2D_FILES_MAX) throw new Error(`单套服装文件超过 ${LIVE2D_FILES_MAX} 个上限`);
+    totalBytes += size;
+    if (totalBytes > LIVE2D_PACK_MAX) throw new Error(`单套服装超过 ${packMaxMb} MB 上限`);
+    files.set(rel, full);
+  };
+
+  let modelDirRel = "";
+  if (config.type === "model" && config.model) {
+    const plan = readLive2dModel(dir, config.model, undefined, { defaultMode: "full" });
+    modelDirRel = path.posix.dirname(config.model) === "." ? "" : path.posix.dirname(config.model);
+    for (const [rel, src] of plan.files) files.set(rel, src);
+    totalBytes = plan.totalBytes;
+    missing.push(...plan.missing);
+  } else if (config.type === "textures" && config.textures) {
+    for (let i = 0; i < config.textures.length; i++) {
+      const rel = config.textures[i];
+      const info = resolveSafeFile(dir, rel, `outfit.textures[${i}]`);
+      if (!detectImageType(readHead(info.full))) throw new Error(`服装贴图不是 PNG、WebP、JPEG 或 GIF：${rel}`);
+      track(rel, info.full, info.stat.size, `outfit.textures[${i}]`);
+    }
+  }
+
+  const clipMaxMb = Math.round(LIVE2D_CLIP_MAX / (1024 * 1024));
+  if (config.actionClips) {
+    for (const [k, clip] of Object.entries(config.actionClips)) {
+      const info = resolveSafeFile(dir, clip.file, `actionClips.${k}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error(`「actionClips.${k}」超过 ${clipMaxMb} MB：${clip.file}`);
+      if (!detectClipMime(readHead(info.full, 128))) throw new Error(`「actionClips.${k}」不是有效的 WebM 或动图：${clip.file}`);
+      track(clip.file, info.full, info.stat.size, `actionClips.${k}`);
+    }
+  }
+  if (config.actionTransitions) {
+    for (const [k, clip] of Object.entries(config.actionTransitions)) {
+      const info = resolveSafeFile(dir, clip.file, `actionTransitions.${k}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error(`「actionTransitions.${k}」超过 ${clipMaxMb} MB：${clip.file}`);
+      if (!detectClipMime(readHead(info.full, 128))) throw new Error(`「actionTransitions.${k}」不是有效的 WebM 或动图：${clip.file}`);
+      track(clip.file, info.full, info.stat.size, `actionTransitions.${k}`);
+    }
+  }
+  if (config.workLaptopOverlay) {
+    const info = resolveSafeFile(dir, config.workLaptopOverlay, "outfit.workLaptopOverlay");
+    if (info.stat.size > 5 * 1024 * 1024) throw new Error("「outfit.workLaptopOverlay」超过 5 MB");
+    const type = detectImageType(readHead(info.full));
+    if (!type || type === "jpeg") throw new Error(`「outfit.workLaptopOverlay」必须是 PNG、WebP 或 GIF 透明图：${config.workLaptopOverlay}`);
+    track(config.workLaptopOverlay, info.full, info.stat.size, "outfit.workLaptopOverlay");
+  }
+
+  const preview = findAutoPreview(dir, modelDirRel, raw.preview);
+  if (preview) {
+    const st = fs.lstatSync(preview.file);
+    totalBytes += st.size;
+    if (totalBytes > LIVE2D_PACK_MAX) throw new Error(`单套服装超过 ${packMaxMb} MB 上限`);
+    config.preview = `outfit-preview.${preview.type === "jpeg" ? "jpg" : preview.type}`;
+  } else {
+    delete config.preview;
+  }
+
+  return { config, files, totalBytes, preview, missing };
+}
+
+export function copyLive2dOutfitFiles(plan: Live2dOutfitReadPlan, targetOutfitDir: string) {
+  const base = path.join(targetOutfitDir, "live2d");
+  for (const [rel, src] of plan.files) {
+    const dst = path.join(base, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    copyIntoData(src, dst);
+  }
+  if (plan.preview && plan.config.preview) {
+    copyIntoData(plan.preview.file, path.join(targetOutfitDir, plan.config.preview));
+  }
+}
+
+/** 校验并读取已存储的单套服装配置（按文件头 stat 签名缓存，避免重复全盘读取）。 */
+export function verifyStoredLive2dOutfit(
+  outfitDir: string,
+  outfitId: string,
+  normalizeDesk?: (rawDesk: unknown) => Record<string, unknown> | undefined,
+): Live2dOutfitConfig {
+  const manifest = path.join(outfitDir, "outfit.json");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(manifest); } catch { throw new Error("缺少 outfit.json"); }
+  if (!st.isFile() || st.size > LIVE2D_OUTFIT_MANIFEST_MAX) throw new Error("outfit.json 无效");
+  const raw = readJsonFile(manifest, st, "outfit.json");
+  const config = normalizeOutfitManifest({ ...raw, id: outfitId }, outfitId, normalizeDesk);
+  const root = path.join(outfitDir, "live2d");
+  if (config.type === "model" && config.model) {
+    verifyStoredLive2d(outfitDir, { model: config.model, mode: "full" }, "full");
+  } else if (config.type === "textures" && config.textures) {
+    for (let i = 0; i < config.textures.length; i++) {
+      const info = resolveSafeFile(root, config.textures[i], `outfit.textures[${i}]`);
+      if (info.stat.size > LIVE2D_FILE_MAX || !cachedImageType(info.full, info.stat)) {
+        throw new Error(`服装贴图已损坏：${config.textures[i]}`);
+      }
+    }
+  }
+  if (config.actionClips) {
+    for (const [k, clip] of Object.entries(config.actionClips)) {
+      const info = resolveSafeFile(root, clip.file, `actionClips.${k}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX || !cachedClipMime(info.full, info.stat)) {
+        throw new Error(`服装动作片段已损坏：${clip.file}`);
+      }
+    }
+  }
+  if (config.actionTransitions) {
+    for (const [k, clip] of Object.entries(config.actionTransitions)) {
+      const info = resolveSafeFile(root, clip.file, `actionTransitions.${k}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX || !cachedClipMime(info.full, info.stat)) {
+        throw new Error(`服装过渡片段已损坏：${clip.file}`);
+      }
+    }
+  }
+  if (config.workLaptopOverlay) {
+    const info = resolveSafeFile(root, config.workLaptopOverlay, "outfit.workLaptopOverlay");
+    const type = cachedImageType(info.full, info.stat);
+    if (info.stat.size > 5 * 1024 * 1024 || !type || type === "jpeg") {
+      throw new Error(`服装工作态叠图已损坏：${config.workLaptopOverlay}`);
+    }
+  }
+  return config;
+}
+
+export function readStoredOutfitPreview(outfitDir: string, preview?: string): string | null {
+  if (!preview || /[\\/]/.test(preview)) return null;
+  const full = path.join(outfitDir, preview);
+  try {
+    const st = fs.lstatSync(full);
+    if (!st.isFile() || st.size > 5 * 1024 * 1024) return null;
+    const type = detectImageType(readHead(full));
+    if (!type) return null;
+    return `data:${IMAGE_MIME[type]};base64,${fs.readFileSync(full).toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredOutfitTextures(
+  outfitDir: string,
+  rels: string[],
+): Array<{ path: string; mime: string; data: Uint8Array }> {
+  const root = path.join(outfitDir, "live2d");
+  const out: Array<{ path: string; mime: string; data: Uint8Array }> = [];
+  let total = 0;
+  for (let i = 0; i < rels.length; i++) {
+    const rel = safeRelPath(rels[i], `outfit.textures[${i}]`);
+    const info = resolveSafeFile(root, rel, `outfit.textures[${i}]`);
+    if (info.stat.size > LIVE2D_FILE_MAX) throw new Error("服装贴图超出大小限制");
+    total += info.stat.size;
+    if (total > LIVE2D_PACK_MAX) throw new Error("服装贴图总大小超出限制");
+    const buf = fs.readFileSync(info.full);
+    const type = detectImageType(buf);
+    if (!type) throw new Error(`服装贴图格式无效：${rel}`);
+    out.push({ path: rel, mime: IMAGE_MIME[type], data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) });
+  }
+  return out;
+}
+
+/** 快速按 manifest stat 缓存读取已存储服装配置（用于按需拉取单个片段，避免重复扫全目录）。 */
+export function readStoredOutfitConfigFast(outfitDir: string, outfitId: string): Live2dOutfitConfig | null {
+  const manifest = path.resolve(outfitDir, "outfit.json");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(manifest); } catch { return null; }
+  if (!st.isFile() || st.size > LIVE2D_OUTFIT_MANIFEST_MAX) return null;
+  const sig = statSig(st);
+  const key = `outfit:${manifest}`;
+  const hit = manifestConfigCache.get(key) as unknown as { sig: string; config: Live2dOutfitConfig } | undefined;
+  if (hit && hit.sig === sig) return hit.config;
+  try {
+    const raw = readJsonFile(manifest, st, "outfit.json");
+    const config = normalizeOutfitManifest({ ...raw, id: outfitId }, outfitId);
+    cacheSet(manifestConfigCache as unknown as Map<string, { sig: string; config: Live2dOutfitConfig }>, key, { sig, config }, MANIFEST_CACHE_MAX);
+    return config;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取指定包/服装目录下的动作片段、过渡片段与工作态笔电叠图（不要求目录含 model3.json）。 */
+export function readStoredLive2dMedia(
+  packDir: string,
+  config: Pick<Live2dConfig, "actionClips" | "actionTransitions" | "workLaptopOverlay">,
+  source: "base" | "outfit",
+  opts?: { disabledActions?: Set<string>; includeClips?: boolean; includeTransitions?: boolean; includeWorkLaptop?: boolean },
+): {
+  actionClips?: Record<string, Live2dActionClipAsset>;
+  actionTransitions?: Record<string, Live2dActionTransitionAsset>;
+  workLaptopOverlay?: Live2dImageAsset;
+} {
+  const root = path.join(packDir, "live2d");
+  const disabled = opts?.disabledActions;
+  const includeClips = opts?.includeClips !== false;
+  const includeTransitions = opts?.includeTransitions !== false;
+  const includeWorkLaptop = opts?.includeWorkLaptop !== false;
+  let total = 0;
+  const checkBudget = (size: number) => {
+    if (size > LIVE2D_FILE_MAX) throw new Error("模型文件超出大小限制");
+    total += size;
+    if (total > LIVE2D_PACK_MAX) throw new Error("模型总大小超出限制");
+  };
+  let actionClips: Record<string, Live2dActionClipAsset> | undefined;
+  if (includeClips && config.actionClips) {
+    const map: Record<string, Live2dActionClipAsset> = {};
+    for (const [key, clip] of Object.entries(config.actionClips)) {
+      if (disabled?.has(key)) continue;
+      const info = resolveSafeFile(root, clip.file, `actionClips.${key}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error("动作片段超出大小限制");
+      checkBudget(info.stat.size);
+      const buf = fs.readFileSync(info.full);
+      const mime = detectClipMime(buf);
+      if (!mime) throw new Error(`动作片段格式无效：${clip.file}`);
+      map[key] = {
+        path: clip.file,
+        mime,
+        data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        source,
+        ...(clip.durationMs != null ? { durationMs: clip.durationMs } : {}),
+        ...(clip.stillMs != null ? { stillMs: clip.stillMs } : {}),
+        ...(clip.loop ? { loop: true } : {}),
+        ...(clip.bottomShow != null ? { bottomShow: clip.bottomShow } : {}),
+      };
+    }
+    if (Object.keys(map).length) actionClips = map;
+  }
+  let actionTransitions: Record<string, Live2dActionTransitionAsset> | undefined;
+  if (includeTransitions && config.actionTransitions) {
+    const entries: Array<{ key: string; clip: Live2dActionTransitionConfig; full: string; size: number; mime: string }> = [];
+    let transitionBytes = 0;
+    for (const [key, clip] of Object.entries(config.actionTransitions)) {
+      const m = SAFE_TRANSITION_KEY.exec(key);
+      if (disabled && m && (disabled.has(m[1]) || disabled.has(m[2]))) continue;
+      const info = resolveSafeFile(root, clip.file, `actionTransitions.${key}`);
+      if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error("动作过渡片段超出大小限制");
+      checkBudget(info.stat.size);
+      const mime = detectClipMime(readHead(info.full, 128));
+      if (!mime) throw new Error(`动作过渡片段格式无效：${clip.file}`);
+      transitionBytes += info.stat.size;
+      entries.push({ key, clip, full: info.full, size: info.stat.size, mime });
+    }
+    const eager = transitionBytes <= LIVE2D_EAGER_TRANSITIONS_MAX_BYTES;
+    const map: Record<string, Live2dActionTransitionAsset> = {};
+    for (const item of entries) {
+      let data: Uint8Array | undefined;
+      if (eager) {
+        const buf = fs.readFileSync(item.full);
+        data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      }
+      map[item.key] = {
+        path: item.clip.file,
+        mime: item.mime,
+        ...(data ? { data } : { lazy: true }),
+        source,
+        ...(item.clip.durationMs != null ? { durationMs: item.clip.durationMs } : {}),
+        ...(item.clip.stillMs != null ? { stillMs: item.clip.stillMs } : {}),
+        ...(item.clip.bottomShow != null ? { bottomShow: item.clip.bottomShow } : {}),
+        ...(item.clip.endsAt ? { endsAt: item.clip.endsAt } : {}),
+        ...(item.clip.keepsWorkLaptop ? { keepsWorkLaptop: true } : {}),
+        ...(item.clip.softExit ? { softExit: true } : {}),
+      };
+    }
+    if (Object.keys(map).length) actionTransitions = map;
+  }
+  let workLaptopOverlay: Live2dImageAsset | undefined;
+  if (includeWorkLaptop && config.workLaptopOverlay) {
+    const info = resolveSafeFile(root, config.workLaptopOverlay, "live2d.workLaptopOverlay");
+    if (info.stat.size > 5 * 1024 * 1024) throw new Error("工作态笔记本叠图超出大小限制");
+    checkBudget(info.stat.size);
+    const buf = fs.readFileSync(info.full);
+    const type = detectImageType(buf);
+    if (!type || type === "jpeg") throw new Error(`工作态笔记本叠图格式无效：${config.workLaptopOverlay}`);
+    workLaptopOverlay = { mime: IMAGE_MIME[type], data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
+  }
+  return { ...(actionClips ? { actionClips } : {}), ...(actionTransitions ? { actionTransitions } : {}), ...(workLaptopOverlay ? { workLaptopOverlay } : {}) };
+}
+
+export function checkLive2dLocalCore(packDir: string): boolean {
+  try {
+    validateLive2dCoreFile(path.join(packDir, LIVE2D_CORE_FILE));
+    return true;
+  } catch {
+    return false;
   }
 }

@@ -9,10 +9,10 @@ import { accountSpeed, speedSeries } from "../core/pass-speed";
 import { copyShareCard, renderShareCard, saveShareCard, shareMilestones, shareMonth, shareWeek } from "./share";
 import { maybeWeeklySummary } from "../core/weekly-summary";
 import { destroyTrayPanel, hideTrayPanel, pushTrayPanel, resizeTrayPanel, setupTrayPanel, toggleTrayPanel, trayPanelData, type TrayPanelAgent } from "./tray-panel";
-import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
+import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, notifyDeskPetPack, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
 import { importPetSound, listPetSounds, petSoundData, removePetSound } from "../core/pet-sound-file";
-import { accountKey, normalizeDeskPet, parseGrip } from "../core/desk-pet-model";
-import { importLive2dCore, importPetPack, listPetPacks, live2dCoreStatus, petLive2dClip, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetPack } from "../core/pet-pack";
+import { accountKey, DESK_PET_OUTFITS_ENABLED, normalizeDeskPet, parseGrip } from "../core/desk-pet-model";
+import { importLive2dCore, importPetOutfit, importPetPack, listPetOutfits, listPetPacks, live2dCoreStatus, petLive2dClip, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetOutfit, removePetPack } from "../core/pet-pack";
 import { deskPackData, importDeskPack, listDeskPacks, removeDeskPack } from "../core/desk-pack";
 import fsSync from "fs";
 import fs from "fs/promises";
@@ -1599,7 +1599,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("desk-pet:bubble-data", () => deskPetBubbleData());
     ipcMain.on("desk-pet:bubble-size", (_event, width: unknown, height: unknown) => resizeDeskPetBubble(Number(width), Number(height)));
     ipcMain.on("desk-pet:bubble-action", (_event, action: unknown, value: unknown) => deskPetBubbleAction(action, value));
-    ipcMain.handle("desk-pet:status", () => ({ on: readPrefs().deskPet, view: deskPetView(), shown: !!deskPetWindows().pet }));
+    ipcMain.handle("desk-pet:status", () => ({ on: readPrefs().deskPet, view: deskPetView(), shown: !!deskPetWindows().pet, outfitsEnabled: DESK_PET_OUTFITS_ENABLED }));
     ipcMain.handle("desk-pet:accounts", () => {
       return [...(lastSnapshot?.accounts ?? []), ...antigravityQuota.lightPetAccounts()].filter((account) => account.five || account.week).map((account) => ({ id: accountKey(account), name: accountTitle(account) }));
     });
@@ -1607,11 +1607,27 @@ if (!app.requestSingleInstanceLock()) {
       trimMainMemory();
       return true;
     });
-    ipcMain.handle("desk-pet:packs", () => listPetPacks());
-    ipcMain.handle("desk-pet:pack-images", (_event, id: unknown) => petPackImages(id));
+    const stripOutfits = <T extends object>(item: T | null): T | null => {
+      if (!item || DESK_PET_OUTFITS_ENABLED || !("outfits" in item)) return item;
+      const copy = { ...item } as Record<string, unknown>;
+      delete copy.outfits;
+      return copy as T;
+    };
+    ipcMain.handle("desk-pet:packs", () => listPetPacks().map((item) => stripOutfits(item)!));
+    ipcMain.handle("desk-pet:pack-images", (_event, id: unknown) => stripOutfits(petPackImages(id)));
     ipcMain.handle("desk-pet:remove-pack", (_event, id: unknown) => {
       const removed = removePetPack(id);
-      if (removed && readPrefs().deskPetKind === id) applyPrefs({ deskPetKind: "squirrel" });
+      if (removed) {
+        const cur = readPrefs();
+        const patch: Record<string, unknown> = {};
+        if (cur.deskPetKind === id) patch.deskPetKind = "squirrel";
+        if (typeof id === "string" && cur.deskPetOutfits && id in cur.deskPetOutfits) {
+          const next = { ...cur.deskPetOutfits };
+          delete next[id];
+          patch.deskPetOutfits = next;
+        }
+        if (Object.keys(patch).length) applyPrefs(patch);
+      }
       return listPetPacks();
     });
     ipcMain.handle("desk-pet:import-pack", async () => {
@@ -1621,8 +1637,44 @@ if (!app.requestSingleInstanceLock()) {
       try { return { ok: true as const, pack: importPetPack(picked.filePaths[0]), packs: listPetPacks() }; }
       catch (error) { return { ok: false as const, error: importError(error) }; }
     });
-    ipcMain.handle("desk-pet:live2d-data", (_event, id: unknown) => petLive2dData(id));
-    ipcMain.handle("desk-pet:live2d-clip", (_event, id: unknown, relPath: unknown) => petLive2dClip(id, relPath));
+    ipcMain.handle("desk-pet:live2d-data", (_event, id: unknown, outfitId?: unknown, opts?: unknown) => {
+      if (!DESK_PET_OUTFITS_ENABLED) return petLive2dData(id);
+      const o = opts && typeof opts === "object" && !Array.isArray(opts) ? opts as Record<string, unknown> : null;
+      return petLive2dData(id, outfitId, o ? { skipBaseClips: o.skipBaseClips === true, skipBaseModel: o.skipBaseModel === true } : undefined);
+    });
+    ipcMain.handle("desk-pet:live2d-clip", (_event, id: unknown, relPath: unknown, outfitId?: unknown) => (
+      DESK_PET_OUTFITS_ENABLED ? petLive2dClip(id, relPath, outfitId) : petLive2dClip(id, relPath)
+    ));
+    ipcMain.handle("desk-pet:outfits", (_event, petId: unknown) => (
+      DESK_PET_OUTFITS_ENABLED ? listPetOutfits(petId, { includePreviews: true }) : []
+    ));
+    ipcMain.handle("desk-pet:import-outfit", async (_event, petId: unknown) => {
+      if (!DESK_PET_OUTFITS_ENABLED) return { ok: false as const, error: tr("换装功能暂未开放") };
+      const options = { title: tr("选择服装文件夹（里面有 outfit.json）"), properties: ["openDirectory" as const] };
+      const picked = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      if (picked.canceled || !picked.filePaths[0]) return { ok: false as const, canceled: true };
+      try {
+        const outfit = importPetOutfit(petId, picked.filePaths[0]);
+        if (typeof petId === "string") notifyDeskPetPack(petId);
+        return { ok: true as const, outfit, outfits: listPetOutfits(petId, { includePreviews: true }) };
+      } catch (error) {
+        return { ok: false as const, error: importError(error) };
+      }
+    });
+    ipcMain.handle("desk-pet:remove-outfit", (_event, petId: unknown, outfitId: unknown) => {
+      if (!DESK_PET_OUTFITS_ENABLED) return { ok: false, outfits: [] };
+      const removed = removePetOutfit(petId, outfitId);
+      if (removed && typeof petId === "string") {
+        const cur = readPrefs();
+        if (cur.deskPetOutfits?.[petId] === outfitId) {
+          const next = { ...cur.deskPetOutfits };
+          delete next[petId];
+          applyPrefs({ deskPetOutfits: next });
+        }
+        notifyDeskPetPack(petId);
+      }
+      return { ok: removed, outfits: listPetOutfits(petId, { includePreviews: true }) };
+    });
     ipcMain.handle("desk-pet:live2d-core-status", () => live2dCoreStatus());
     ipcMain.handle("desk-pet:live2d-core-script", (_event, id?: unknown) => petLive2dCoreScript(id));
     ipcMain.handle("desk-pet:import-live2d-core", async () => {

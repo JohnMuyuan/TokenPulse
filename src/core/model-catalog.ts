@@ -15,7 +15,7 @@ import { dataFile, readJson } from "./paths";
  * 没用过也能按单价和思考等级消耗估算。目录来源记为 user。
  */
 export type StudyModel = { model: string; efforts: string[] };
-const STUDY_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "not_supported"]);
+const STUDY_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "not_supported"]);
 export function readStudyModels(kind: AccountKind): StudyModel[] {
   const prefs = readJson<{ studyModels?: Record<string, unknown> }>(dataFile("prefs.json"), {});
   return parseStudyModels(prefs.studyModels?.[kind]);
