@@ -27,7 +27,7 @@ type Store = { version: 1; marks: OffMachineMark[] };
 
 /** 只有这一家的模型才吃这一家的订阅额度（经 CC Switch 把 Claude Code 指到别家模型的请求不算）。 */
 export const FAMILY: Record<AccountKind, RegExp> = { chatgpt: /^(gpt|codex|o\d)/i, claude: /^claude/i, grok: /^grok/i };
-const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive", "auto", "unknown"]);
+const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "adaptive", "auto", "unknown"]);
 const GAP_MS = 30 * 60000;
 /** 一段干净区间至少要累计这么多个百分点，容量才算得出来（和以前 2% 的门槛一致）。 */
 export const MIN_CLEAN_POINTS = 2;

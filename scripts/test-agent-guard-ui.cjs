@@ -151,16 +151,19 @@ app.on('web-contents-created', (_event, wc) => wc.once('did-finish-load', async 
     await e(`document.querySelector('${P} [data-section=edit-models]').click()`);
     await until(`document.querySelector('${P} [data-action=codex-1m]')`);
     const ctx = () => e(`[document.querySelector('${P} [name=codexContextWindow]').value, document.querySelector('${P} [name=codexAutoCompact]').value, document.querySelector('${P} [data-action=codex-1m]').getAttribute('aria-pressed'), document.querySelector('${P} .pv-slot:not(.pv-slot-head) input[placeholder=上下文]').value]`);
-    assert.deepEqual(await ctx(), ['', '', 'false', '128000'], '默认不写，跟随 Codex');
+    assert.deepEqual(await ctx(), ['', '', 'false', ''], '默认不写，跟随 Codex');
     await e(`document.querySelector('${P} [data-action=codex-1m]').click()`);
     assert.deepEqual(await ctx(), ['1000000', '900000', 'true', '1000000'], '一键 1M：窗口 100 万、压缩阈值 90 万、模型行上下文跟着改');
+    await e(`document.querySelector('${P} [data-action=codex-fast]').click()`);
     await e(`document.querySelector('${P} [data-section=edit-preview]').click()`);
     await until(`document.querySelector('${P} .pv-preview-json')?.textContent.includes('"model_context_window": 1000000')`);
     assert.match(await e(`document.querySelector('${P} .pv-preview-json').textContent`), /"model_auto_compact_token_limit": 900000/);
+    assert.match(await e(`document.querySelector('${P} .pv-preview-json').textContent`), /"service_tier": "fast"/);
     await e(`document.querySelector('${P} [data-section=edit-models]').click()`);
     await until(`document.querySelector('${P} [data-action=codex-1m]')`);
+    await e(`document.querySelector('${P} [data-action=codex-fast]').click()`);
     await e(`document.querySelector('${P} [data-action=codex-1m]').click()`);
-    assert.deepEqual(await ctx(), ['', '', 'false', '128000'], '再点一次关掉，都恢复');
+    assert.deepEqual(await ctx(), ['', '', 'false', ''], '再点一次关掉，都恢复');
     await e(`(() => { const i = document.querySelector('${P} [name=codexContextWindow]'); i.value = '1000000'; i.dispatchEvent(new Event('input')); })()`);
     assert.equal(await e(`document.querySelector('${P} [data-action=codex-1m]').getAttribute('aria-pressed')`), 'true', '手动填 1000000 时开关同步亮起');
     // 有未保存的修改：离开时右上角弹窗询问（带按钮），不插进表单

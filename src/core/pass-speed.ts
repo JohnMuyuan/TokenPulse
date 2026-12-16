@@ -163,8 +163,8 @@ export type SpeedSeries = { from: number; to: number; bucketMs: number; models: 
 /** 透明转发记录里的工具名 → 官方账号是哪一家。 */
 const KIND_OF_APP: Record<string, OfficialAccountKind> = { claude: "claude", codex: "chatgpt", grok: "grok" };
 const MINUTE = 60_000, HOUR = 3_600_000, DAY = 86_400_000;
-/** 转发记录里的 tier 是不是快速模式。 */
-export const isFastTier = (tier: unknown) => tier === "priority" || tier === "fast";
+/** 转发记录里的 tier 是不是快速模式（含 Codex 的 priority / fast / ultrafast）。 */
+export const isFastTier = (tier: unknown) => tier === "priority" || tier === "fast" || tier === "ultrafast";
 
 function quantile(sorted: number[], q: number) {
   if (!sorted.length) return 0;

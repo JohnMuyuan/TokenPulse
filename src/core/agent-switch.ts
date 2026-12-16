@@ -16,7 +16,7 @@ import os from "os";
 import path from "path";
 import { ccSwitchDbPath } from "./cc-switch";
 import { fetchUpstreamModels, probeUrl, startAgentProxy, type ProxyLog } from "./agent-proxy";
-import { canonicalLevels, claudeRoleEnv, desktopModelMap, desktopProfile, desktopRouteModels, DESKTOP_PROFILE_ID, DESKTOP_PROFILE_NAME, emptySlot, loadCodexTemplate, parseSlots, codexCatalogEntry, patchCodexCatalog, type DesktopMode, type ModelSlot, type ThinkingFlags } from "./agent-models";
+import { canonicalLevels, claudeRoleEnv, desktopModelMap, desktopProfile, desktopRouteModels, DESKTOP_PROFILE_ID, DESKTOP_PROFILE_NAME, emptySlot, loadCodexCatalogLookup, parseSlots, codexCatalogEntry, patchCodexCatalog, type DesktopMode, type ModelSlot, type ThinkingFlags } from "./agent-models";
 import { AGENT_APPS, AGENT_LABEL, NATIVE_UPSTREAM, POOL_KEY, POOL_OFFICIAL, POOL_STRATEGIES, PROXY_MANAGED, isAgentApp, isUpstream, type AgentApp, type PoolConfig, type PoolMember, type PoolStrategy, type ProxyTarget, type Upstream } from "./agent-types";
 import { accountQuota, leftOf, LIMIT_HOLD_MS, orderPool, planPool, poolWeekRate, spent, type MemberQuota } from "./pool-order";
 import type { PoolDef } from "./pool-insight";
@@ -136,8 +136,8 @@ const CLAUDE_TOP = ["apiKeyHelper", "apiBaseUrl", "primaryModel", "smallFastMode
 const CLAUDE_PROTOCOL = new Set(["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"]);
 const CLAUDE_KEYS = new Set(["CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLOUD_ML_REGION", "GOOGLE_APPLICATION_CREDENTIALS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"]);
 const CLAUDE_EXCLUSIVE = new Set(["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "CLAUDE_CODE_DISABLE_ARTIFACT", "ENABLE_TOOL_SEARCH", "CLAUDE_CODE_DISABLE_THINKING", "DISABLE_INTERLEAVED_THINKING", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_1M_CONTEXT", "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"]);
-const CODEX_TOP = ["model_provider", "openai_base_url", "model", "review_model", "model_reasoning_effort", "plan_mode_reasoning_effort", "disable_response_storage", "model_catalog_json", "experimental_bearer_token", "base_url", "wire_api"];
-const CODEX_EXCLUSIVE = ["web_search", "model_context_window", "model_auto_compact_token_limit", "model_supports_reasoning_summaries", "model_verbosity"];
+const CODEX_TOP = ["model_provider", "openai_base_url", "model", "model_reasoning_effort", "model_catalog_json", "experimental_bearer_token", "base_url", "wire_api"];
+const CODEX_EXCLUSIVE = ["web_search", "model_context_window", "model_auto_compact_token_limit", "model_auto_compact_token_limit_scope", "model_supports_reasoning_summaries", "model_reasoning_summary", "model_verbosity", "service_tier", "review_model", "plan_mode_reasoning_effort", "disable_response_storage"];
 const GROK_TABLE = "tokenpulse_route";
 const SECRET = /TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL/i;
 const ADVANCED_DEFAULTS = { supportsImage: true, websiteUrl: "", category: "custom", icon: "", iconColor: "", endpointAutoSelect: false, commonConfigEnabled: false, isFullUrl: false, promptCacheKey: "", promptCacheRouting: "auto" as const, codexFastMode: false, dailyLimitUsd: null as number | null, monthlyLimitUsd: null as number | null, envOverrides: {} as Record<string,string>, requestHeaders: {} as Record<string,string>, requestBody: {} as Record<string,unknown>, avatar: "", pool: null as PoolConfig | null };
@@ -1540,7 +1540,12 @@ function writeClaude(store: Store, provider: Provider, baseUrl: string, apiKey: 
     if (baseUrl) env.ANTHROPIC_BASE_URL = baseUrl;
     if (apiKey) env[provider.apiKeyField] = apiKey;
     Object.assign(env, claudeRoleEnv(provider.slots, provider.endpoint?.model || ""));
-    if (!proxy) {
+    if (proxy) {
+      // 本地路由下保留代理写入的地址与占位密钥，避免 envOverrides 把流量绕开本机代理
+      for (const [key, value] of Object.entries(provider.envOverrides)) {
+        if (key !== "ANTHROPIC_BASE_URL" && key !== "ANTHROPIC_AUTH_TOKEN" && key !== "ANTHROPIC_API_KEY") env[key] = value;
+      }
+    } else {
       Object.assign(env, provider.envOverrides);
       for (const [key, value] of Object.entries(provider.extra)) if (claudeFloor(key) && !secretKey(key)) env[key] = value;
     }
@@ -1564,7 +1569,7 @@ function writeClaude(store: Store, provider: Provider, baseUrl: string, apiKey: 
  */
 const CODEX_LEGACY_NAME = "TokenPulse (earlier chats)";
 const CODEX_LEGACY_FIX = "Codex 旧对话用到的供应商配置（缺了会打不开旧对话）";
-const CODEX_PROVIDER_KEYS = ["name", "base_url", "wire_api", "experimental_bearer_token", "requires_openai_auth"];
+const CODEX_PROVIDER_KEYS = ["name", "base_url", "wire_api", "experimental_bearer_token", "requires_openai_auth", "supports_websockets"];
 const CODEX_BUILTIN_PROVIDERS = new Set(["openai", "ollama", "lmstudio", "oss"]);
 /** 本机 Codex 对话里出现过的 model_provider。只读每个文件开头（session_meta 在第一行，这个字段在前 1 KB 左右）。 */
 function codexSessionProviders(): string[] {
@@ -1634,28 +1639,33 @@ function writeCodex(store: Store, provider: Provider, baseUrl: string, apiKey: s
   if (tpBlock && readKey(tpBlock.lines, "name") === CODEX_LEGACY_NAME) {
     replaceTable(blocks, "model_providers.tokenpulse_route", null);
   }
-  for (const key of ['name', 'base_url', 'wire_api', 'experimental_bearer_token', 'requires_openai_auth']) setTableKey(blocks, 'model_providers.tokenpulse_route', key, null);
+  for (const key of CODEX_PROVIDER_KEYS) setTableKey(blocks, 'model_providers.tokenpulse_route', key, null);
   const exclusive: Record<string, string | number | boolean> = {};
   if (!provider.official && baseUrl) {
     upsertKey(root.lines, "model_provider", '"tokenpulse_route"');
     const primary = provider.slots.find((slot) => slot.model) || null;
     const modelName = primary?.model || provider.endpoint?.model || "";
     if (modelName) upsertKey(root.lines, "model", quote(modelName));
-    const effort = primary?.defaultReasoningLevel || canonicalLevels(primary?.reasoningLevels || [])[0];
-    for (const key of ["model_reasoning_effort", "plan_mode_reasoning_effort", "disable_response_storage", "review_model"]) {
-      if (provider.extra[key] !== undefined) upsertKey(root.lines, key, quote(provider.extra[key]));
-    }
+    const primaryLevels = canonicalLevels(primary?.reasoningLevels || []);
+    const effort = primary?.defaultReasoningLevel || primaryLevels[primaryLevels.length - 1];
+    if (provider.extra.model_reasoning_effort !== undefined) upsertKey(root.lines, "model_reasoning_effort", quote(provider.extra.model_reasoning_effort));
     if (effort) upsertKey(root.lines, "model_reasoning_effort", quote(effort));
     // 0.3.15：本机的 Codex 试读过这份目录、明确读不了，就不写目录（写了 Codex 整份配置都读取失败，进不了界面）
-    const catalogJson = codexCatalogJson(provider);
+    // 号池不写单模型目录，避免把官方账号自带的多模型列表和能力覆盖掉
+    const catalogJson = provider.pool ? "" : codexCatalogJson(provider);
     if (catalogJson && catalogVerdict(catalogJson) === "rejected") configNotice = CATALOG_REJECTED;
     else if (catalogJson) upsertKey(root.lines, "model_catalog_json", quote(writeCodexCatalog(catalogJson)));
     for (const key of CODEX_EXCLUSIVE) if (provider.extra[key] !== undefined) {
       exclusive[key] = provider.extra[key];
       upsertKey(root.lines, key, quote(provider.extra[key]));
     }
+    if (provider.codexFastMode) {
+      exclusive.service_tier = "fast";
+      upsertKey(root.lines, "service_tier", '"fast"');
+    }
     // Codex 已经不支持 wire_api = "chat"（写了整份配置读取失败）。Chat 格式的上游只能经本地路由转换，这里一律写 responses。
-    for (const [key, value] of Object.entries({ name: 'TokenPulse', base_url: baseUrl, wire_api: 'responses', experimental_bearer_token: apiKey, requires_openai_auth: false })) {
+    // 本地路由当前仅转发 /pass/... 的 WebSocket，/codex/... 不支持 upgrade；proxy 下显式关闭 supports_websockets 避免先撞 404。
+    for (const [key, value] of Object.entries({ name: 'TokenPulse', base_url: baseUrl, wire_api: 'responses', experimental_bearer_token: apiKey, requires_openai_auth: false, ...(proxy ? { supports_websockets: false } : {}) })) {
       setTableKey(blocks, 'model_providers.tokenpulse_route', key, quote(value));
     }
   } else {
@@ -1860,10 +1870,11 @@ const CATALOG_REJECTED = '本机的 Codex 读不了 TokenPulse 生成的模型�
 const codexCatalogFile = () => path.join(path.dirname(codexFile()), "tokenpulse-model-catalog.json");
 /** 这个供应商的 Codex 模型目录（没有填模型就是空串）。 */
 function codexCatalogJson(provider: Provider) {
+  if (provider.pool) return "";
   const rows = provider.slots.filter((slot) => slot.model);
   if (!rows.length) return "";
-  const template = loadCodexTemplate(path.dirname(codexFile()));
-  return `${JSON.stringify({ models: rows.map((slot, index) => codexCatalogEntry(slot, template, index)) }, null, 2)}\n`;
+  const lookup = loadCodexCatalogLookup(path.dirname(codexFile()));
+  return `${JSON.stringify({ models: rows.map((slot, index) => codexCatalogEntry(slot, lookup(slot.model), index, { fastMode: provider.codexFastMode })) }, null, 2)}\n`;
 }
 function writeCodexCatalog(json: string) {
   const file = codexCatalogFile();
@@ -1989,7 +2000,7 @@ function extractExtra(app: AgentApp, settings: unknown) {
   }
   if (app === "codex") {
     const blocks = parseToml(str(asObj(settings).config));
-    for (const key of ["model_reasoning_effort", "plan_mode_reasoning_effort", "disable_response_storage", "review_model", ...CODEX_EXCLUSIVE]) {
+    for (const key of ["model_reasoning_effort", ...CODEX_EXCLUSIVE]) {
       const value = readValue(blocks[0].lines, key);
       if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") extra[key] = value;
     }

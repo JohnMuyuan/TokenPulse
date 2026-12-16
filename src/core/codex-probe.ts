@@ -40,11 +40,16 @@ export function findCodexExe(): string {
   const named = process.env.TOKENPULSE_CODEX_EXE;
   if (named) return fs.existsSync(named) ? named : "";
   if (process.env.AGENT_SWITCH_HOME || process.platform !== "win32") return "";
-  const local = process.env.LOCALAPPDATA, roaming = process.env.APPDATA;
-  const desktop = local ? newest(children(path.join(local, "OpenAI", "Codex", "bin")).map((dir) => path.join(dir, "codex.exe"))) : "";
-  if (desktop) return desktop;
+  const local = process.env.LOCALAPPDATA, roaming = process.env.APPDATA, programFiles = process.env.ProgramFiles;
+  const store = programFiles
+    ? children(path.join(programFiles, "WindowsApps"))
+      .filter((dir) => /^OpenAI\.Codex_/i.test(path.basename(dir)))
+      .map((dir) => path.join(dir, "app", "resources", "codex.exe"))
+    : [];
+  const desktop = local ? children(path.join(local, "OpenAI", "Codex", "bin")).map((dir) => path.join(dir, "codex.exe")) : [];
   const vendor = roaming ? path.join(roaming, "npm", "node_modules", "@openai", "codex", "node_modules", "@openai") : "";
-  return vendor ? newest(children(vendor).flatMap((pkg) => children(path.join(pkg, "vendor")).map((triple) => path.join(triple, "bin", "codex.exe")))) : "";
+  const npm = vendor ? children(vendor).flatMap((pkg) => children(path.join(pkg, "vendor")).map((triple) => path.join(triple, "bin", "codex.exe"))) : [];
+  return newest([...store, ...desktop, ...npm]);
 }
 
 function keyOf(exe: string, catalogJson: string) {

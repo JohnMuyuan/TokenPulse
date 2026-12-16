@@ -39,7 +39,7 @@
   const ZIPPER_YIELD_MS = 12000;
   const KNEE_QTE_MS = 2200;
 
-  let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '';
+  let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '', loadedOutfitId = '';
   /** xf：极简模式下舞台的变换（轴 o、变换的逆矩阵），判断鼠标位置时用；平时是 null。 */
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null, customProfile = null, miniPetRect = null, bottomWorkBadgeLeft = false, sideWorkLayoutActive = false;
   let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', themeMetrics = null, lastCursorIn = null;
@@ -54,9 +54,28 @@
   /** 主题包：进入干活时抽一次，一个档位有好几个动画时挑哪个（同一段干活里不换）；极简模式探出来的时间（mini-peek 放够了换 mini-peek-hold）。 */
   let workSeed = 0, peekAt = 0, workFidgetNextAt = 0, workFidgetIdx = 0;
 
+  function activeOutfitMeta(p = pack, v = view) {
+    if (v && v.outfitsEnabled === false) return null;
+    const oid = v?.outfit || loadedOutfitId || '';
+    if (!oid || !Array.isArray(p?.outfits)) return null;
+    return p.outfits.find(o => o && o.id === oid) || null;
+  }
+  function effectiveDesk(p = pack, v = view) {
+    if (!p) return null;
+    const o = activeOutfitMeta(p, v);
+    if (!o?.desk) return p.desk || null;
+    return { ...(p.desk || {}), ...o.desk };
+  }
+  function effectiveLive2d(p = pack, v = view) {
+    if (!p?.live2d) return null;
+    if (live2dView?.ready && live2dView.config && live2dView.packId === live2dPackId(p)) return live2dView.config;
+    const o = activeOutfitMeta(p, v);
+    return o?.live2dOverrides ? { ...p.live2d, ...o.live2dOverrides } : p.live2d;
+  }
+
   function ctx(now = Date.now()) {
     // 主题包与 Live2D 的随机待机：鼠标/键盘都静止、没悬停没拖着、且当前未在键鼠互动或密码捂眼时才允许触发
-    const holdMs = pack?.live2d?.idleDeskMs || 0;
+    const holdMs = effectiveLive2d()?.idleDeskMs || 0;
     const deskBusy = !!desk && view?.desk === true && !view.mini && (desk.isUserActive(now, holdMs) || desk.covering);
     const theme = themed() ? themeView.theme : null;
     const fullL2d = Boolean(pack?.live2d && (pack.kind === 'live2d' || pack.live2d.mode === 'full'));
@@ -253,19 +272,27 @@
     return p?.id || (view && !BUILT_IN.includes(view.pet) ? view.pet : '');
   }
 
-  function loadLive2dForPack(targetPack) {
+  function loadLive2dForPack(targetPack, opts = {}) {
     if (!live2dView) return;
     if (!targetPack?.live2d) {
+      loadedOutfitId = '';
       live2dView.unload();
       return;
     }
     const id = live2dPackId(targetPack);
     if (!id || !api.live2dData) return;
+    const outfitId = typeof opts.outfitId === 'string'
+      ? opts.outfitId
+      : (typeof targetPack.activeOutfit === 'string' ? targetPack.activeOutfit : (view?.outfit || ''));
+    const hotSwap = Boolean(opts.hotSwap);
+    loadedOutfitId = outfitId;
     if (view) syncCanvasBuffers();
     live2dView.load(id, targetPack.live2d, {
+      outfitId,
+      hotSwap,
       fetchCore: (pid) => api.live2dCoreScript?.(pid),
-      fetchBundle: (pid) => api.live2dData(pid),
-      fetchClip: (pid, relPath) => api.live2dClip?.(pid, relPath),
+      fetchBundle: (pid, oid, fetchOpts) => api.live2dData(pid, oid || undefined, fetchOpts),
+      fetchClip: (pid, relPath, oid) => api.live2dClip?.(pid, relPath, oid || undefined),
       onClipFrame: () => {
         if (pack !== targetPack || !view || !ctl) return;
         tune();
@@ -275,6 +302,13 @@
       onStatus: () => {
         if (pack !== targetPack) return;
         lastDeskSig = '';
+        if (ctl?.action && live2dView.ready && live2dView.disabledActions?.has(ctl.action)) {
+          ctl.action = null; ctl.at = 0;
+        }
+        if (kneelLocked && live2dView.ready && !live2dView.hasActionClip?.('kneelApologize')) {
+          kneelLocked = false; kneeDropSide = ''; kneeDropUntil = 0;
+          if (ctl?.action === 'kneelApologize') { ctl.action = null; ctl.at = 0; }
+        }
         tune();
         if (view) syncCanvasBuffers();
         if (view && ctl) {
@@ -290,18 +324,34 @@
           if (live2dView.ready && !reduced.matches) wakeDeskAnim();
         }
       },
+    }).then((ok) => {
+      // 选中的服装已被删除或损坏时，静默回退到该宠物默认外观
+      if (!ok && outfitId && pack === targetPack && loadedOutfitId === outfitId) {
+        loadLive2dForPack(targetPack, { outfitId: '', hotSwap: Boolean(live2dView.ready) });
+      }
     }).catch(() => undefined);
   }
 
   /** 换了自定义宠物：主题包交给 pet-theme.js，Live2D 交给 pet-live2d.js（按需异步加载 .moc3 与贴图）。 */
-  function setPack(next) {
+  function setPack(next, initialOutfit) {
+    const prevId = live2dPackId(pack);
+    const nextId = live2dPackId(next);
+    const sameLive2dMetaRefresh = Boolean(pack?.live2d && next?.live2d && prevId && prevId === nextId);
     pack = next; shownKey = ''; themeMetrics = null; lastDeskSig = ''; chestYieldUntil = 0; zipperYieldUntil = 0;
+    const outfitId = typeof initialOutfit === 'string'
+      ? initialOutfit
+      : (typeof next?.activeOutfit === 'string' ? next.activeOutfit : (sameLive2dMetaRefresh ? loadedOutfitId : ''));
+    if (sameLive2dMetaRefresh && outfitId === loadedOutfitId && live2dView?.ready) {
+      tune();
+      layout();
+      return;
+    }
     kneelLocked = false; kneeDropSide = ''; kneeDropUntil = 0; workFidgetNextAt = 0;
     clearFrameCache();
     puppet?.reset();
     restoreThemeHands();
     themeView.load(pack);
-    loadLive2dForPack(pack);
+    loadLive2dForPack(pack, { outfitId, hotSwap: sameLive2dMetaRefresh });
     samplePackColor();
     tune();
     measurePack();
@@ -471,7 +521,7 @@
   /** 宠物包可以把鼠标放到画面左侧（desk.mouseSide）；每帧推进桌面状态前同步一次。 */
   function syncMouseSide() {
     if (!desk || !view) return;
-    const side = custom() && !themed() ? pack?.desk?.mouseSide : '';
+    const side = custom() && !themed() ? effectiveDesk()?.mouseSide : '';
     desk.mouseSide = Desk.normMouseSide ? Desk.normMouseSide(side) : 'right';
   }
 
@@ -722,7 +772,7 @@
     }
     const baseState = ctl ? ctl.stateOf(ctx(now)) : view.mode;
     const action = ctl?.action || null;
-    const idleHoldMs = pack?.live2d?.idleDeskMs || 0;
+    const idleHoldMs = effectiveLive2d()?.idleDeskMs || 0;
     // 睡着、打盹或正在做强覆盖动作（拖拽/庆祝/出错/挥手/转晕等）时暂不遮挡；双姿态 Live2D 在点击触发戳/张望/挥手/落地时同样切回全身展示
     const fullL2dActions = Boolean(pack?.live2d && (pack.kind === 'live2d' || pack.live2d.mode === 'full') && live2dView?.ready && live2dView.hasNativeActions?.());
     const hasActionClip = Boolean(action && live2dView?.ready && live2dView.hasActionClip?.(action));
@@ -924,7 +974,7 @@
     if (themed()) return { showHands: Boolean(nativeHands) || Boolean(desk?.covering), customHands: false };
     if (custom()) {
       if (isLive2dActive(dm)) {
-        const mode = pack?.desk?.hands || 'auto';
+        const mode = effectiveDesk()?.hands || 'auto';
         return { showHands: mode === 'paw', customHands: false };
       }
       const cfg = pack?.desk || null;
@@ -990,12 +1040,12 @@
   function isLive2dDeskFading(dm) {
     if (dm?.show || !view || view.desk !== true || view.mini || dragging || !deskCanvas) return false;
     if (!isLive2dActive(dm) || !live2dView?.ctrl) return false;
-    if (!live2dView.hasFrontSplit() || live2dView.hidesDesk(pack?.desk)) return false;
+    if (!live2dView.hasFrontSplit() || live2dView.hidesDesk(effectiveDesk())) return false;
     return Math.max(Number(live2dView.ctrl.deskBlend) || 0, Number(live2dView.ctrl.deskPose) || 0) > 0.02;
   }
 
   function isLive2dSplit(dm) {
-    return Boolean(isLive2dActive(dm) && (dm?.show || isLive2dDeskFading(dm)) && live2dView.hasFrontSplit() && !live2dView.hidesDesk(pack?.desk));
+    return Boolean(isLive2dActive(dm) && (dm?.show || isLive2dDeskFading(dm)) && live2dView.hasFrontSplit() && !live2dView.hidesDesk(effectiveDesk()));
   }
 
   function live2dNoticeText() {
@@ -1021,7 +1071,7 @@
     const live2dOn = isLive2dActive(dm);
     let deskFading = isLive2dDeskFading(dm);
     let live2dSplit = isLive2dSplit(dm);
-    const hideDesk = live2dOn && live2dView.hidesDesk(pack?.desk);
+    const hideDesk = live2dOn && live2dView.hidesDesk(effectiveDesk());
     const hideBubbles = live2dOn && live2dView.hasKeyOverlays();
     const notice = live2dNoticeText();
     const l2dStatus = pack?.live2d && live2dView ? live2dView.status : '';
@@ -1044,7 +1094,7 @@
       try {
         live2dView.step(now, {
           desk: dm.show ? desk : null,
-          petDesk: custom() && !themed() ? (pack?.desk || null) : null,
+          petDesk: custom() && !themed() ? effectiveDesk() : null,
           eyeBox: measureEyeBox(bt),
           look: ctl?.look || null,
           state: curState,
@@ -1094,13 +1144,13 @@
     }
     if (deskCanvas.width === 0 || deskCanvas.height === 0) syncCanvasBuffers();
     const deskStyle = view.deskStyle || 'white';
-    const petDesk = custom() && !themed() ? (pack?.desk || null) : null;
+    const petDesk = custom() && !themed() ? effectiveDesk() : null;
     const effHideDesk = (!dm.show && !deskFading) || hideDesk;
     const effHideBubbles = hideBubbles || (!dm.show && !deskFading);
     // BongoCat 等自带桌面模型（dm.show && hideDesk）不做键盘滑入，飘字保持 1；其余 Live2D 跟随 ctrl.deskBlend 同步进出（>=300ms 缓动）
     const deskSlideVal = (!dm.show && !deskFading) ? 0 : (hideDesk && dm.show ? 1 : (live2dOn && live2dView?.ctrl ? live2dView.ctrl.deskBlend : 1));
     const animatedStyle = !reduced.matches && (Desk.isAnimatedStyle?.(deskStyle, deskPack) || puppetBody || live2dSplit);
-    const sig = `${dm.state}|${handsVal}|${customHandsVal}|${puppetVal}|${live2dOn ? 1 : 0}|${live2dSplit ? 1 : 0}|${effHideDesk ? 1 : 0}|${effHideBubbles ? 1 : 0}|${Math.round(deskSlideVal * 100)}|${notice}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.mood}|${customColor}|${petDesk?.hands || ''}|${petDesk?.offsetX || 0}|${petDesk?.offsetY || 0}|${petDesk?.scale || 1}|${petDesk?.mouseSide || ''}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
+    const sig = `${dm.state}|${handsVal}|${customHandsVal}|${puppetVal}|${live2dOn ? 1 : 0}|${live2dSplit ? 1 : 0}|${effHideDesk ? 1 : 0}|${effHideBubbles ? 1 : 0}|${Math.round(deskSlideVal * 100)}|${notice}|${dm.aiBadge ? 1 : 0}|${view.theme}|${deskStyle}|${deskPack?.id || ''}|${view.pet}|${view.outfit || ''}|${view.mood}|${customColor}|${petDesk?.hands || ''}|${petDesk?.offsetX || 0}|${petDesk?.offsetY || 0}|${petDesk?.scale || 1}|${petDesk?.mouseSide || ''}|${dm.aiBadge ? view.phase || '' : ''}|${dm.aiBadge ? view.subagents || 0 : 0}|${nextPriv}|${scale}|${bt.x}|${bt.y}|${nativeHands ? `${Math.round(nativeHands.left.cx)},${Math.round(nativeHands.right.cx)}` : ''}`;
     if (!force && sig === lastDeskSig && !dm.aiBadge && !desk.covering && !animatedStyle) return;
     lastDeskSig = sig;
     lastDeskPaintAt = now;
@@ -1153,7 +1203,7 @@
       syncMouseSide();
       const busy = desk.step(now, reduced.matches);
       const dm = deskMode(now);
-      const petDesk = custom() && !themed() ? (pack?.desk || null) : null;
+      const petDesk = custom() && !themed() ? effectiveDesk() : null;
       const l2dOn = isLive2dActive(dm);
       if (dm.show || !deskCanvas?.hidden || l2dOn) {
         const prevDeskState = stage.dataset.desk || '';
@@ -1389,8 +1439,13 @@
 
   function apply(next) {
     if (!next) return;
-    const changedPet = !view || view.pet !== next.pet, changedScale = !view || view.scale !== next.scale, wasEdge = edgeOf(), wasWork = view?.mode === 'work';
+    const nextOutfit = next.outfitsEnabled ? (next.outfit || '') : '';
+    const changedPet = !view || view.pet !== next.pet, changedScale = !view || view.scale !== next.scale, changedOutfit = !changedPet && (nextOutfit !== loadedOutfitId), wasEdge = edgeOf(), wasWork = view?.mode === 'work';
     view = next;
+    if (changedOutfit && pack?.live2d && live2dView) {
+      lastDeskSig = '';
+      loadLive2dForPack(pack, { outfitId: nextOutfit, hotSwap: true });
+    }
     if (next.desk !== true || next.mini) desk?.resetInput(Date.now());
     desk?.setManualPrivacy(next.privacy === true, Date.now());
     setFrameCap(view.fps);
@@ -1479,7 +1534,7 @@
     // 键鼠互动桌面开着时，点在像素桌面上也算命中宠物（方便拖走/点开气泡）
     if (Desk && deskCanvas && !deskCanvas.hidden) {
       const gx = lx / scale, gy = ly / scale;
-      const config = custom() && !themed() ? pack?.desk : null;
+      const config = custom() && !themed() ? effectiveDesk() : null;
       const layout = live2dView?.usesArticulatedDesk?.() ? Desk.fitArticulatedDesk(config) : config;
       const [dx0, dy0, dx1, dy1] = Desk.deskHitBox ? Desk.deskHitBox(layout) : Desk.DESK_HIT_BOX;
       if (gx >= dx0 && gx <= dx1 + 1 && gy >= dy0 && gy <= dy1 + 1) return true;
@@ -2043,7 +2098,7 @@
     }
     draw();
   });
-  api.ready().then(data => { deskPack = data?.deskPack || null; setPack(data?.pack || null); apply(data?.view); }).catch(() => undefined);
+  api.ready().then(data => { deskPack = data?.deskPack || null; setPack(data?.pack || null, data?.view?.outfitsEnabled ? (data?.view?.outfit || '') : ''); apply(data?.view); }).catch(() => undefined);
 
   /*
    * CSS 动画限帧：主题包宠物的 SVG 自带无限循环的 CSS 动画（呼吸、眨眼、蹦跳），极简模式倒挂时舞台在摆，眼睛跟鼠标用很短的 transition。
@@ -2190,7 +2245,7 @@
     retuneFrameCap();
     syncMouseSide();
     const deskBusy = desk ? desk.step(now, reduced.matches) : false;
-    const deskUserActive = Boolean(desk && view?.desk === true && !view.mini && (desk.isUserActive(now, pack?.live2d?.idleDeskMs || 0) || desk.covering));
+    const deskUserActive = Boolean(desk && view?.desk === true && !view.mini && (desk.isUserActive(now, effectiveLive2d()?.idleDeskMs || 0) || desk.covering));
     const triggeredWorkFidget = Boolean(stepWorkFidget(now, deskUserActive));
     draw(deskBusy || triggeredWorkFidget);
   }, 100);
@@ -2200,6 +2255,7 @@
       visible: !!deskCanvas && !deskCanvas.hidden,
       desk: stage.dataset.desk || '',
       style: view?.deskStyle || 'white',
+      outfit: view?.outfit || '',
       deskPackId: deskPack?.id || '',
       hands: stage.dataset.deskHands === '1',
       customHands: stage.dataset.deskCustomHands === '1',
@@ -2207,10 +2263,12 @@
       riggedArms: Boolean(Puppet && custom() && !themed() && Puppet.hasRiggedArms(pack?.desk)),
       live2d: pack?.live2d && live2dView ? {
         status: live2dView.status,
+        outfitId: live2dView.outfitId || '',
+        clipPolicy: live2dView.clipPolicy || 'inherit',
         active: isLive2dActive(deskMode()),
         mode: pack.live2d.mode || 'full',
         split: isLive2dSplit(deskMode()),
-        hideDesk: live2dView.ready ? live2dView.hidesDesk(pack?.desk) : false,
+        hideDesk: live2dView.ready ? live2dView.hidesDesk(effectiveDesk()) : false,
         nativePeek: live2dView.ready ? Boolean(live2dView.supportsNativePeek?.()) : false,
         bespokeEdgePeek: live2dView.ready ? Boolean(live2dView.supportsBespokeEdgePeek?.()) : false,
         hideGroundParts: live2dView.ready ? Boolean(live2dView.shouldHideGroundParts?.()) : false,

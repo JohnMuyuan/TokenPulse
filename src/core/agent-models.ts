@@ -9,7 +9,7 @@
 import fs from "fs";
 import path from "path";
 
-export const REASONING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const REASONING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 
 export const CLAUDE_ROLES = [
   { role: "sonnet", label: "Sonnet", env: "ANTHROPIC_DEFAULT_SONNET_MODEL", nameEnv: "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", oneM: true },
@@ -34,7 +34,8 @@ const LEVEL_TEXT: Record<string, string> = {
   high: "Greater reasoning depth for complex problems",
   xhigh: "Extra high reasoning depth for complex problems",
   max: "Maximum reasoning depth for the hardest problems",
-  ultra: "Ultra reasoning depth",
+  ultra: "Maximum reasoning with automatic task delegation",
+  persistent: "Keep working on long-running tasks",
 };
 
 export type ModelSlot = {
@@ -173,37 +174,76 @@ export function patchCodexCatalog(catalog: unknown) {
   return changed;
 }
 
-/** Codex 自定义目录的一条。模板来自本机 models_cache，没有就用一份能过解析器的骨架；模板缺的字段也用骨架补齐。 */
-export function codexCatalogEntry(slot: ModelSlot, template: Record<string, unknown> | null, index: number) {
-  const entry: Record<string, unknown> = { ...structuredClone(CODEX_CATALOG_DEFAULTS), ...(template ?? {}) };
+export const CODEX_FAST_SERVICE_TIER = { id: "priority", name: "Fast", description: "2x speed, increased usage" } as const;
+
+/** Codex 自定义目录的一条。模板来自本机 models_cache（优先按 slug 匹配），没有就用一份能过解析器的骨架；模板缺的字段也用骨架补齐。 */
+export function codexCatalogEntry(slot: ModelSlot, template: Record<string, unknown> | null, index: number, opts?: { fastMode?: boolean }) {
+  const entry: Record<string, unknown> = { ...structuredClone(CODEX_CATALOG_DEFAULTS), ...(template ? structuredClone(template) : {}) };
+  if (!entry.base_instructions) entry.base_instructions = CODEX_CATALOG_DEFAULTS.base_instructions;
   const name = slot.displayName || slot.model;
   entry.slug = slot.model;
   entry.display_name = name;
   entry.description = name;
   entry.priority = 1000 + index;
-  entry.additional_speed_tiers = [];
   entry.availability_nux = null;
+  if (opts?.fastMode) {
+    const tiers = Array.isArray(entry.service_tiers) ? [...entry.service_tiers] : [];
+    if (!tiers.some((item) => item && typeof item === "object" && ((item as { id?: unknown }).id === "priority" || (item as { id?: unknown }).id === "fast"))) {
+      tiers.push({ ...CODEX_FAST_SERVICE_TIER });
+    }
+    entry.service_tiers = tiers;
+    const speed = Array.isArray(entry.additional_speed_tiers) ? [...entry.additional_speed_tiers] : [];
+    if (!speed.includes("fast")) speed.push("fast");
+    entry.additional_speed_tiers = speed;
+  }
   if (slot.contextWindow) {
     entry.context_window = slot.contextWindow;
-    entry.max_context_window = slot.contextWindow;
+    const tmplMax = Number(template?.max_context_window);
+    entry.max_context_window = Number.isFinite(tmplMax) && tmplMax > slot.contextWindow ? tmplMax : slot.contextWindow;
+  }
+  const tmplDesc = new Map<string, string>();
+  if (Array.isArray(template?.supported_reasoning_levels)) {
+    for (const item of template.supported_reasoning_levels) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as { effort?: unknown; description?: unknown };
+      if (typeof row.effort === "string" && typeof row.description === "string" && row.description) tmplDesc.set(row.effort, row.description);
+    }
   }
   const levels = canonicalLevels(slot.reasoningLevels);
   if (levels.length) {
-    entry.supported_reasoning_levels = levels.map((effort) => ({ effort, description: LEVEL_TEXT[effort] }));
+    entry.supported_reasoning_levels = levels.map((effort) => ({ effort, description: tmplDesc.get(effort) || LEVEL_TEXT[effort] }));
     entry.default_reasoning_level = levels.includes(slot.defaultReasoningLevel) ? slot.defaultReasoningLevel : levels[levels.length - 1];
   }
   return entry;
 }
 
-export function loadCodexTemplate(codexDir: string): Record<string, unknown> | null {
+/** 一次读取本机 models_cache.json，返回按 slug 查找模板的函数（Codex 0.178 起不再自带 base_instructions，只要求 model_messages 或 base_instructions 其一）。 */
+export function loadCodexCatalogLookup(codexDir: string): (slug?: string) => Record<string, unknown> | null {
   const file = path.join(codexDir, "models_cache.json");
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { models?: unknown[] };
-    const hit = parsed.models?.find((item) => item && typeof item === "object" && "base_instructions" in item && "model_messages" in item);
-    return hit && typeof hit === "object" ? { ...(hit as Record<string, unknown>) } : null;
+    const list = Array.isArray(parsed.models)
+      ? parsed.models.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && ("model_messages" in item || "base_instructions" in item)))
+      : [];
+    const fallback = list[0] ?? null;
+    return (slug?: string) => {
+      const key = typeof slug === "string" ? slug.trim() : "";
+      if (key) {
+        const exact = list.find((item) => item.slug === key);
+        if (exact) return { ...exact };
+        const lower = key.toLowerCase();
+        const ci = list.find((item) => typeof item.slug === "string" && item.slug.toLowerCase() === lower);
+        if (ci) return { ...ci };
+      }
+      return fallback ? { ...fallback } : null;
+    };
   } catch {
-    return null;
+    return () => null;
   }
+}
+
+export function loadCodexTemplate(codexDir: string, slug?: string): Record<string, unknown> | null {
+  return loadCodexCatalogLookup(codexDir)(slug);
 }
 
 export const DESKTOP_PROFILE_ID = "00000000-0000-4000-8000-000000176210";

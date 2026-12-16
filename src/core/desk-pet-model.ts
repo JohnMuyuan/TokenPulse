@@ -60,13 +60,23 @@ export type DeskPetPrefs = {
   deskPetDeskStyle: string;
   /** 隐私捂眼模式：手动让桌宠捂住眼睛、不显示真实按键字母（兜底终端等系统未标记为密码框的场景）。默认关。 */
   deskPetPrivacy: boolean;
+  /** 每只自定义宠物当前穿戴的服装 ID 映射（pet-xxxxxxxx -> outfitId）；缺省或空表示默认外观。 */
+  deskPetOutfits: Record<string, string>;
 };
 export const PET_FPS = [30, 60, 120] as const;
-export const DESK_PET_DEFAULTS: DeskPetPrefs = { deskPet: false, deskPetKind: "squirrel", deskPetScale: 2, deskPetOpacity: 100, deskPetOnTop: true, deskPetAccount: "", deskPetFidget: true, deskPetBadge: true, deskPetPos: null, deskPetMini: false, deskPetEdge: "right", deskPetSound: true, deskPetVolume: 70, deskPetMute: [], deskPetAsk: true, deskPetFps: 30, deskPetDesk: true, deskPetDeskStyle: "white", deskPetPrivacy: false };
+export const DESK_PET_DEFAULTS: DeskPetPrefs = { deskPet: false, deskPetKind: "squirrel", deskPetScale: 2, deskPetOpacity: 100, deskPetOnTop: true, deskPetAccount: "", deskPetFidget: true, deskPetBadge: true, deskPetPos: null, deskPetMini: false, deskPetEdge: "right", deskPetSound: true, deskPetVolume: 70, deskPetMute: [], deskPetAsk: true, deskPetFps: 30, deskPetDesk: true, deskPetDeskStyle: "white", deskPetPrivacy: false, deskPetOutfits: {} };
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 export const PACK_ID = /^pet-[a-f0-9]{8}$/;
 export const DESK_PACK_ID = /^desk-[a-f0-9]{8}$/;
+export const OUTFIT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
+/**
+ * 多重换装功能总开关（暂缓上线，默认关闭）。
+ * 关闭时：隐藏设置页服装区与右键「服装」菜单，主进程 IPC 拒绝读写服装并始终按默认外观下发，
+ * 保留既有 config.json 中的 deskPetOutfits 归一化与底层校验/存储/热换装代码及单测。
+ * 后续恢复时仅需改为 true（并同步更新 scripts/test-desk-pet.cjs 断言），设计说明见 HANDOFF.md。
+ */
+export const DESK_PET_OUTFITS_ENABLED = false;
 
 /** 设置页送来的值收成合法的；不认识的字段不动。 */
 export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPetPrefs> {
@@ -94,6 +104,21 @@ export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPe
   if ("deskPetDesk" in patch) out.deskPetDesk = patch.deskPetDesk !== false;
   if ("deskPetDeskStyle" in patch) { const style = patch.deskPetDeskStyle; out.deskPetDeskStyle = typeof style === "string" && ((DESK_STYLES as readonly string[]).includes(style) || DESK_PACK_ID.test(style)) ? style : DESK_PET_DEFAULTS.deskPetDeskStyle; }
   if ("deskPetPrivacy" in patch) out.deskPetPrivacy = patch.deskPetPrivacy === true;
+  if ("deskPetOutfits" in patch) {
+    const raw = patch.deskPetOutfits && typeof patch.deskPetOutfits === "object" && !Array.isArray(patch.deskPetOutfits)
+      ? patch.deskPetOutfits as Record<string, unknown>
+      : {};
+    const map: Record<string, string> = {};
+    let count = 0;
+    for (const [petId, outfitId] of Object.entries(raw)) {
+      if (count >= 64 || !PACK_ID.test(petId)) continue;
+      if (typeof outfitId === "string" && OUTFIT_ID.test(outfitId)) {
+        map[petId] = outfitId;
+        count++;
+      }
+    }
+    out.deskPetOutfits = map;
+  }
   if ("deskPetPos" in patch) {
     const pos = patch.deskPetPos as { x?: unknown; y?: unknown } | null;
     const x = Number(pos?.x), y = Number(pos?.y);

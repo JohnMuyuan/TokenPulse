@@ -136,8 +136,8 @@ const grokFile = path.join(home, '.grok', 'config.toml');
   assert.equal(roleEnv.ANTHROPIC_DEFAULT_SONNET_MODEL, 'kimi-k2[1M]');
   assert.equal(roleEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'kimi-fast');
   assert.equal(roleEnv.ANTHROPIC_DEFAULT_OPUS_MODEL, 'kimi-k2');
-  const catalog = models.codexCatalogEntry({ role: 'catalog', model: 'deepseek-v4', displayName: 'DeepSeek', oneM: false, contextWindow: 64000, reasoningLevels: ['xhigh', 'low', 'bogus'], defaultReasoningLevel: 'xhigh' }, null, 0);
-  assert.deepEqual(catalog.supported_reasoning_levels.map(item => item.effort), ['low', 'xhigh']);
+  const catalog = models.codexCatalogEntry({ role: 'catalog', model: 'deepseek-v4', displayName: 'DeepSeek', oneM: false, contextWindow: 64000, reasoningLevels: ['xhigh', 'low', 'persistent', 'bogus'], defaultReasoningLevel: 'xhigh' }, null, 0);
+  assert.deepEqual(catalog.supported_reasoning_levels.map(item => item.effort), ['low', 'xhigh', 'persistent']);
   assert.equal(catalog.default_reasoning_level, 'xhigh');
   const mapped = models.desktopModelMap([
     { role: 'sonnet', model: 'kimi-k2', displayName: 'Kimi', oneM: false, contextWindow: null, reasoningLevels: [], defaultReasoningLevel: '' },
@@ -477,6 +477,50 @@ const grokFile = path.join(home, '.grok', 'config.toml');
   assert.equal(card.hasKey, true);
   assert.equal(JSON.stringify(sw.agentView()).includes('sk-import'), false);
   console.log('PASS agent import: CC Switch providers copied without exposing the key');
+
+  // Tier 1-2 regression: Codex fast mode (service_tier), default effort = highest, preserve user review_model/plan_mode_reasoning_effort, proxy supports_websockets = false, pool omits single-model catalog, Claude proxy keeps envOverrides
+  {
+    const effortMod = require('../build/core/model-effort');
+    const passSpeed = require('../build/core/pass-speed');
+    assert.equal(effortMod.normalizeEffort('persistent'), 'persistent');
+    assert.equal(passSpeed.isFastTier('ultrafast'), true);
+    fs.mkdirSync(path.dirname(codexFile), { recursive: true });
+    fs.writeFileSync(codexFile, 'review_model = "keep-review"\nplan_mode_reasoning_effort = "high"\n');
+    const cid = sw.saveProvider({
+      app: 'codex', name: 'CodexFast', baseUrl: 'https://relay.example/v1', apiKey: 'sk-cf', model: 'gpt-6.3-astra', upstream: 'openai-responses',
+      codexFastMode: true, slots: [{ role: 'catalog', model: 'gpt-6.3-astra', reasoningLevels: ['low', 'persistent'], defaultReasoningLevel: '' }],
+    });
+    await sw.activateProvider(cid);
+    let ctxt = read(codexFile);
+    assert.match(ctxt, /^service_tier = "fast"$/m);
+    assert.match(ctxt, /^model_reasoning_effort = "persistent"$/m, '未选默认等级时与目录一致取最高档');
+    assert.match(ctxt, /^review_model = "keep-review"$/m, '不无条件抹掉用户原有 review_model');
+    assert.match(ctxt, /^plan_mode_reasoning_effort = "high"$/m);
+    assert.doesNotMatch(ctxt, /supports_websockets/, '直连不写 supports_websockets');
+    // 开启本地路由：写入 supports_websockets = false
+    const port = await freePort();
+    await sw.setProxyPort(port);
+    await sw.setAppProxy('codex', true);
+    assert.match(read(codexFile), /^supports_websockets = false$/m);
+    // 关闭 fast 模式：清理我们写入的 service_tier = "fast"
+    sw.saveProvider({ id: cid, app: 'codex', name: 'CodexFast', baseUrl: 'https://relay.example/v1', keepKey: true, model: 'gpt-6.3-astra', upstream: 'openai-responses', codexFastMode: false, slots: [{ role: 'catalog', model: 'gpt-6.3-astra', reasoningLevels: ['low', 'persistent'], defaultReasoningLevel: 'persistent' }] });
+    assert.doesNotMatch(read(codexFile), /^service_tier =/m);
+    // Codex 号池填默认模型时不写单模型 model_catalog_json
+    const pid = sw.saveProvider({ app: 'codex', name: 'CodexPool', model: 'gpt-6.3-astra', pool: { strategy: 'round-robin', members: [{ type: 'provider', id: cid }] } });
+    await sw.activateProvider(pid);
+    assert.doesNotMatch(read(codexFile), /^model_catalog_json =/m);
+    // Claude 本地路由保留非地址/密钥 envOverrides
+    const clid = sw.saveProvider({ app: 'claude', name: 'ClProxy', baseUrl: 'https://cl.example/v1', apiKey: 'sk-cl', model: 'claude-sonnet-5', upstream: 'anthropic', envOverrides: { CLAUDE_CODE_DISABLE_THINKING: '1', ANTHROPIC_BASE_URL: 'https://hijack.example' } });
+    await sw.activateProvider(clid);
+    await sw.setAppProxy('claude', true);
+    const clDoc = JSON.parse(read(claudeFile));
+    assert.equal(clDoc.env.CLAUDE_CODE_DISABLE_THINKING, '1');
+    assert.notEqual(clDoc.env.ANTHROPIC_BASE_URL, 'https://hijack.example');
+    await sw.setAppProxy('claude', false);
+    await sw.setAppProxy('codex', false);
+    sw.releaseAgentSwitch();
+    console.log('PASS agent switch: Codex persistent/fast/exclusive/proxy-ws/pool-catalog and Claude proxy envOverrides');
+  }
 })().catch(error => {
   console.error('FAIL', error);
   process.exit(1);

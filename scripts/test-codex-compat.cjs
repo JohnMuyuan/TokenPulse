@@ -110,6 +110,32 @@ function codexLoads(label) {
       assert.equal(old.models[0].supported_reasoning_levels.length, 1);
       assert.equal(models.patchCodexCatalog(old), false, '补过一次就不再改');
       assert.equal(models.patchCodexCatalog({ nope: 1 }), false); assert.equal(models.patchCodexCatalog(null), false);
+      // 0.178 缓存格式：无 base_instructions 仅有 model_messages，按 slug 匹配，保留 service_tiers / additional_speed_tiers / audio / max_context_window 与 persistent 等级
+      const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-cache-'));
+      try {
+        fs.writeFileSync(path.join(cacheDir, 'models_cache.json'), JSON.stringify({
+          models: [
+            { slug: 'gpt-6.3-astra', model_messages: { instructions_template: 'astra-full' }, shell_type: 'unified_exec', input_modalities: ['text', 'image', 'audio'], additional_speed_tiers: ['fast'], service_tiers: [{ id: 'priority', name: 'Fast', description: '2x speed, increased usage' }], context_window: 272000, max_context_window: 872000, supports_search_tool: true, supports_image_detail_original: true, support_verbosity: true, supported_reasoning_levels: [{ effort: 'low', description: 'l' }, { effort: 'persistent', description: 'Keep working on long-running tasks' }] },
+            { slug: 'gpt-6.2-sol', model_messages: { instructions_template: 'sol-full' }, shell_type: 'unified_exec', input_modalities: ['text', 'image'], context_window: 500000, max_context_window: 872000 },
+          ],
+        }));
+        const lookup = models.loadCodexCatalogLookup(cacheDir);
+        const astra = models.codexCatalogEntry({ role: 'catalog', model: 'gpt-6.3-astra', displayName: '', contextWindow: 412000, reasoningLevels: ['low', 'persistent'], defaultReasoningLevel: '', oneM: false }, lookup('gpt-6.3-astra'), 0);
+        assert.deepEqual(astra.input_modalities, ['text', 'image', 'audio']);
+        assert.deepEqual(astra.additional_speed_tiers, ['fast']);
+        assert.equal(astra.service_tiers[0].id, 'priority');
+        assert.equal(astra.context_window, 412000);
+        assert.equal(astra.max_context_window, 872000, '不把模板更大的 max_context_window 压扁');
+        assert.equal(astra.base_instructions, models.CODEX_CATALOG_DEFAULTS.base_instructions, '缺 base_instructions 时补默认以兼容旧 Codex');
+        assert.deepEqual(astra.supported_reasoning_levels.map(x => x.effort), ['low', 'persistent']);
+        assert.equal(astra.default_reasoning_level, 'persistent');
+        const sol = models.codexCatalogEntry({ role: 'catalog', model: 'gpt-6.2-sol', displayName: '', contextWindow: null, reasoningLevels: [], defaultReasoningLevel: '', oneM: false }, lookup('gpt-6.2-sol'), 1);
+        assert.deepEqual(sol.input_modalities, ['text', 'image'], '按 slug 匹配，不串用 astra 的 audio');
+        assert.equal(sol.context_window, 500000, '模型行留空上下文时沿用模板默认');
+        const fastCustom = models.codexCatalogEntry({ role: 'catalog', model: 'custom-alias', displayName: '', contextWindow: null, reasoningLevels: ['high'], defaultReasoningLevel: 'high', oneM: false }, null, 2, { fastMode: true });
+        assert.equal(fastCustom.service_tiers[0].id, 'priority');
+        assert.deepEqual(fastCustom.additional_speed_tiers, ['fast']);
+      } finally { fs.rmSync(cacheDir, { recursive: true, force: true }); }
       pass('Codex model catalog: required fields always present (skeleton, template, no reasoning levels), old catalogs patched in place');
     }
 
