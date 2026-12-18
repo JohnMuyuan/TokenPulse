@@ -676,6 +676,7 @@ export function buildAgyKeyringPayload(
     ? credential.expiresAt
     : now + 3599 * 1000;
   const expiresIn = Math.max(60, Math.round((expiresAt - now) / 1000));
+  const authMethod = credential.authMethod?.trim() || "consumer";
   if (credential.unified) {
     return {
       token: {
@@ -684,7 +685,7 @@ export function buildAgyKeyringPayload(
         refresh_token: credential.refreshToken || "",
         expiry: new Date(expiresAt).toISOString(),
       },
-      auth_method: "consumer",
+      auth_method: authMethod,
       unified: true,
       id_token_email: account.email,
       writer_id: randomBytes(32).toString("base64url"),
@@ -698,7 +699,7 @@ export function buildAgyKeyringPayload(
       expiry: new Date(expiresAt).toISOString(),
       expires_in: expiresIn,
     },
-    auth_method: "consumer",
+    auth_method: authMethod,
     id_token_email: account.email,
     writer_id: randomBytes(32).toString("base64url"),
   };
@@ -1020,7 +1021,7 @@ function backupAgySwitchState(
   return { appStorageText };
 }
 
-function updateAppStorageLogin(appStoragePath: string, email: string): void {
+function updateAppStorageLogin(appStoragePath: string, email: string, isGcpTos = false): void {
   if (!email || !fs.existsSync(appStoragePath)) return;
   let parsed: Record<string, unknown>;
   try {
@@ -1034,7 +1035,7 @@ function updateAppStorageLogin(appStoragePath: string, email: string): void {
   }
   parsed["agy.onboarding.lastLoginUsername"] = email;
   if ("agy.onboarding.lastLoginIsGcpTos" in parsed) {
-    parsed["agy.onboarding.lastLoginIsGcpTos"] = "false";
+    parsed["agy.onboarding.lastLoginIsGcpTos"] = isGcpTos ? "true" : "false";
   }
   writeAtomic(appStoragePath, JSON.stringify(parsed, null, 2));
 }
@@ -1049,14 +1050,27 @@ function rescueOutgoingKeyringAccount(outgoing: AgyKeyringPayload | null, now: n
   const outId = existing?.id || agyAccountIdOf(agyRefFromIdentity(norm));
   // 用户明确隐藏或彻底删除过的账号绝不在切号时重新收存复活
   if (existing?.hidden || store.removed?.includes(outId)) return;
-  // 已有健康凭据的账号无需覆写；只为「仅登记了本机身份」或「已过期/需重登」的换下账号补齐凭据，方便随时切回
-  if (existing?.credential?.refreshToken && !existing.renewFailed && !isExpired(existing.credential, now)) return;
+  const incomingUnified = Boolean(fromUnified || outgoing.unified);
+  const incomingAuthMethod = (outgoing.auth_method || "").trim();
+  const existingCred = existing?.credential;
+  const existingHealthy = Boolean(
+    existingCred?.refreshToken && !existing?.renewFailed && !isExpired(existingCred, now),
+  );
+  // 若本机活跃槽已升级为 Antigravity 2.42+ Unified 凭据，或 auth_method（consumer <-> gcp）发生变化，
+  // 即使账号库内旧凭据尚未过期，也自动升级收存，避免后续切回时覆盖回旧通道
+  const needsUpgrade = Boolean(
+    existingCred &&
+    ((incomingUnified && !existingCred.unified) ||
+      (incomingAuthMethod && incomingAuthMethod !== (existingCred.authMethod || "consumer"))),
+  );
+  if (existingHealthy && !needsUpgrade) return;
   const expiryMs = Date.parse(outgoing.token.expiry);
   const credential: AgyCredential = {
     token: outgoing.token.access_token,
     refreshToken: outgoing.token.refresh_token,
     ...(Number.isFinite(expiryMs) ? { expiresAt: expiryMs } : {}),
-    ...(fromUnified || outgoing.unified ? { unified: true } : {}),
+    ...(incomingUnified ? { unified: true } : {}),
+    ...(incomingAuthMethod && incomingAuthMethod !== "consumer" ? { authMethod: incomingAuthMethod } : {}),
   };
   try {
     rememberAgyAccount({ email, label: email, credential }, true, now);
@@ -1156,9 +1170,20 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
   const liveEmail = normalizeAgyEmail((await fetchLocalEmail().catch(() => "")) || activeBefore.payload?.id_token_email || "");
 
   // 只有目标槽完全对齐且不存在对侧残留槽/错位标记时才早退（防止旧槽已是目标号、新槽仍留着旧号时误判已切换）
+  const wantAuthMethod = freshCredential.authMethod?.trim() || "consumer";
   const slotsAligned = wantUnified
-    ? Boolean(beforeUnifiedFlag && normalizeAgyEmail(beforeUnified?.id_token_email || "") === targetEmailNorm && !beforeLegacy)
-    : Boolean(!beforeUnifiedFlag && !beforeUnified && normalizeAgyEmail(beforeLegacy?.id_token_email || "") === targetEmailNorm);
+    ? Boolean(
+        beforeUnifiedFlag &&
+        normalizeAgyEmail(beforeUnified?.id_token_email || "") === targetEmailNorm &&
+        (beforeUnified?.auth_method || "consumer") === wantAuthMethod &&
+        !beforeLegacy,
+      )
+    : Boolean(
+        !beforeUnifiedFlag &&
+        !beforeUnified &&
+        normalizeAgyEmail(beforeLegacy?.id_token_email || "") === targetEmailNorm &&
+        (beforeLegacy?.auth_method || "consumer") === wantAuthMethod,
+      );
 
   if (liveEmail && liveEmail === targetEmailNorm && slotsAligned) {
     const name = target.alias || target.email || target.label;
@@ -1228,7 +1253,7 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
         throw new Error("写入系统凭据后读回核对不一致");
       }
     }
-    updateAppStorageLogin(appStoragePath, target.email);
+    updateAppStorageLogin(appStoragePath, target.email, freshCredential.authMethod === "gcp");
     recordAgyLocalLogin(target.email, nowFn());
     clearAgyKeyringEmailCache();
     clearAntigravityHubCache();
