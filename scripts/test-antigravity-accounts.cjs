@@ -898,7 +898,227 @@ function httpGet(url) {
     }
     pass('Antigravity 2.42+ unified keyring slot: split-brain recovery, flag sync, unified rescue/refresh, dual-slot rollback, and unified client extraction');
 
-    console.log(`\n${checks}/11 antigravity multi-account checks passed`);
+    // 12. Antigravity 2.42+ Unified Google Login（flexible-api）、子 scope 续期回退与未过期旧凭据自动升级收存
+    {
+      // 12a. 版本特征探测：仅含旧版 business 客户端但无 LS_UNIFIED_SCOPES / flexible-api 时不启用 Unified；2.42+ 自动启用
+      const mock235Asar = path.join(root, 'fake-235-app.asar');
+      const idPersonalOld = `111111111111-personalold000000000000000.${hostTail}`;
+      const secPersonalOld = `${secHead}personalOldSec00000000000000`;
+      const idBizOld = `222222222222-businessold000000000000000.${hostTail}`;
+      const secBizOld = `${secHead}businessOldSec00000000000000`;
+      fs.writeFileSync(mock235Asar, `
+        const SIGN_IN_CLIENTS = [
+          { clientId: "${idPersonalOld}", clientSecret: "${secPersonalOld}", scopeSets: [[...LS_GOOGLE_SCOPES, "https://www.googleapis.com/auth/aicode"]] },
+          { clientId: "${idBizOld}", clientSecret: "${secBizOld}", scopeSets: [LS_GOOGLE_SCOPES] },
+        ];
+      `);
+      const mock242Asar = path.join(root, 'fake-242-app.asar');
+      assert.equal(mod.fileSupportsAntigravityUnifiedLogin(mock235Asar), false, 'pre-2.42 无 flexible-api 时不得误启用 Unified');
+      assert.equal(mod.fileSupportsAntigravityUnifiedLogin(mock242Asar), true, '2.42+ 含 LS_UNIFIED_SCOPES 时识别支持 Unified');
+
+      const prevBinEnv = process.env.TOKENPULSE_AGY_OAUTH_BINARY;
+      try {
+        process.env.TOKENPULSE_AGY_OAUTH_BINARY = mock235Asar;
+        assert.equal(mod.supportsAntigravityUnifiedLogin(), false, '指向 pre-2.42 二进制时不误落回本机 2.42+');
+        process.env.TOKENPULSE_AGY_OAUTH_BINARY = mock242Asar;
+        assert.equal(mod.supportsAntigravityUnifiedLogin(), true, '指向 2.42+ 二进制时自动启用 Unified');
+      } finally {
+        if (prevBinEnv === undefined) delete process.env.TOKENPULSE_AGY_OAUTH_BINARY;
+        else process.env.TOKENPULSE_AGY_OAUTH_BINARY = prevBinEnv;
+        mod.clearCachedAgyOAuthClient();
+      }
+
+      // 12b. Unified 浏览器登录：请求 flexible-api scope，换取令牌后通过 openid/userinfo 子 scope 拿到邮箱，并以 unified=true 入库
+      const fakeJwt = (payload) =>
+        `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+      const unifiedMockClient = {
+        clientId: `222222222222-unifiedlogin0000000000000.${hostTail}`,
+        clientSecret: `${secHead}unifiedLoginSec0000000000000`,
+      };
+      const uniSecretAccess = 'ya29.mock_unified_flex_access';
+      const uniSecretRefresh = '1//mock_unified_flex_refresh';
+      const uniSecretCode = '4/0mock_unified_auth_code';
+      let capturedUnifiedUrl = null;
+      const unifiedPostCalls = [];
+      const uniLoginRes = await mod.loginAntigravityOAuth(undefined, {
+        oauthClient: unifiedMockClient,
+        unifiedLogin: true,
+        openExternal: async (url) => {
+          capturedUnifiedUrl = new URL(url);
+          assert.equal(capturedUnifiedUrl.searchParams.get('client_id'), unifiedMockClient.clientId);
+          assert.equal(capturedUnifiedUrl.searchParams.get('scope'), 'https://www.googleapis.com/auth/flexible-api');
+          assert.equal(capturedUnifiedUrl.searchParams.get('code_challenge_method'), 'S256');
+          const redirectUri = capturedUnifiedUrl.searchParams.get('redirect_uri');
+          const state = capturedUnifiedUrl.searchParams.get('state');
+          const cb = await httpGet(`${redirectUri}?code=${encodeURIComponent(uniSecretCode)}&state=${encodeURIComponent(state)}`);
+          assert.equal(cb.status, 200);
+        },
+        postForm: async (_url, body) => {
+          const params = new URLSearchParams(body);
+          unifiedPostCalls.push({ grant: params.get('grant_type'), scope: params.get('scope') || '' });
+          if (params.get('grant_type') === 'authorization_code') {
+            assert.equal(params.get('code'), uniSecretCode);
+            assert.equal(params.get('client_id'), unifiedMockClient.clientId);
+            // flexible-api 初次换取不含 id_token
+            return {
+              status: 200,
+              json: {
+                access_token: uniSecretAccess,
+                refresh_token: uniSecretRefresh,
+                expires_in: 3599,
+                scope: 'https://www.googleapis.com/auth/flexible-api',
+              },
+            };
+          }
+          if (params.get('grant_type') === 'refresh_token') {
+            assert.equal(params.get('refresh_token'), uniSecretRefresh);
+            assert.equal(params.get('scope'), mod.AGY_UNIFIED_IDENTITY_SCOPES.join(' '));
+            return {
+              status: 200,
+              json: {
+                access_token: 'ya29.mock_unified_identity_access',
+                id_token: fakeJwt({ email: 'workspace-user@corp.example', sub: 'sub-corp-1', name: 'Corp User' }),
+                expires_in: 3599,
+              },
+            };
+          }
+          throw new Error(`unexpected grant_type: ${params.get('grant_type')}`);
+        },
+      });
+      assert.equal(uniLoginRes.ok, true, 'Unified Google Login 应成功入库');
+      assert.deepEqual(unifiedPostCalls, [
+        { grant: 'authorization_code', scope: '' },
+        { grant: 'refresh_token', scope: mod.AGY_UNIFIED_IDENTITY_SCOPES.join(' ') },
+      ]);
+      const savedCorp = mod.readAgyAccountStore().accounts.find((a) => a.email === 'workspace-user@corp.example');
+      assert.ok(savedCorp, '应通过身份子 scope 正确识别邮箱并保存账号');
+      assert.equal(savedCorp.credential?.unified, true, 'Unified 登录保存的凭据必须带 unified=true');
+      assert.equal(savedCorp.credential?.refreshToken, uniSecretRefresh);
+      const uniLogContent = fs.readFileSync(loginLogFile(), 'utf8');
+      assert.ok(!uniLogContent.includes(uniSecretAccess) && !uniLogContent.includes(uniSecretRefresh) && !uniLogContent.includes(uniSecretCode), 'Unified 登录日志不得泄露令牌或授权码');
+
+      // 12c. Unified 续期：遇到 aicode 被组织策略拒收（admin_policy_enforced）时自动降级到 business scopes 成功；invalid_grant 立即终止判永久失效
+      const tUniRef = Date.UTC(2026, 11, 18, 12, 0, 0);
+      const seenRefreshScopes = [];
+      const bizFallbackRes = await mod.refreshAgyCredential(
+        { token: 'ya29.old', refreshToken: uniSecretRefresh, unified: true },
+        tUniRef,
+        {
+          oauthClient: unifiedMockClient,
+          postForm: async (_url, body) => {
+            const scope = new URLSearchParams(body).get('scope') || '';
+            seenRefreshScopes.push(scope);
+            if (scope.includes('/auth/aicode')) {
+              return { status: 400, json: { error: 'admin_policy_enforced', error_description: 'aicode disabled by org' } };
+            }
+            return { status: 200, json: { access_token: 'ya29.biz_downscoped_ok', expires_in: 3600 } };
+          },
+        },
+      );
+      assert.equal(bizFallbackRes.ok, true, '组织账号拒收 aicode scope 时应自动回退到 business scopes 续期成功');
+      assert.equal(bizFallbackRes.credential.token, 'ya29.biz_downscoped_ok');
+      assert.equal(bizFallbackRes.credential.unified, true);
+      assert.deepEqual(seenRefreshScopes, [mod.AGY_OAUTH_SCOPES.join(' '), mod.AGY_BUSINESS_OAUTH_SCOPES.join(' ')]);
+
+      let revokeCalls = 0;
+      const revokeRes = await mod.refreshAgyCredential(
+        { token: 'ya29.old', refreshToken: uniSecretRefresh, unified: true },
+        tUniRef,
+        {
+          oauthClient: unifiedMockClient,
+          postForm: async () => {
+            revokeCalls += 1;
+            return { status: 400, json: { error: 'invalid_grant' } };
+          },
+        },
+      );
+      assert.equal(revokeRes.ok, false);
+      assert.equal(revokeRes.permanent, true);
+      assert.equal(revokeCalls, 1, 'invalid_grant 必须首次即终止，不得做无意义的 scope 重试');
+
+      // 12d. 换号自动收存升级：账号库已有未过期的旧版非 Unified 凭据，而本机活跃槽已是 Unified（含 auth_method=gcp）时必须自动升级并保留 authMethod
+      const swGeminiUp = path.join(root, 'gemini-upgrade');
+      const upFlag = sw.agyUnifiedFlagFile(root, swGeminiUp);
+      fs.mkdirSync(swGeminiUp, { recursive: true });
+      fs.writeFileSync(upFlag, '');
+      const upAppData = path.join(root, 'appdata-upgrade');
+      const upAppStorage = path.join(upAppData, 'Antigravity', 'app_storage.json');
+      fs.mkdirSync(path.dirname(upAppStorage), { recursive: true });
+      fs.writeFileSync(upAppStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': 'upgrade-me@corp.example', 'agy.onboarding.lastLoginIsGcpTos': 'true' }));
+
+      mod.writeAgyAccountStore({ version: 1, accounts: [] });
+      const upId = mod.rememberAgyAccount({
+        email: 'upgrade-me@corp.example',
+        label: 'upgrade-me@corp.example',
+        // 未过期的旧版传统凭据（unified 未设置）
+        credential: { token: 'ya29.old-legacy', refreshToken: '1//old-legacy-rt', expiresAt: tUniRef + 3600_000 },
+      }, true, tUniRef);
+      const otherId = mod.rememberAgyAccount({
+        email: 'other-personal@example.com',
+        label: 'other-personal@example.com',
+        credential: { token: 'ya29.other-uni', refreshToken: '1//other-uni-rt', expiresAt: tUniRef + 3600_000, unified: true },
+      }, true, tUniRef);
+
+      let upSlotLegacy = null;
+      let upSlotUnified = JSON.stringify({
+        token: { access_token: 'ya29.live-gcp-uni', token_type: 'Bearer', refresh_token: '1//live-gcp-uni-rt', expiry: new Date(tUniRef + 3600_000).toISOString() },
+        auth_method: 'gcp',
+        unified: true,
+        id_token_email: 'upgrade-me@corp.example',
+        writer_id: 'liveGcpWriter12345678901234567890123456789',
+      });
+
+      await sw.switchAntigravityAccount(otherId, {
+        now: () => tUniRef,
+        platform: 'win32',
+        geminiDir: swGeminiUp,
+        appDataDir: upAppData,
+        readKeyring: () => upSlotLegacy,
+        writeKeyring: (raw) => { upSlotLegacy = raw; },
+        deleteKeyring: () => { upSlotLegacy = null; },
+        readUnifiedKeyring: () => upSlotUnified,
+        writeUnifiedKeyring: (raw) => { upSlotUnified = raw; },
+        deleteUnifiedKeyring: () => { upSlotUnified = null; },
+        listProcesses: () => [],
+        fetchLocalEmail: async () => 'upgrade-me@corp.example',
+        renewAll: async () => 0,
+        listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+        sleep: async () => {},
+      });
+
+      const upgraded = mod.readAgyAccountStore().accounts.find((a) => a.id === upId);
+      assert.equal(upgraded?.credential?.unified, true, '未过期的旧版凭据换下时应自动升级为 unified=true');
+      assert.equal(upgraded?.credential?.refreshToken, '1//live-gcp-uni-rt', '升级收存应采用本机活跃槽的 Unified refreshToken');
+      assert.equal(upgraded?.credential?.authMethod, 'gcp', '升级收存应保留 auth_method=gcp');
+      assert.equal(JSON.parse(fs.readFileSync(upAppStorage, 'utf8'))['agy.onboarding.lastLoginIsGcpTos'], 'false', '切到个人号时 lastLoginIsGcpTos 置 false');
+
+      // 再切回升级后的 GCP Unified 账号：写回 auth_method=gcp 且 lastLoginIsGcpTos=true
+      await sw.switchAntigravityAccount(upId, {
+        now: () => tUniRef + 1000,
+        platform: 'win32',
+        geminiDir: swGeminiUp,
+        appDataDir: upAppData,
+        readKeyring: () => upSlotLegacy,
+        writeKeyring: (raw) => { upSlotLegacy = raw; },
+        deleteKeyring: () => { upSlotLegacy = null; },
+        readUnifiedKeyring: () => upSlotUnified,
+        writeUnifiedKeyring: (raw) => { upSlotUnified = raw; },
+        deleteUnifiedKeyring: () => { upSlotUnified = null; },
+        listProcesses: () => [],
+        fetchLocalEmail: async () => 'other-personal@example.com',
+        renewAll: async () => 0,
+        listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+        sleep: async () => {},
+      });
+      const writtenGcp = JSON.parse(upSlotUnified);
+      assert.equal(writtenGcp.unified, true);
+      assert.equal(writtenGcp.auth_method, 'gcp', '切回 GCP Unified 账号必须写回 auth_method=gcp');
+      assert.equal(writtenGcp.id_token_email, 'upgrade-me@corp.example');
+      assert.equal(JSON.parse(fs.readFileSync(upAppStorage, 'utf8'))['agy.onboarding.lastLoginIsGcpTos'], 'true', '切回 GCP 账号时 lastLoginIsGcpTos 置 true');
+    }
+    pass('Antigravity 2.42+ Unified Google Login, business scope fallback, and unexpired legacy-to-unified rescue upgrade');
+
+    console.log(`\n${checks}/12 antigravity multi-account checks passed`);
   } catch (err) {
     console.error(err);
     process.exitCode = 1;

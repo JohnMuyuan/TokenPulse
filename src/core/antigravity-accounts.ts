@@ -76,10 +76,12 @@ function sha8(value: string): string {
 
 let cachedOAuthClient: AgyOAuthClient | null = null;
 let cachedUnifiedOAuthClient: AgyOAuthClient | null = null;
+let cachedUnifiedSupport: boolean | null = null;
 
 export function clearCachedAgyOAuthClient(): void {
   cachedOAuthClient = null;
   cachedUnifiedOAuthClient = null;
+  cachedUnifiedSupport = null;
 }
 
 function antigravityOAuthBinaryCandidates(): string[] {
@@ -211,6 +213,41 @@ export function extractPersonalClientIdFromFile(filePath: string): string {
 
 export function extractUnifiedClientIdFromFile(filePath: string): string {
   return extractClientIdNearKeywordsFromFile(filePath, ["LS_UNIFIED_SCOPES", "auth/flexible-api"]);
+}
+
+function fileContainsAsciiMarkers(filePath: string, markers: readonly string[]): boolean {
+  const rawFs = getRawFs();
+  let fd: number | null = null;
+  try {
+    fd = rawFs.openSync(filePath, "r");
+    const stat = rawFs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 400 * 1024 * 1024) return false;
+    const CHUNK = 4 * 1024 * 1024;
+    const OVERLAP = 256;
+    const buf = Buffer.allocUnsafe(Math.min(CHUNK, stat.size));
+    let pos = 0;
+    let tail = "";
+    while (pos < stat.size) {
+      const toRead = Math.min(buf.length, stat.size - pos);
+      const bytesRead = rawFs.readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      const text = tail + buf.subarray(0, bytesRead).toString("latin1");
+      for (const marker of markers) {
+        if (text.includes(marker)) return true;
+      }
+      tail = text.slice(Math.max(0, text.length - OVERLAP));
+      pos += bytesRead;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        rawFs.closeSync(fd);
+      } catch { /* ignore */ }
+    }
+  }
 }
 
 export function extractAgyOAuthClientFromFile(
@@ -419,13 +456,86 @@ export function resolveAntigravityUnifiedOAuthClient(deps: AgyNetDeps = {}): Agy
   return resolveAntigravityOAuthClientByMode("unified", deps);
 }
 
-export const AGY_OAUTH_SCOPES = [
+export function fileSupportsAntigravityUnifiedLogin(filePath: string): boolean {
+  if (!filePath) return false;
+  if (/\.asar$/i.test(filePath)) {
+    return Boolean(extractUnifiedClientIdFromFile(filePath));
+  }
+  return fileContainsAsciiMarkers(filePath, ["https://www.googleapis.com/auth/flexible-api"]);
+}
+
+/**
+ * 判断本机安装的 Antigravity 是否已支持 2.42+ Unified Google Login（`flexible-api` + `gemini:antigravity-unified`）。
+ * 严格检查 `LS_UNIFIED_SCOPES` / `auth/flexible-api` 特征，避免对 2.35 等旧版误启用 Unified 槽。
+ */
+export function supportsAntigravityUnifiedLogin(deps: AgyNetDeps = {}): boolean {
+  if (deps.unifiedLogin !== undefined) return Boolean(deps.unifiedLogin);
+  if (deps.oauthClient) return false;
+  if (str(process.env.TOKENPULSE_AGY_UNIFIED_CLIENT_ID) && str(process.env.TOKENPULSE_AGY_UNIFIED_CLIENT_SECRET)) {
+    return true;
+  }
+  const envBinary = str(process.env.TOKENPULSE_AGY_OAUTH_BINARY);
+  const envCli = str(process.env.TOKENPULSE_AGY_CLI);
+  const hasEnvOverride = Boolean(envBinary || envCli);
+  if (!hasEnvOverride && cachedUnifiedSupport !== null) return cachedUnifiedSupport;
+
+  const candidates = hasEnvOverride
+    ? [envBinary, envCli].filter(Boolean)
+    : antigravityOAuthBinaryCandidates();
+  const asarCandidates: string[] = [];
+  for (const candidate of candidates) {
+    if (/\.asar$/i.test(candidate)) {
+      asarCandidates.push(candidate);
+    } else {
+      asarCandidates.push(
+        path.resolve(path.dirname(candidate), "..", "app.asar"),
+        path.resolve(path.dirname(candidate), "app.asar"),
+      );
+    }
+  }
+
+  let supported = false;
+  for (const asarPath of [...new Set(asarCandidates)]) {
+    if (extractUnifiedClientIdFromFile(asarPath)) {
+      supported = true;
+      break;
+    }
+  }
+  if (!supported) {
+    for (const candidate of candidates) {
+      if (fileContainsAsciiMarkers(candidate, ["https://www.googleapis.com/auth/flexible-api"])) {
+        supported = true;
+        break;
+      }
+    }
+  }
+  if (!hasEnvOverride) cachedUnifiedSupport = supported;
+  return supported;
+}
+
+export const AGY_BUSINESS_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/cloud-platform",
   "https://www.googleapis.com/auth/userinfo.email",
   "https://www.googleapis.com/auth/userinfo.profile",
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
+] as const;
+
+export const AGY_OAUTH_SCOPES = [
+  ...AGY_BUSINESS_OAUTH_SCOPES,
   "https://www.googleapis.com/auth/aicode",
+] as const;
+
+/** Antigravity 2.42+ Unified Google Login 浏览器授权 scope（单 scope，运行时按需下发子 scope token）。 */
+export const AGY_UNIFIED_OAUTH_SCOPES = [
+  "https://www.googleapis.com/auth/flexible-api",
+] as const;
+
+/** Unified 凭据换取用户身份（id_token 邮箱 / userinfo）所用子 scope（对齐 Antigravity 2.42 ScopeSet）。 */
+export const AGY_UNIFIED_IDENTITY_SCOPES = [
+  "openid",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
 ] as const;
 
 /**
@@ -441,8 +551,10 @@ export type AgyCredential = {
   refreshToken?: string;
   expiresAt?: number;
   projectId?: string;
-  /** 从 Antigravity 2.42+ Unified Google Login（`gemini:antigravity-unified`）收存的凭据，续期与回写需走 unified 通道。 */
+  /** 从 Antigravity 2.42+ Unified Google Login（`gemini:antigravity-unified`）登录或收存的凭据，续期与回写需走 unified 通道。 */
   unified?: boolean;
+  /** 系统凭据槽中的 `auth_method`（如 `consumer`、`gcp`），收存与切回时原样保留以兼容个人号与 Workspace/GCP 账号。 */
+  authMethod?: string;
 };
 
 export type StoredAgyAccount = {
@@ -809,6 +921,7 @@ export type AgyRefreshResult =
 
 export type AgyNetDeps = {
   oauthClient?: AgyOAuthClient;
+  unifiedLogin?: boolean;
   postForm?: (url: string, body: string, headers: string[]) => Promise<{ status: number; json: any }>;
   postJson?: (url: string, body: string, headers: string[]) => Promise<{ status: number; json: any }>;
   getJson?: (url: string, headers: string[]) => Promise<Record<string, unknown>>;
@@ -855,6 +968,14 @@ async function postTokenFormWithClient(
   return last;
 }
 
+function isUnifiedScopeRefusal(status: number, json: any): boolean {
+  if (status < 400 || status >= 500) return false;
+  const code = errorCodeOf(json);
+  const desc = typeof json?.error_description === "string" ? json.error_description : "";
+  return /^(invalid_scope|insufficient_scope|access_not_configured|admin_policy_enforced|restricted_client)$/i.test(code) ||
+    /(invalid_scope|insufficient_scope|access_not_configured|admin_policy_enforced|restricted_client)/i.test(desc);
+}
+
 export async function refreshAgyCredential(
   credential: AgyCredential,
   now = Date.now(),
@@ -864,37 +985,54 @@ export async function refreshAgyCredential(
   const oauthClient = credential.unified ? resolveAntigravityUnifiedOAuthClient(deps) : resolveAntigravityOAuthClient(deps);
   if (!oauthClient) return { ok: false, permanent: false, error: "未找到本机 Antigravity 客户端配置" };
   const post = deps.postForm ?? ((url, body, headers) => curlPost(url, body, headers));
+  const scopeAttempts: (string | undefined)[] = credential.unified
+    ? credential.authMethod === "gcp"
+      ? [AGY_BUSINESS_OAUTH_SCOPES.join(" "), AGY_UNIFIED_IDENTITY_SCOPES.join(" "), undefined]
+      : [AGY_OAUTH_SCOPES.join(" "), AGY_BUSINESS_OAUTH_SCOPES.join(" "), AGY_UNIFIED_IDENTITY_SCOPES.join(" "), undefined]
+    : [undefined];
   try {
-    const { status, json } = await postTokenFormWithClient(
-      oauthClient,
-      {
-        grant_type: "refresh_token",
-        refresh_token: credential.refreshToken,
-      },
-      post,
-    );
-    if (status >= 200 && status < 300) {
-      const token = str(json?.access_token);
-      if (!token) return { ok: false, permanent: false, error: "续期响应里没有 access_token" };
-      const expiresIn = Number(json?.expires_in);
-      const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? now + expiresIn * 1000 : now + 3600_000;
-      const nextRefresh = str(json?.refresh_token) || credential.refreshToken;
-      return {
-        ok: true,
-        credential: {
-          ...credential,
-          token,
-          refreshToken: nextRefresh,
-          expiresAt,
+    let lastStatus = 0;
+    let lastJson: any = null;
+    for (let i = 0; i < scopeAttempts.length; i += 1) {
+      const scope = scopeAttempts[i];
+      const { status, json } = await postTokenFormWithClient(
+        oauthClient,
+        {
+          grant_type: "refresh_token",
+          refresh_token: credential.refreshToken,
+          ...(scope ? { scope } : {}),
         },
-      };
+        post,
+      );
+      lastStatus = status;
+      lastJson = json;
+      if (status >= 200 && status < 300) {
+        const token = str(json?.access_token);
+        if (!token) return { ok: false, permanent: false, error: "续期响应里没有 access_token" };
+        const expiresIn = Number(json?.expires_in);
+        const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? now + expiresIn * 1000 : now + 3600_000;
+        const nextRefresh = str(json?.refresh_token) || credential.refreshToken;
+        return {
+          ok: true,
+          credential: {
+            ...credential,
+            token,
+            refreshToken: nextRefresh,
+            expiresAt,
+          },
+        };
+      }
+      if (credential.unified && i + 1 < scopeAttempts.length && isUnifiedScopeRefusal(status, json)) {
+        continue;
+      }
+      break;
     }
-    const code = errorCodeOf(json);
+    const code = errorCodeOf(lastJson);
     return {
       ok: false,
-      permanent: isPermanentFailure(status, json),
-      error: `HTTP ${status}${code ? ` ${code}` : ""}`,
-      status,
+      permanent: isPermanentFailure(lastStatus, lastJson),
+      error: `HTTP ${lastStatus}${code ? ` ${code}` : ""}`,
+      status: lastStatus,
       ...(code ? { code } : {}),
     };
   } catch (error) {
@@ -1151,8 +1289,13 @@ async function runAntigravityLogin(
 ): Promise<{ ok: true; status: AgyOAuthStatus } | { ok: false; error: string }> {
   const loginLog = startLoginLog("antigravity");
   const started = Date.now();
-  loginLog.write(`开始登录 Google Antigravity${replaceId ? "（重新授权已有账号）" : ""}；${process.platform} ${os.release()} ${process.arch}`);
-  const oauthClient = resolveAntigravityOAuthClient(deps);
+  const wantUnified = supportsAntigravityUnifiedLogin(deps);
+  const unifiedClient = wantUnified ? resolveAntigravityUnifiedOAuthClient(deps) : null;
+  const isUnified = Boolean(wantUnified && unifiedClient);
+  const oauthClient = isUnified ? unifiedClient : resolveAntigravityOAuthClient(deps);
+  loginLog.write(
+    `开始登录 Google Antigravity${replaceId ? "（重新授权已有账号）" : ""}（${isUnified ? "Unified 通道" : "传统通道"}）；${process.platform} ${os.release()} ${process.arch}`,
+  );
   if (!oauthClient) {
     const msg = "未在本机找到 Antigravity 客户端（IDE 或 agy CLI），请先安装 Antigravity 后再登录账号。";
     loginLog.write(`失败：${msg}`);
@@ -1170,7 +1313,7 @@ async function runAntigravityLogin(
     prompt: "consent",
     redirect_uri: redirectUri,
     response_type: "code",
-    scope: AGY_OAUTH_SCOPES.join(" "),
+    scope: (isUnified ? AGY_UNIFIED_OAUTH_SCOPES : AGY_OAUTH_SCOPES).join(" "),
     state,
   }).toString()}`;
 
@@ -1208,16 +1351,49 @@ async function runAntigravityLogin(
     }
 
     const accessToken = str(tokenJson.access_token);
-    const refreshToken = str(tokenJson.refresh_token) || undefined;
+    let refreshToken = str(tokenJson.refresh_token) || undefined;
     const expiresIn = Number(tokenJson.expires_in);
     const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : Date.now() + 3600_000;
+    if (isUnified && !refreshToken) {
+      const why = "Google 未返回续期令牌（refresh_token）";
+      loginLog.write(`失败：${why}`);
+      return { ok: false, error: `${why}，请重新发起授权并在 Google 页面点击允许。` };
+    }
 
     const claims = jwtClaims(str(tokenJson.id_token));
     let email = str(claims.email);
     let sub = str(claims.sub);
     let name = str(claims.name);
-    if (!email) {
-      const get = deps.getJson ?? ((url, headers) => curlJson(url, headers));
+    const get = deps.getJson ?? ((url, headers) => curlJson(url, headers));
+    if (!email && isUnified && refreshToken) {
+      // Unified（flexible-api）初次换取令牌不含 id_token：按 Antigravity 2.42 ScopeSet 规则下发 openid/email 子令牌识别身份
+      const idRes = await postTokenFormWithClient(
+        oauthClient,
+        {
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          scope: AGY_UNIFIED_IDENTITY_SCOPES.join(" "),
+        },
+        post,
+      ).catch(() => ({ status: 0, json: null }));
+      if (idRes.status >= 200 && idRes.status < 300) {
+        refreshToken = str(idRes.json?.refresh_token) || refreshToken;
+        const idClaims = jwtClaims(str(idRes.json?.id_token));
+        email = str(idClaims.email) || email;
+        sub = str(idClaims.sub) || sub;
+        name = str(idClaims.name) || name;
+        const identityAccessToken = str(idRes.json?.access_token);
+        if (!email && identityAccessToken) {
+          const info = await get(AGY_USERINFO_URL, [`Authorization: Bearer ${identityAccessToken}`, "Accept: application/json"]).catch(() => null);
+          if (info) {
+            email = str(info.email) || email;
+            sub = str(info.id) || sub;
+            name = str(info.name) || name;
+          }
+        }
+      }
+    }
+    if (!email && !isUnified) {
       const info = await get(AGY_USERINFO_URL, [`Authorization: Bearer ${accessToken}`, "Accept: application/json"]).catch(() => null);
       if (info) {
         email = str(info.email) || email;
@@ -1253,11 +1429,18 @@ async function runAntigravityLogin(
         ref: replaceId ? replaceId.replace(/^antigravity:/, "") : ref,
         email,
         label: email || name || "Antigravity 账号",
-        credential: { token: accessToken, ...(refreshToken ? { refreshToken } : {}), expiresAt },
+        credential: {
+          token: accessToken,
+          ...(refreshToken ? { refreshToken } : {}),
+          expiresAt,
+          ...(isUnified ? { unified: true } : {}),
+        },
       },
       true,
     );
-    loginLog.write(`成功（${Math.round((Date.now() - started) / 1000)} 秒）：账号 ${savedId}（${email ? "有邮箱" : "无邮箱"}，${refreshToken ? "含续期令牌" : "无续期令牌"}）`);
+    loginLog.write(
+      `成功（${Math.round((Date.now() - started) / 1000)} 秒）：账号 ${savedId}（${isUnified ? "Unified" : "传统"}，${email ? "有邮箱" : "无邮箱"}，${refreshToken ? "含续期令牌" : "无续期令牌"}）`,
+    );
     return { ok: true, status: await listAgyAccountStatus() };
   } catch (error) {
     await loopback.close();
