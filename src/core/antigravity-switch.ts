@@ -3,7 +3,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { antigravityHub, fetchAntigravityLocalSession } from "./antigravity";
+import { antigravityDir, antigravityHub, clearAntigravityHubCache, fetchAntigravityLocalSession } from "./antigravity";
 import {
   agyAccountIdOf,
   agyRefFromIdentity,
@@ -26,17 +26,18 @@ import { dataDir } from "./paths";
 import { getRawFs } from "./raw-fs";
 
 /**
- * 一键切换本机 Antigravity（桌面端 2.x 与 agy CLI 共用同一凭据槽 `gemini:antigravity`）的登录账号。
+ * 一键切换本机 Antigravity（桌面端 2.x 与 agy CLI）的登录账号。
  *
- * 机制（对着 Antigravity 2.35.0 实机核过）：
- * 1. 凭据存储在系统凭据管理器（Windows Credential Manager / macOS Keychain / Linux Secret Service），
- *    服务名 `gemini`、账号名 `antigravity`（Windows TargetName = `gemini:antigravity`，UserName = `antigravity`，
- *    UTF-8 JSON，含 `token`、`auth_method`、`id_token_email`、`writer_id`）；
+ * 机制（对着 Antigravity 2.35.0 及 2.42.0 实机核过）：
+ * 1. 凭据存储在系统凭据管理器（Windows Credential Manager / macOS Keychain / Linux Secret Service）：
+ *    - 传统槽：服务名 `gemini`、账号名 `antigravity`（Windows TargetName = `gemini:antigravity`）；
+ *    - 2.42+ Unified 槽：服务名 `gemini`、账号名 `antigravity-unified`（Windows TargetName = `gemini:antigravity-unified`，
+ *      JSON 含 `"unified": true`），并由 `~/.gemini/antigravity-unified-session` 空标记文件决定 `slottedTokenStorage` 激活哪个槽；
  * 2. 桌面端界面状态在 `%APPDATA%/Antigravity/app_storage.json` 记有 `agy.onboarding.lastLoginUsername`；
- * 3. 切换流程：确认目标账号有可用 OAuth 凭据（过期或临近过期先自动续期）→ 抢救/保存被换下账号的现有凭据 →
- *    如桌面端正在运行则优雅关闭并等待退出与锁释放 → 备份原凭据与 `app_storage.json`（保留最近 10 份，0o600）→
- *    通过系统凭据 API 写入新凭据并读回核验 → 更新 `app_storage.json` → 更新 `antigravity-logins.json` 时间线 →
- *    原运行中则自动重启 Antigravity。任何一步失败均完整回滚原凭据与配置文件。
+ * 3. 切换流程：核对目标账号凭据并按 legacy/unified 自动续期 → 抢救换下账号当前活跃槽凭据（保留 unified 标记）→
+ *    如桌面端正在运行则优雅关闭并等待退出与锁释放 → 备份双凭据槽、unified 标记与 `app_storage.json`（保留最近 10 份，0o600）→
+ *    写入目标槽、清理对侧旧槽并同步标记文件 → 读回双槽与标记严格核验 → 更新 `app_storage.json` 与时间线 →
+ *    原运行中则自动重启 Antigravity。任何一步失败均完整回滚双槽、标记与配置文件。
  *
  * 安全约束：所有凭据只通过子进程 stdin 管道传输，绝不经命令行参数暴露，也绝不写入日志或返回给渲染进程。
  */
@@ -44,6 +45,10 @@ import { getRawFs } from "./raw-fs";
 export const AGY_KEYRING_SERVICE = "gemini";
 export const AGY_KEYRING_ACCOUNT = "antigravity";
 export const AGY_WIN_TARGET = `${AGY_KEYRING_SERVICE}:${AGY_KEYRING_ACCOUNT}`;
+export const AGY_UNIFIED_KEYRING_ACCOUNT = "antigravity-unified";
+export const AGY_UNIFIED_WIN_TARGET = `${AGY_KEYRING_SERVICE}:${AGY_UNIFIED_KEYRING_ACCOUNT}`;
+
+export type AgyKeyringAccount = typeof AGY_KEYRING_ACCOUNT | typeof AGY_UNIFIED_KEYRING_ACCOUNT;
 
 export type AgyKeyringPayload = {
   token: {
@@ -51,9 +56,10 @@ export type AgyKeyringPayload = {
     token_type: string;
     refresh_token: string;
     expiry: string;
-    expires_in: number;
+    expires_in?: number;
   };
   auth_method: string;
+  unified?: boolean;
   id_token_email: string;
   writer_id: string;
 };
@@ -79,11 +85,15 @@ export type AgySwitchDeps = {
   now?: () => number;
   platform?: NodeJS.Platform;
   home?: string;
+  geminiDir?: string;
   appDataDir?: string;
   localAppDataDir?: string;
   readKeyring?: () => string | null | Promise<string | null>;
   writeKeyring?: (rawUtf8: string) => void | Promise<void>;
   deleteKeyring?: () => void | Promise<void>;
+  readUnifiedKeyring?: () => string | null | Promise<string | null>;
+  writeUnifiedKeyring?: (rawUtf8: string) => void | Promise<void>;
+  deleteUnifiedKeyring?: () => void | Promise<void>;
   listProcesses?: () => AgyRunningProcess[] | Promise<AgyRunningProcess[]>;
   stopProcesses?: (procs: AgyRunningProcess[]) => Promise<void>;
   findDesktopExe?: (procs: AgyRunningProcess[]) => string | null;
@@ -265,38 +275,86 @@ export function clearAgyKeyringEmailCache(): void {
   cachedKeyringEmail = null;
 }
 
-export async function readAgyKeyringRawAsync(platform: NodeJS.Platform = process.platform): Promise<string | null> {
+function safeKeyringAccount(account: string): AgyKeyringAccount {
+  return account === AGY_UNIFIED_KEYRING_ACCOUNT ? AGY_UNIFIED_KEYRING_ACCOUNT : AGY_KEYRING_ACCOUNT;
+}
+
+function winTargetFor(account: AgyKeyringAccount): string {
+  return `${AGY_KEYRING_SERVICE}:${account}`;
+}
+
+export async function readAgyKeyringRawAsync(
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): Promise<string | null> {
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
-  if (mock) return readMockKeyring(mock);
+  if (mock) return safeAcc === AGY_KEYRING_ACCOUNT ? readMockKeyring(mock) : null;
   if (platform === "win32") {
     const out = await runWinPowerShellAsync(`
 ${WIN_CRED_CSHARP}
-$val = [TpWinCred]::ReadUtf8('${AGY_WIN_TARGET}')
+$val = [TpWinCred]::ReadUtf8('${target}')
 if ($null -eq $val) { [Console]::Write('__TP_CRED_MISSING__') } else { [Console]::Write($val) }
 `);
     return out === "__TP_CRED_MISSING__" ? null : out;
   }
   if (platform === "darwin") {
     try {
-      const out = await execFileAsync("security", ["find-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", AGY_KEYRING_ACCOUNT, "-w"]);
+      const out = await execFileAsync("security", ["find-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", safeAcc, "-w"]);
       return decodeDarwinKeyringOutput(out);
     } catch {
       return null;
     }
   }
   try {
-    const out = await execFileAsync("secret-tool", ["lookup", "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT]);
+    const out = await execFileAsync("secret-tool", ["lookup", "service", AGY_KEYRING_SERVICE, "username", safeAcc]);
     return out.replace(/\r?\n$/, "") || null;
   } catch {
     return null;
   }
 }
 
-export async function writeAgyKeyringRawAsync(rawUtf8: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+export async function readAgyKeyringSlotsAsync(
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ legacy: string | null; unified: string | null }> {
+  const mock = isMockKeyringMode();
+  if (mock) return { legacy: readMockKeyring(mock), unified: null };
+  if (platform === "win32") {
+    const out = await runWinPowerShellAsync(`
+${WIN_CRED_CSHARP}
+$legacy = [TpWinCred]::ReadUtf8('${AGY_WIN_TARGET}')
+$unified = [TpWinCred]::ReadUtf8('${AGY_UNIFIED_WIN_TARGET}')
+[Console]::Write((ConvertTo-Json -Compress -InputObject @{ legacy = $legacy; unified = $unified }))
+`);
+    try {
+      const parsed = JSON.parse(out) as { legacy?: unknown; unified?: unknown };
+      return {
+        legacy: typeof parsed.legacy === "string" ? parsed.legacy : null,
+        unified: typeof parsed.unified === "string" ? parsed.unified : null,
+      };
+    } catch {
+      return { legacy: null, unified: null };
+    }
+  }
+  const [legacy, unified] = await Promise.all([
+    readAgyKeyringRawAsync(platform, AGY_KEYRING_ACCOUNT),
+    readAgyKeyringRawAsync(platform, AGY_UNIFIED_KEYRING_ACCOUNT),
+  ]);
+  return { legacy, unified };
+}
+
+export async function writeAgyKeyringRawAsync(
+  rawUtf8: string,
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): Promise<void> {
   clearAgyKeyringEmailCache();
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
   if (mock) {
-    writeMockKeyring(mock, rawUtf8);
+    if (safeAcc === AGY_KEYRING_ACCOUNT) writeMockKeyring(mock, rawUtf8);
     return;
   }
   if (platform === "win32") {
@@ -304,7 +362,7 @@ export async function writeAgyKeyringRawAsync(rawUtf8: string, platform: NodeJS.
       `
 ${WIN_CRED_CSHARP}
 $payload = [Console]::In.ReadToEnd()
-[TpWinCred]::WriteUtf8('${AGY_WIN_TARGET}', '${AGY_KEYRING_ACCOUNT}', $payload)
+[TpWinCred]::WriteUtf8('${target}', '${safeAcc}', $payload)
 `,
       rawUtf8,
     );
@@ -312,35 +370,52 @@ $payload = [Console]::In.ReadToEnd()
   }
   if (platform === "darwin") {
     const hex = Buffer.from(rawUtf8, "utf8").toString("hex");
-    await execFileAsync("security", ["-i"], `add-generic-password -U -s ${AGY_KEYRING_SERVICE} -a ${AGY_KEYRING_ACCOUNT} -X ${hex}\n`, 10_000, /security:/i);
+    await execFileAsync("security", ["-i"], `add-generic-password -U -s ${AGY_KEYRING_SERVICE} -a ${safeAcc} -X ${hex}\n`, 10_000, /security:/i);
     return;
   }
   await execFileAsync(
     "secret-tool",
-    ["store", `--label=${AGY_WIN_TARGET}`, "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT],
+    ["store", `--label=${target}`, "service", AGY_KEYRING_SERVICE, "username", safeAcc],
     rawUtf8,
   );
 }
 
-export async function deleteAgyKeyringRawAsync(platform: NodeJS.Platform = process.platform): Promise<void> {
+export async function deleteAgyKeyringRawAsync(
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): Promise<void> {
   clearAgyKeyringEmailCache();
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
   if (mock) {
-    deleteMockKeyring(mock);
+    if (safeAcc === AGY_KEYRING_ACCOUNT) deleteMockKeyring(mock);
     return;
   }
   if (platform === "win32") {
     await runWinPowerShellAsync(`
 ${WIN_CRED_CSHARP}
-[TpWinCred]::DeleteTarget('${AGY_WIN_TARGET}')
+[TpWinCred]::DeleteTarget('${target}')
 `);
     return;
   }
   if (platform === "darwin") {
-    try { await execFileAsync("security", ["delete-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", AGY_KEYRING_ACCOUNT]); } catch { /* ignore */ }
+    try { await execFileAsync("security", ["delete-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", safeAcc]); } catch { /* ignore */ }
     return;
   }
-  try { await execFileAsync("secret-tool", ["clear", "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT]); } catch { /* ignore */ }
+  try { await execFileAsync("secret-tool", ["clear", "service", AGY_KEYRING_SERVICE, "username", safeAcc]); } catch { /* ignore */ }
+}
+
+export function readAgyUnifiedKeyringRawAsync(platform: NodeJS.Platform = process.platform): Promise<string | null> {
+  return readAgyKeyringRawAsync(platform, AGY_UNIFIED_KEYRING_ACCOUNT);
+}
+
+export function writeAgyUnifiedKeyringRawAsync(rawUtf8: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  return writeAgyKeyringRawAsync(rawUtf8, platform, AGY_UNIFIED_KEYRING_ACCOUNT);
+}
+
+export function deleteAgyUnifiedKeyringRawAsync(platform: NodeJS.Platform = process.platform): Promise<void> {
+  return deleteAgyKeyringRawAsync(platform, AGY_UNIFIED_KEYRING_ACCOUNT);
 }
 
 function runWinPowerShell(script: string, stdin?: string): string {
@@ -364,13 +439,18 @@ function runWinPowerShell(script: string, stdin?: string): string {
   );
 }
 
-export function readAgyKeyringRaw(platform: NodeJS.Platform = process.platform): string | null {
+export function readAgyKeyringRaw(
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): string | null {
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
-  if (mock) return readMockKeyring(mock);
+  if (mock) return safeAcc === AGY_KEYRING_ACCOUNT ? readMockKeyring(mock) : null;
   if (platform === "win32") {
     const out = runWinPowerShell(`
 ${WIN_CRED_CSHARP}
-$val = [TpWinCred]::ReadUtf8('${AGY_WIN_TARGET}')
+$val = [TpWinCred]::ReadUtf8('${target}')
 if ($null -eq $val) { [Console]::Write('__TP_CRED_MISSING__') } else { [Console]::Write($val) }
 `);
     return out === "__TP_CRED_MISSING__" ? null : out;
@@ -379,7 +459,7 @@ if ($null -eq $val) { [Console]::Write('__TP_CRED_MISSING__') } else { [Console]
     try {
       const out = execFileSync(
         "security",
-        ["find-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", AGY_KEYRING_ACCOUNT, "-w"],
+        ["find-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", safeAcc, "-w"],
         { encoding: "utf8", timeout: 10_000 },
       );
       return decodeDarwinKeyringOutput(out);
@@ -390,7 +470,7 @@ if ($null -eq $val) { [Console]::Write('__TP_CRED_MISSING__') } else { [Console]
   try {
     const out = execFileSync(
       "secret-tool",
-      ["lookup", "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT],
+      ["lookup", "service", AGY_KEYRING_SERVICE, "username", safeAcc],
       { encoding: "utf8", timeout: 10_000 },
     );
     return out.replace(/\r?\n$/, "") || null;
@@ -399,11 +479,43 @@ if ($null -eq $val) { [Console]::Write('__TP_CRED_MISSING__') } else { [Console]
   }
 }
 
-export function writeAgyKeyringRaw(rawUtf8: string, platform: NodeJS.Platform = process.platform): void {
+export function readAgyKeyringSlots(platform: NodeJS.Platform = process.platform): { legacy: string | null; unified: string | null } {
+  const mock = isMockKeyringMode();
+  if (mock) return { legacy: readMockKeyring(mock), unified: null };
+  if (platform === "win32") {
+    const out = runWinPowerShell(`
+${WIN_CRED_CSHARP}
+$legacy = [TpWinCred]::ReadUtf8('${AGY_WIN_TARGET}')
+$unified = [TpWinCred]::ReadUtf8('${AGY_UNIFIED_WIN_TARGET}')
+[Console]::Write((ConvertTo-Json -Compress -InputObject @{ legacy = $legacy; unified = $unified }))
+`);
+    try {
+      const parsed = JSON.parse(out) as { legacy?: unknown; unified?: unknown };
+      return {
+        legacy: typeof parsed.legacy === "string" ? parsed.legacy : null,
+        unified: typeof parsed.unified === "string" ? parsed.unified : null,
+      };
+    } catch {
+      return { legacy: null, unified: null };
+    }
+  }
+  return {
+    legacy: readAgyKeyringRaw(platform, AGY_KEYRING_ACCOUNT),
+    unified: readAgyKeyringRaw(platform, AGY_UNIFIED_KEYRING_ACCOUNT),
+  };
+}
+
+export function writeAgyKeyringRaw(
+  rawUtf8: string,
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): void {
   clearAgyKeyringEmailCache();
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
   if (mock) {
-    writeMockKeyring(mock, rawUtf8);
+    if (safeAcc === AGY_KEYRING_ACCOUNT) writeMockKeyring(mock, rawUtf8);
     return;
   }
   if (platform === "win32") {
@@ -411,7 +523,7 @@ export function writeAgyKeyringRaw(rawUtf8: string, platform: NodeJS.Platform = 
       `
 ${WIN_CRED_CSHARP}
 $payload = [Console]::In.ReadToEnd()
-[TpWinCred]::WriteUtf8('${AGY_WIN_TARGET}', '${AGY_KEYRING_ACCOUNT}', $payload)
+[TpWinCred]::WriteUtf8('${target}', '${safeAcc}', $payload)
 `,
       rawUtf8,
     );
@@ -421,7 +533,7 @@ $payload = [Console]::In.ReadToEnd()
     const hex = Buffer.from(rawUtf8, "utf8").toString("hex");
     // 通过 interactive stdin 传 hex，避免凭据出现在命令行参数中；security -i 出错时可能仍返回 0，需检查 stderr
     const res = spawnSync("security", ["-i"], {
-      input: `add-generic-password -U -s ${AGY_KEYRING_SERVICE} -a ${AGY_KEYRING_ACCOUNT} -X ${hex}\n`,
+      input: `add-generic-password -U -s ${AGY_KEYRING_SERVICE} -a ${safeAcc} -X ${hex}\n`,
       encoding: "utf8",
       timeout: 10_000,
     });
@@ -434,28 +546,33 @@ $payload = [Console]::In.ReadToEnd()
   }
   execFileSync(
     "secret-tool",
-    ["store", `--label=${AGY_WIN_TARGET}`, "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT],
+    ["store", `--label=${target}`, "service", AGY_KEYRING_SERVICE, "username", safeAcc],
     { input: rawUtf8, encoding: "utf8", timeout: 10_000 },
   );
 }
 
-export function deleteAgyKeyringRaw(platform: NodeJS.Platform = process.platform): void {
+export function deleteAgyKeyringRaw(
+  platform: NodeJS.Platform = process.platform,
+  account: AgyKeyringAccount = AGY_KEYRING_ACCOUNT,
+): void {
   clearAgyKeyringEmailCache();
+  const safeAcc = safeKeyringAccount(account);
+  const target = winTargetFor(safeAcc);
   const mock = isMockKeyringMode();
   if (mock) {
-    deleteMockKeyring(mock);
+    if (safeAcc === AGY_KEYRING_ACCOUNT) deleteMockKeyring(mock);
     return;
   }
   if (platform === "win32") {
     runWinPowerShell(`
 ${WIN_CRED_CSHARP}
-[TpWinCred]::DeleteTarget('${AGY_WIN_TARGET}')
+[TpWinCred]::DeleteTarget('${target}')
 `);
     return;
   }
   if (platform === "darwin") {
     try {
-      execFileSync("security", ["delete-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", AGY_KEYRING_ACCOUNT], {
+      execFileSync("security", ["delete-generic-password", "-s", AGY_KEYRING_SERVICE, "-a", safeAcc], {
         encoding: "utf8",
         timeout: 10_000,
       });
@@ -463,7 +580,7 @@ ${WIN_CRED_CSHARP}
     return;
   }
   try {
-    execFileSync("secret-tool", ["clear", "service", AGY_KEYRING_SERVICE, "username", AGY_KEYRING_ACCOUNT], {
+    execFileSync("secret-tool", ["clear", "service", AGY_KEYRING_SERVICE, "username", safeAcc], {
       encoding: "utf8",
       timeout: 10_000,
     });
@@ -476,15 +593,21 @@ export function parseAgyKeyringPayload(raw: string | null): AgyKeyringPayload | 
     const obj = JSON.parse(raw) as Partial<AgyKeyringPayload>;
     if (!obj || typeof obj !== "object" || !obj.token || typeof obj.token !== "object") return null;
     if (typeof obj.token.access_token !== "string" && typeof obj.token.refresh_token !== "string") return null;
+    const isUnified = obj.unified === true;
     return {
       token: {
         access_token: typeof obj.token.access_token === "string" ? obj.token.access_token : "",
         token_type: typeof obj.token.token_type === "string" && obj.token.token_type ? obj.token.token_type : "Bearer",
         refresh_token: typeof obj.token.refresh_token === "string" ? obj.token.refresh_token : "",
         expiry: typeof obj.token.expiry === "string" ? obj.token.expiry : "",
-        expires_in: typeof obj.token.expires_in === "number" && Number.isFinite(obj.token.expires_in) ? obj.token.expires_in : 3599,
+        ...(typeof obj.token.expires_in === "number" && Number.isFinite(obj.token.expires_in)
+          ? { expires_in: obj.token.expires_in }
+          : isUnified
+            ? {}
+            : { expires_in: 3599 }),
       },
       auth_method: typeof obj.auth_method === "string" && obj.auth_method ? obj.auth_method : "consumer",
+      ...(isUnified ? { unified: true } : {}),
       id_token_email: typeof obj.id_token_email === "string" ? obj.id_token_email : "",
       writer_id: typeof obj.writer_id === "string" ? obj.writer_id : "",
     };
@@ -493,11 +616,32 @@ export function parseAgyKeyringPayload(raw: string | null): AgyKeyringPayload | 
   }
 }
 
+export function pickActiveKeyringPayload(
+  legacyRaw: string | null,
+  unifiedRaw: string | null,
+  hasUnifiedFlag: boolean,
+): { payload: AgyKeyringPayload | null; isUnified: boolean } {
+  const legacy = parseAgyKeyringPayload(legacyRaw);
+  const unified = parseAgyKeyringPayload(unifiedRaw);
+  if (hasUnifiedFlag) {
+    if (unified) return { payload: unified, isUnified: true };
+    return { payload: legacy, isUnified: false };
+  }
+  if (legacy) return { payload: legacy, isUnified: false };
+  if (unified) return { payload: unified, isUnified: true };
+  return { payload: null, isUnified: false };
+}
+
 /** 从系统凭据槽读取当前 Antigravity 登录邮箱（只返回邮箱，不返回 token）。出错返回空串。 */
-export function readAgyKeyringEmail(readKeyring: () => string | null = readAgyKeyringRaw): string {
+export function readAgyKeyringEmail(readKeyring?: () => string | null): string {
   try {
-    const parsed = parseAgyKeyringPayload(readKeyring());
-    return parsed?.id_token_email ? parsed.id_token_email.trim() : "";
+    if (readKeyring || isMockKeyringMode()) {
+      const parsed = parseAgyKeyringPayload((readKeyring ?? readAgyKeyringRaw)());
+      return parsed?.id_token_email ? parsed.id_token_email.trim() : "";
+    }
+    const slots = readAgyKeyringSlots();
+    const { payload } = pickActiveKeyringPayload(slots.legacy, slots.unified, fs.existsSync(agyUnifiedFlagFile()));
+    return payload?.id_token_email ? payload.id_token_email.trim() : "";
   } catch {
     return "";
   }
@@ -512,8 +656,10 @@ export async function readAgyKeyringEmailAsync(platform: NodeJS.Platform = proce
   }
   const epoch = keyringEmailCacheEpoch;
   try {
-    const parsed = parseAgyKeyringPayload(await readAgyKeyringRawAsync(platform));
-    const email = parsed?.id_token_email ? parsed.id_token_email.trim() : "";
+    const slots = await readAgyKeyringSlotsAsync(platform);
+    const hasUnifiedFlag = !isMockKeyringMode() && fs.existsSync(agyUnifiedFlagFile());
+    const { payload } = pickActiveKeyringPayload(slots.legacy, slots.unified, hasUnifiedFlag);
+    const email = payload?.id_token_email ? payload.id_token_email.trim() : "";
     if (!isMockKeyringMode() && epoch === keyringEmailCacheEpoch) cachedKeyringEmail = { at: Date.now(), email };
     return email;
   } catch {
@@ -530,6 +676,20 @@ export function buildAgyKeyringPayload(
     ? credential.expiresAt
     : now + 3599 * 1000;
   const expiresIn = Math.max(60, Math.round((expiresAt - now) / 1000));
+  if (credential.unified) {
+    return {
+      token: {
+        access_token: credential.token,
+        token_type: "Bearer",
+        refresh_token: credential.refreshToken || "",
+        expiry: new Date(expiresAt).toISOString(),
+      },
+      auth_method: "consumer",
+      unified: true,
+      id_token_email: account.email,
+      writer_id: randomBytes(32).toString("base64url"),
+    };
+  }
   return {
     token: {
       access_token: credential.token,
@@ -559,6 +719,21 @@ function defaultLocalAppDataDir(home: string): string {
 export function agyAppStorageFile(platform: NodeJS.Platform = process.platform, home = os.homedir(), appDataDir?: string): string {
   const base = appDataDir || defaultAppDataDir(platform, home);
   return path.join(base, "Antigravity", "app_storage.json");
+}
+
+/** Antigravity 2.42+ Unified Google Login 槽切换标记文件（存在时 slottedTokenStorage 优先读取 `gemini:antigravity-unified`）。 */
+export function agyUnifiedFlagFile(home = os.homedir(), geminiDir?: string): string {
+  const base = geminiDir || (process.env.TOKENPULSE_ANTIGRAVITY_DIR ? path.dirname(antigravityDir()) : path.join(home, ".gemini"));
+  return path.join(base, "antigravity-unified-session");
+}
+
+function setUnifiedFlagFile(flagPath: string, enabled: boolean): void {
+  if (enabled) {
+    fs.mkdirSync(path.dirname(flagPath), { recursive: true });
+    fs.writeFileSync(flagPath, "", { mode: 0o600 });
+  } else {
+    fs.rmSync(flagPath, { force: true });
+  }
 }
 
 export function findAntigravityDesktopExe(
@@ -809,12 +984,23 @@ export function launchAntigravityDesktopDefault(exePath: string, platform: NodeJ
 
 /* ---------------- 备份与 app_storage.json 更新 ---------------- */
 
-function backupAgySwitchState(rawKeyring: string | null, appStoragePath: string): { appStorageText: string | null } {
+function backupAgySwitchState(
+  rawLegacyKeyring: string | null,
+  rawUnifiedKeyring: string | null,
+  hasUnifiedFlag: boolean,
+  appStoragePath: string,
+): { appStorageText: string | null } {
   const root = path.join(dataDir(), "backups", "antigravity-switch");
   const dir = path.join(root, String(Date.now()));
   fs.mkdirSync(dir, { recursive: true });
-  if (rawKeyring !== null) {
-    fs.writeFileSync(path.join(dir, "keyring.json"), rawKeyring, { mode: 0o600 });
+  if (rawLegacyKeyring !== null) {
+    fs.writeFileSync(path.join(dir, "keyring.json"), rawLegacyKeyring, { mode: 0o600 });
+  }
+  if (rawUnifiedKeyring !== null) {
+    fs.writeFileSync(path.join(dir, "keyring-unified.json"), rawUnifiedKeyring, { mode: 0o600 });
+  }
+  if (hasUnifiedFlag) {
+    fs.writeFileSync(path.join(dir, "unified-session.flag"), "1", { mode: 0o600 });
   }
   let appStorageText: string | null = null;
   try {
@@ -853,7 +1039,7 @@ function updateAppStorageLogin(appStoragePath: string, email: string): void {
   writeAtomic(appStoragePath, JSON.stringify(parsed, null, 2));
 }
 
-function rescueOutgoingKeyringAccount(outgoing: AgyKeyringPayload | null, now: number): void {
+function rescueOutgoingKeyringAccount(outgoing: AgyKeyringPayload | null, now: number, fromUnified = false): void {
   if (!outgoing?.id_token_email || !outgoing.token.refresh_token) return;
   const email = outgoing.id_token_email.trim();
   const norm = normalizeAgyEmail(email);
@@ -870,6 +1056,7 @@ function rescueOutgoingKeyringAccount(outgoing: AgyKeyringPayload | null, now: n
     token: outgoing.token.access_token,
     refreshToken: outgoing.token.refresh_token,
     ...(Number.isFinite(expiryMs) ? { expiresAt: expiryMs } : {}),
+    ...(fromUnified || outgoing.unified ? { unified: true } : {}),
   };
   try {
     rememberAgyAccount({ email, label: email, credential }, true, now);
@@ -894,9 +1081,20 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
   const nowFn = deps.now ?? Date.now;
   const platform = deps.platform ?? process.platform;
   const home = deps.home ?? os.homedir();
-  const readKeyring = deps.readKeyring ?? (() => readAgyKeyringRawAsync(platform));
-  const writeKeyring = deps.writeKeyring ?? ((raw) => writeAgyKeyringRawAsync(raw, platform));
-  const deleteKeyring = deps.deleteKeyring ?? (() => deleteAgyKeyringRawAsync(platform));
+  const hasCustomLegacy = Boolean(deps.readKeyring || deps.writeKeyring || deps.deleteKeyring);
+  const readKeyring = deps.readKeyring ?? (() => readAgyKeyringRawAsync(platform, AGY_KEYRING_ACCOUNT));
+  const writeKeyring = deps.writeKeyring ?? ((raw) => writeAgyKeyringRawAsync(raw, platform, AGY_KEYRING_ACCOUNT));
+  const deleteKeyring = deps.deleteKeyring ?? (() => deleteAgyKeyringRawAsync(platform, AGY_KEYRING_ACCOUNT));
+  const readUnifiedKeyring = deps.readUnifiedKeyring ?? (hasCustomLegacy ? () => null : () => readAgyKeyringRawAsync(platform, AGY_UNIFIED_KEYRING_ACCOUNT));
+  const writeUnifiedKeyring = deps.writeUnifiedKeyring ?? (hasCustomLegacy ? () => undefined : (raw) => writeAgyKeyringRawAsync(raw, platform, AGY_UNIFIED_KEYRING_ACCOUNT));
+  const deleteUnifiedKeyring = deps.deleteUnifiedKeyring ?? (hasCustomLegacy ? () => undefined : () => deleteAgyKeyringRawAsync(platform, AGY_UNIFIED_KEYRING_ACCOUNT));
+  const readBothKeyrings = async (): Promise<{ legacy: string | null; unified: string | null }> => {
+    if (!hasCustomLegacy && !deps.readUnifiedKeyring) {
+      return readAgyKeyringSlotsAsync(platform);
+    }
+    const [legacy, unified] = await Promise.all([Promise.resolve(readKeyring()), Promise.resolve(readUnifiedKeyring())]);
+    return { legacy, unified };
+  };
   const listProcs = deps.listProcesses ?? (() => listRunningAntigravityProcessesAsync(platform));
   const sleep = deps.sleep ?? sleepMs;
   const stopProcs = deps.stopProcesses ?? ((procs) => stopAntigravityProcessesDefault(procs, platform, listProcs, sleep));
@@ -942,17 +1140,27 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
     writeAgyAccountStore(store);
   }
   const freshCredential = target.credential!;
+  const wantUnified = Boolean(freshCredential.unified);
   const targetEmailNorm = normalizeAgyEmail(target.email);
 
-  // 2. 检测当前状态（系统凭据槽 + 运行中进程）
-  const beforeKeyringRaw = await readKeyring();
-  const beforeKeyring = parseAgyKeyringPayload(beforeKeyringRaw);
+  // 2. 检测当前状态（双系统凭据槽 + unified 标记 + 运行中进程）
+  const unifiedFlagPath = agyUnifiedFlagFile(home, deps.geminiDir);
+  const beforeUnifiedFlag = fs.existsSync(unifiedFlagPath);
+  const { legacy: beforeLegacyRaw, unified: beforeUnifiedRaw } = await readBothKeyrings();
+  const beforeLegacy = parseAgyKeyringPayload(beforeLegacyRaw);
+  const beforeUnified = parseAgyKeyringPayload(beforeUnifiedRaw);
+  const activeBefore = pickActiveKeyringPayload(beforeLegacyRaw, beforeUnifiedRaw, beforeUnifiedFlag);
   const procsBefore = await listProcs();
   const wasDesktopRunning = procsBefore.some((p) => p.isDesktop);
   const desktopExe = findExe(procsBefore);
-  const liveEmail = normalizeAgyEmail((await fetchLocalEmail().catch(() => "")) || beforeKeyring?.id_token_email || "");
+  const liveEmail = normalizeAgyEmail((await fetchLocalEmail().catch(() => "")) || activeBefore.payload?.id_token_email || "");
 
-  if (liveEmail && liveEmail === targetEmailNorm && normalizeAgyEmail(beforeKeyring?.id_token_email || "") === targetEmailNorm) {
+  // 只有目标槽完全对齐且不存在对侧残留槽/错位标记时才早退（防止旧槽已是目标号、新槽仍留着旧号时误判已切换）
+  const slotsAligned = wantUnified
+    ? Boolean(beforeUnifiedFlag && normalizeAgyEmail(beforeUnified?.id_token_email || "") === targetEmailNorm && !beforeLegacy)
+    : Boolean(!beforeUnifiedFlag && !beforeUnified && normalizeAgyEmail(beforeLegacy?.id_token_email || "") === targetEmailNorm);
+
+  if (liveEmail && liveEmail === targetEmailNorm && slotsAligned) {
     const name = target.alias || target.email || target.label;
     return {
       ok: true,
@@ -965,44 +1173,77 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
     };
   }
 
-  // 3. 记录旧账号登录边界并尝试收存被换下账号的 OAuth 凭据（方便以后一键切回）
+  // 3. 记录旧账号登录边界并尝试收存被换下账号当前活跃槽的 OAuth 凭据（方便以后一键切回）
   const beforeStoreJson = JSON.stringify(readAgyAccountStore());
   if (liveEmail) recordAgyLocalLogin(liveEmail, nowFn());
-  rescueOutgoingKeyringAccount(beforeKeyring, nowFn());
+  rescueOutgoingKeyringAccount(activeBefore.payload, nowFn(), activeBefore.isUnified);
 
   // 4. 如 Antigravity 正在运行，先关闭并等待锁释放（必须在写 app_storage.json 与凭据前完成）
   const appStoragePath = agyAppStorageFile(platform, home, deps.appDataDir);
   if (procsBefore.length > 0) {
     log.info("antigravity", `切换账号前正在关闭运行中的 Antigravity（${procsBefore.length} 个进程）`);
     await stopProcs(procsBefore);
+    clearAntigravityHubCache();
     // 稍等 300ms 让 Windows 回收文件锁与命名管道
     await sleep(300);
   }
 
-  // 5. 备份原有系统凭据与 app_storage.json
-  const backup = backupAgySwitchState(beforeKeyringRaw, appStoragePath);
+  // 5. 备份原有双系统凭据槽、unified 标记与 app_storage.json
+  const backup = backupAgySwitchState(beforeLegacyRaw, beforeUnifiedRaw, beforeUnifiedFlag, appStoragePath);
   const nextPayload = buildAgyKeyringPayload(target, freshCredential, nowFn());
   const nextRaw = JSON.stringify(nextPayload);
 
   try {
-    await writeKeyring(nextRaw);
-    const verified = parseAgyKeyringPayload(await readKeyring());
-    if (
-      !verified ||
-      normalizeAgyEmail(verified.id_token_email) !== targetEmailNorm ||
-      verified.token.refresh_token !== nextPayload.token.refresh_token ||
-      verified.token.access_token !== nextPayload.token.access_token
-    ) {
-      throw new Error("写入系统凭据后读回核对不一致");
+    if (wantUnified) {
+      await writeUnifiedKeyring(nextRaw);
+      setUnifiedFlagFile(unifiedFlagPath, true);
+      await deleteKeyring();
+      const after = await readBothKeyrings();
+      const verified = parseAgyKeyringPayload(after.unified);
+      if (
+        !verified ||
+        verified.unified !== true ||
+        normalizeAgyEmail(verified.id_token_email) !== targetEmailNorm ||
+        verified.token.refresh_token !== nextPayload.token.refresh_token ||
+        verified.token.access_token !== nextPayload.token.access_token ||
+        after.legacy !== null ||
+        !fs.existsSync(unifiedFlagPath)
+      ) {
+        throw new Error("写入系统凭据后读回核对不一致");
+      }
+    } else {
+      await writeKeyring(nextRaw);
+      await deleteUnifiedKeyring();
+      setUnifiedFlagFile(unifiedFlagPath, false);
+      const after = await readBothKeyrings();
+      const verified = parseAgyKeyringPayload(after.legacy);
+      if (
+        !verified ||
+        normalizeAgyEmail(verified.id_token_email) !== targetEmailNorm ||
+        verified.token.refresh_token !== nextPayload.token.refresh_token ||
+        verified.token.access_token !== nextPayload.token.access_token ||
+        after.unified !== null ||
+        fs.existsSync(unifiedFlagPath)
+      ) {
+        throw new Error("写入系统凭据后读回核对不一致");
+      }
     }
     updateAppStorageLogin(appStoragePath, target.email);
     recordAgyLocalLogin(target.email, nowFn());
     clearAgyKeyringEmailCache();
+    clearAntigravityHubCache();
   } catch (error) {
-    // 完整回滚：恢复系统凭据、app_storage.json、账号库，并在原本运行中时拉回 Antigravity
+    // 完整回滚：恢复双凭据槽、unified 标记、app_storage.json、账号库，并在原本运行中时拉回 Antigravity
     try {
-      if (beforeKeyringRaw === null) await deleteKeyring();
-      else await writeKeyring(beforeKeyringRaw);
+      if (beforeLegacyRaw === null) await deleteKeyring();
+      else await writeKeyring(beforeLegacyRaw);
+    } catch { /* 尽量恢复 */ }
+    try {
+      if (beforeUnifiedRaw === null) await deleteUnifiedKeyring();
+      else await writeUnifiedKeyring(beforeUnifiedRaw);
+    } catch { /* 尽量恢复 */ }
+    try {
+      setUnifiedFlagFile(unifiedFlagPath, beforeUnifiedFlag);
     } catch { /* 尽量恢复 */ }
     try {
       if (backup.appStorageText !== null) writeAtomic(appStoragePath, backup.appStorageText);
@@ -1010,6 +1251,8 @@ async function doSwitchAntigravity(id: string, deps: AgySwitchDeps): Promise<Agy
     try {
       writeAgyAccountStore(JSON.parse(beforeStoreJson));
     } catch { /* 尽量恢复 */ }
+    clearAgyKeyringEmailCache();
+    clearAntigravityHubCache();
     if (wasDesktopRunning && desktopExe) {
       try { launchDesktop(desktopExe); } catch { /* 尽量拉起 */ }
     }
