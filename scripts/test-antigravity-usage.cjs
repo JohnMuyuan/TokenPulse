@@ -530,6 +530,53 @@ function addSteps(file, steps) {
     );
     pass('antigravity usage: single-letter Gemini routing suffixes preserve effort and returned raw model, and same-family variants inherit label effort');
 
+    // antigravityHub 进程名核验：屏蔽 Windows/Unix 僵尸 hub_*.json 因 PID 复用撞上无关进程（如 svchost/msedge/Antigravity.exe）的假阳性
+    assert.deepEqual(
+      [...a.parseWindowsQprocessPids([
+        'USERNAME              SESSIONNAME         ID    PID  IMAGE',
+        '>user                  console              1  30836  language_ser...',
+        '>user                  console              1  25192  antigravity....',
+        '>user                  console              1  14496  msedge.exe',
+        '>user                  console              1  41000  agy.exe',
+        ' (unknown)             services             0   2604  svchost.exe',
+      ].join('\n'))].sort((x, y) => x - y),
+      [30836, 41000],
+      'qprocess 解析只认 language_server / agy，排除 Antigravity.exe 与无关进程',
+    );
+    assert.deepEqual(
+      [...a.parseWindowsTasklistPids([
+        '"language_server.exe","30836","Console","1","567,000 K"',
+        '"Antigravity.exe","25192","Console","1","75,424 K"',
+        '"svchost.exe","2604","Services","0","20,000 K"',
+        '"agy.exe","41000","Console","1","45,000 K"',
+      ].join('\n'))].sort((x, y) => x - y),
+      [30836, 41000],
+      'tasklist CSV 解析只认 language_server* / agy.exe',
+    );
+    assert.deepEqual(
+      [...a.parseUnixPsHubPids([
+        '  101 /Applications/Antigravity.app/Contents/MacOS/Antigravity',
+        '  202 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm64',
+        '  303 agy',
+        '  404 Chrome',
+      ].join('\n'))].sort((x, y) => x - y),
+      [202, 303],
+      'Unix ps 解析只认 language_server* / agy',
+    );
+    const pidReuseDir = path.join(root, 'agy-pid-reuse');
+    fs.mkdirSync(path.join(pidReuseDir, 'daemon'), { recursive: true });
+    // 用当前父进程 PID 构造一个「OS 存活但并非 language_server」的僵尸 hub 文件
+    const foreignAlivePid = process.ppid && process.ppid !== process.pid ? process.ppid : process.pid;
+    if (foreignAlivePid !== process.pid) {
+      fs.writeFileSync(
+        path.join(pidReuseDir, 'daemon', 'hub_5070.json'),
+        JSON.stringify({ pid: foreignAlivePid, httpPort: 5070, csrfToken: 'stale-reused-pid' }),
+      );
+      assert.equal(a.antigravityHub([pidReuseDir], new Set()), null, 'PID 被无关进程复用时不误判 Antigravity 正在运行');
+      assert.equal(a.antigravityHub([pidReuseDir], new Set([foreignAlivePid]))?.httpPort, 5070, 'PID 确属 language_server 时正常识别');
+    }
+    pass('antigravity hub: stale hub_*.json files whose PIDs were reused by unrelated processes are ignored');
+
     console.log(`${checks}/${checks} antigravity checks passed`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

@@ -57,25 +57,29 @@ export type AgyOAuthClient = {
 };
 
 /**
- * Antigravity 客户端二进制内同时包含 3 套 Google OAuth 客户端配置：
- * - Google Cloud 企业账号客户端（未注册 `auth/aicode`，用于个人授权会报 `403 restricted_client`）
+ * Antigravity 客户端二进制内同时包含多套 Google OAuth 客户端配置：
+ * - Google Cloud 企业账号 / Antigravity 2.42+ Unified Google Login（`flexible-api`）客户端
  * - Google Antigravity 个人账号客户端（注册有 `https://www.googleapis.com/auth/aicode`）
- * - Google Drive 集成客户端
- * 以下仅保留单向 SHA-256 前 8 位摘要以区分三套客户端，仓库内不含任何明文 client_id / client_secret。
+ * - Google Drive 等集成客户端
+ * 以下仅保留单向 SHA-256 前 8 位摘要以区分客户端，仓库内不含任何明文 client_id / client_secret。
  */
 const PERSONAL_CLIENT_ID_SHA8 = "bf00c418";
 const PERSONAL_CLIENT_SECRET_SHA8 = "1d2f0410";
-const NON_PERSONAL_CLIENT_ID_SHA8 = new Set(["69dee430", "1705e6c6"]);
-const NON_PERSONAL_CLIENT_SECRET_SHA8 = new Set(["a2ddedc8", "9a015b93"]);
+const UNIFIED_CLIENT_ID_SHA8 = "69dee430";
+const UNIFIED_CLIENT_SECRET_SHA8 = "a2ddedc8";
+const NON_PERSONAL_CLIENT_ID_SHA8 = new Set([UNIFIED_CLIENT_ID_SHA8, "1705e6c6"]);
+const NON_PERSONAL_CLIENT_SECRET_SHA8 = new Set([UNIFIED_CLIENT_SECRET_SHA8, "9a015b93"]);
 
 function sha8(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 8);
 }
 
 let cachedOAuthClient: AgyOAuthClient | null = null;
+let cachedUnifiedOAuthClient: AgyOAuthClient | null = null;
 
 export function clearCachedAgyOAuthClient(): void {
   cachedOAuthClient = null;
+  cachedUnifiedOAuthClient = null;
 }
 
 function antigravityOAuthBinaryCandidates(): string[] {
@@ -135,13 +139,13 @@ function antigravityOAuthBinaryCandidates(): string[] {
   return [...new Set(out)];
 }
 
-function findAicodeClientIdInText(text: string, hostSuffix: string): string {
+function findClientIdNearKeywordInText(text: string, keyword: string, hostSuffix: string): string {
   const propIdRe = new RegExp(`clientId\\s*:\\s*["'](\\d{10,}-[A-Za-z0-9_]{20,}\\.${hostSuffix})["']`, "g");
   let searchFrom = 0;
   while (searchFrom < text.length) {
-    const idx = text.indexOf("auth/aicode", searchFrom);
+    const idx = text.indexOf(keyword, searchFrom);
     if (idx < 0) break;
-    searchFrom = idx + 11;
+    searchFrom = idx + keyword.length;
     const before = text.slice(Math.max(0, idx - 360), idx);
     const beforeMatches = [...before.matchAll(propIdRe)];
     const lastBefore = beforeMatches.at(-1);
@@ -164,7 +168,7 @@ function findAicodeClientIdInText(text: string, hostSuffix: string): string {
   return "";
 }
 
-export function extractPersonalClientIdFromFile(filePath: string): string {
+function extractClientIdNearKeywordsFromFile(filePath: string, keywords: string[]): string {
   const rawFs = getRawFs();
   let fd: number | null = null;
   try {
@@ -182,8 +186,10 @@ export function extractPersonalClientIdFromFile(filePath: string): string {
       const bytesRead = rawFs.readSync(fd, buf, 0, toRead, pos);
       if (bytesRead <= 0) break;
       const text = tail + buf.subarray(0, bytesRead).toString("latin1");
-      const found = findAicodeClientIdInText(text, hostSuffix);
-      if (found) return found;
+      for (const kw of keywords) {
+        const found = findClientIdNearKeywordInText(text, kw, hostSuffix);
+        if (found) return found;
+      }
       tail = text.slice(Math.max(0, text.length - OVERLAP));
       pos += bytesRead;
     }
@@ -199,7 +205,19 @@ export function extractPersonalClientIdFromFile(filePath: string): string {
   }
 }
 
-export function extractAgyOAuthClientFromFile(filePath: string, preferredClientId = ""): AgyOAuthClient | null {
+export function extractPersonalClientIdFromFile(filePath: string): string {
+  return extractClientIdNearKeywordsFromFile(filePath, ["auth/aicode"]);
+}
+
+export function extractUnifiedClientIdFromFile(filePath: string): string {
+  return extractClientIdNearKeywordsFromFile(filePath, ["LS_UNIFIED_SCOPES", "auth/flexible-api"]);
+}
+
+export function extractAgyOAuthClientFromFile(
+  filePath: string,
+  preferredClientId = "",
+  mode: "personal" | "unified" = "personal",
+): AgyOAuthClient | null {
   const rawFs = getRawFs();
   let fd: number | null = null;
   try {
@@ -247,7 +265,9 @@ export function extractAgyOAuthClientFromFile(filePath: string, preferredClientI
       const text = tail + buf.subarray(0, bytesRead).toString("latin1");
 
       if (!inlinePreferredId) {
-        inlinePreferredId = findAicodeClientIdInText(text, hostSuffix);
+        inlinePreferredId = mode === "unified"
+          ? (findClientIdNearKeywordInText(text, "LS_UNIFIED_SCOPES", hostSuffix) || findClientIdNearKeywordInText(text, "auth/flexible-api", hostSuffix))
+          : findClientIdNearKeywordInText(text, "auth/aicode", hostSuffix);
       }
 
       for (const m of text.matchAll(quotedSecretRe)) {
@@ -276,10 +296,11 @@ export function extractAgyOAuthClientFromFile(filePath: string, preferredClientI
         if (activePreferred && raw !== activePreferred && raw.endsWith(activePreferred)) {
           normalized = activePreferred;
         } else {
+          const wantSha = mode === "unified" ? UNIFIED_CLIENT_ID_SHA8 : PERSONAL_CLIENT_ID_SHA8;
           for (let trim = 1; trim <= 8 && raw.length - trim > 35; trim += 1) {
             const sub = raw.slice(trim);
             if (!/^\d{10,}-/.test(sub)) break;
-            if (sha8(sub) === PERSONAL_CLIENT_ID_SHA8) {
+            if (sha8(sub) === wantSha || sha8(sub) === PERSONAL_CLIENT_ID_SHA8) {
               normalized = sub;
               break;
             }
@@ -295,11 +316,15 @@ export function extractAgyOAuthClientFromFile(filePath: string, preferredClientI
     if (ids.length === 0 || secrets.length === 0) return null;
 
     const targetPreferred = preferredClientId || inlinePreferredId;
-    const clientId =
-      (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
-      ids.find((id) => sha8(id) === PERSONAL_CLIENT_ID_SHA8) ||
-      ids.find((id) => !NON_PERSONAL_CLIENT_ID_SHA8.has(sha8(id))) ||
-      ids[0];
+    const clientId = mode === "unified"
+      ? (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
+        ids.find((id) => sha8(id) === UNIFIED_CLIENT_ID_SHA8) ||
+        ids.find((id) => sha8(id) !== PERSONAL_CLIENT_ID_SHA8) ||
+        ids[0]
+      : (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
+        ids.find((id) => sha8(id) === PERSONAL_CLIENT_ID_SHA8) ||
+        ids.find((id) => !NON_PERSONAL_CLIENT_ID_SHA8.has(sha8(id))) ||
+        ids[0];
 
     const orderedSecrets: string[] = [];
     const pushSecret = (sec: string | undefined) => {
@@ -307,16 +332,28 @@ export function extractAgyOAuthClientFromFile(filePath: string, preferredClientI
     };
 
     pushSecret(directPairSecret.get(clientId));
-    pushSecret(secrets.find((sec) => sha8(sec) === PERSONAL_CLIENT_SECRET_SHA8));
-    const idIdx = ids.indexOf(clientId);
-    if (idIdx >= 0 && idIdx < secrets.length && !NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(secrets[idIdx]))) {
-      pushSecret(secrets[idIdx]);
-    }
-    for (const sec of secrets) {
-      if (!NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(sec))) pushSecret(sec);
-    }
-    for (const sec of secrets) {
-      pushSecret(sec);
+    if (mode === "unified") {
+      pushSecret(secrets.find((sec) => sha8(sec) === UNIFIED_CLIENT_SECRET_SHA8));
+      const idIdx = ids.indexOf(clientId);
+      if (idIdx >= 0 && idIdx < secrets.length && sha8(secrets[idIdx]) !== PERSONAL_CLIENT_SECRET_SHA8) {
+        pushSecret(secrets[idIdx]);
+      }
+      for (const sec of secrets) {
+        if (sha8(sec) !== PERSONAL_CLIENT_SECRET_SHA8) pushSecret(sec);
+      }
+      for (const sec of secrets) pushSecret(sec);
+    } else {
+      pushSecret(secrets.find((sec) => sha8(sec) === PERSONAL_CLIENT_SECRET_SHA8));
+      const idIdx = ids.indexOf(clientId);
+      if (idIdx >= 0 && idIdx < secrets.length && !NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(secrets[idIdx]))) {
+        pushSecret(secrets[idIdx]);
+      }
+      for (const sec of secrets) {
+        if (!NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(sec))) pushSecret(sec);
+      }
+      for (const sec of secrets) {
+        pushSecret(sec);
+      }
     }
 
     if (orderedSecrets.length === 0) return null;
@@ -336,12 +373,13 @@ export function extractAgyOAuthClientFromFile(filePath: string, preferredClientI
   }
 }
 
-export function resolveAntigravityOAuthClient(deps: AgyNetDeps = {}): AgyOAuthClient | null {
+function resolveAntigravityOAuthClientByMode(mode: "personal" | "unified", deps: AgyNetDeps = {}): AgyOAuthClient | null {
   if (deps.oauthClient?.clientId && deps.oauthClient.clientSecret) return deps.oauthClient;
-  const envId = str(process.env.TOKENPULSE_AGY_CLIENT_ID);
-  const envSecret = str(process.env.TOKENPULSE_AGY_CLIENT_SECRET);
+  const envId = str(mode === "unified" ? process.env.TOKENPULSE_AGY_UNIFIED_CLIENT_ID : process.env.TOKENPULSE_AGY_CLIENT_ID);
+  const envSecret = str(mode === "unified" ? process.env.TOKENPULSE_AGY_UNIFIED_CLIENT_SECRET : process.env.TOKENPULSE_AGY_CLIENT_SECRET);
   if (envId && envSecret) return { clientId: envId, clientSecret: envSecret };
-  if (cachedOAuthClient) return cachedOAuthClient;
+  if (mode === "unified" && cachedUnifiedOAuthClient) return cachedUnifiedOAuthClient;
+  if (mode === "personal" && cachedOAuthClient) return cachedOAuthClient;
 
   const candidates = antigravityOAuthBinaryCandidates();
   const asarCandidates: string[] = [];
@@ -358,18 +396,27 @@ export function resolveAntigravityOAuthClient(deps: AgyNetDeps = {}): AgyOAuthCl
 
   let preferredClientId = "";
   for (const asarPath of [...new Set(asarCandidates)]) {
-    preferredClientId = extractPersonalClientIdFromFile(asarPath);
+    preferredClientId = mode === "unified" ? extractUnifiedClientIdFromFile(asarPath) : extractPersonalClientIdFromFile(asarPath);
     if (preferredClientId) break;
   }
 
   for (const candidate of candidates) {
-    const found = extractAgyOAuthClientFromFile(candidate, preferredClientId);
+    const found = extractAgyOAuthClientFromFile(candidate, preferredClientId, mode);
     if (found) {
-      cachedOAuthClient = found;
+      if (mode === "unified") cachedUnifiedOAuthClient = found;
+      else cachedOAuthClient = found;
       return found;
     }
   }
   return null;
+}
+
+export function resolveAntigravityOAuthClient(deps: AgyNetDeps = {}): AgyOAuthClient | null {
+  return resolveAntigravityOAuthClientByMode("personal", deps);
+}
+
+export function resolveAntigravityUnifiedOAuthClient(deps: AgyNetDeps = {}): AgyOAuthClient | null {
+  return resolveAntigravityOAuthClientByMode("unified", deps);
 }
 
 export const AGY_OAUTH_SCOPES = [
@@ -394,6 +441,8 @@ export type AgyCredential = {
   refreshToken?: string;
   expiresAt?: number;
   projectId?: string;
+  /** 从 Antigravity 2.42+ Unified Google Login（`gemini:antigravity-unified`）收存的凭据，续期与回写需走 unified 通道。 */
+  unified?: boolean;
 };
 
 export type StoredAgyAccount = {
@@ -796,6 +845,9 @@ async function postTokenFormWithClient(
         if (cachedOAuthClient && cachedOAuthClient.clientId === oauthClient.clientId) {
           cachedOAuthClient = { clientId: oauthClient.clientId, clientSecret: secret };
         }
+        if (cachedUnifiedOAuthClient && cachedUnifiedOAuthClient.clientId === oauthClient.clientId) {
+          cachedUnifiedOAuthClient = { clientId: oauthClient.clientId, clientSecret: secret };
+        }
       }
       return last;
     }
@@ -809,7 +861,7 @@ export async function refreshAgyCredential(
   deps: AgyNetDeps = {},
 ): Promise<AgyRefreshResult> {
   if (!credential.refreshToken) return { ok: false, permanent: true, error: "没有 refresh token" };
-  const oauthClient = resolveAntigravityOAuthClient(deps);
+  const oauthClient = credential.unified ? resolveAntigravityUnifiedOAuthClient(deps) : resolveAntigravityOAuthClient(deps);
   if (!oauthClient) return { ok: false, permanent: false, error: "未找到本机 Antigravity 客户端配置" };
   const post = deps.postForm ?? ((url, body, headers) => curlPost(url, body, headers));
   try {

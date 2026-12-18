@@ -1424,10 +1424,17 @@ if (!app.requestSingleInstanceLock()) {
         typeof accountId === "string" ? accountId : undefined,
       ),
     );
-    ipcMain.handle("antigravity-accounts:list", async () => {
-      const localEmail = antigravityHub() ? undefined : await readAgyKeyringEmailAsync();
-      return listAgyAccountStatus(Date.now(), localEmail);
-    });
+    const listAgyAccountsWithFallback = async () => {
+      const runningHub = Boolean(antigravityHub());
+      const localEmail = runningHub ? undefined : await readAgyKeyringEmailAsync();
+      const status = await listAgyAccountStatus(Date.now(), localEmail);
+      if (runningHub && !status.accounts.some((a) => a.inLocal)) {
+        const keyringEmail = await readAgyKeyringEmailAsync();
+        if (keyringEmail) return listAgyAccountStatus(Date.now(), keyringEmail);
+      }
+      return status;
+    };
+    ipcMain.handle("antigravity-accounts:list", () => listAgyAccountsWithFallback());
     ipcMain.handle("antigravity-accounts:switch-local", async (_event, id: unknown) => {
       if (typeof id !== "string" || !id.startsWith("antigravity:") || id.length > 400) {
         throw new Error("Antigravity 账号参数无效");
@@ -1471,8 +1478,7 @@ if (!app.requestSingleInstanceLock()) {
       }
       reorderAgyAccounts(ids as string[]);
       antigravityQuota.publish();
-      const localEmail = antigravityHub() ? undefined : await readAgyKeyringEmailAsync();
-      return listAgyAccountStatus(Date.now(), localEmail);
+      return listAgyAccountsWithFallback();
     });
     ipcMain.handle("pi-accounts:list", () => listPiAccountStatus());
     ipcMain.handle("pi-accounts:sync", async () => {

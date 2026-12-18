@@ -731,7 +731,174 @@ function httpGet(url) {
     }
     pass('Antigravity one-click account switch: pre-refresh, outgoing rescue, stop/write/verify/relaunch, already-active no-op, and rollback');
 
-    console.log(`\n${checks}/10 antigravity multi-account checks passed`);
+    // 11. Antigravity 2.42+ Unified 凭据槽（gemini:antigravity-unified + ~/.gemini/antigravity-unified-session）
+    //     包含：旧槽已是目标号但新槽仍留着旧号的脑裂场景不早退、清理 unified 槽与标记、抢救 unified 账号并按 unified 通道回切、失败完整回滚双槽与标记、unified OAuth 客户端提取
+    {
+      const swGeminiDir = path.join(root, 'gemini-unified');
+      const unifiedFlag = sw.agyUnifiedFlagFile(root, swGeminiDir);
+      fs.mkdirSync(swGeminiDir, { recursive: true });
+      fs.writeFileSync(unifiedFlag, '');
+
+      const tUni = Date.UTC(2026, 11, 18, 8, 0, 0);
+      mod.writeAgyAccountStore({ version: 1, accounts: [] });
+      const uniAId = mod.rememberAgyAccount({ email: 'unified-a@example.com', label: 'unified-a@example.com' }, false, tUni);
+      const legBId = mod.rememberAgyAccount({
+        email: 'legacy-b@example.com',
+        label: 'legacy-b@example.com',
+        credential: { token: 'ya29.legacy-b', refreshToken: '1//refresh-legacy-b', expiresAt: tUni + 3600_000 },
+      }, true, tUni);
+
+      // 11a. 脑裂场景：旧槽 gemini:antigravity 已经是 B，但新槽 gemini:antigravity-unified + 标记文件仍是 A（复现 2.42.0 切换无效问题）
+      let slotLegacy = JSON.stringify({
+        token: { access_token: 'ya29.legacy-b', token_type: 'Bearer', refresh_token: '1//refresh-legacy-b', expiry: new Date(tUni + 3600_000).toISOString(), expires_in: 3599 },
+        auth_method: 'consumer',
+        id_token_email: 'legacy-b@example.com',
+        writer_id: 'legacyWriter1234567890123456789012345678901',
+      });
+      let slotUnified = JSON.stringify({
+        token: { access_token: 'ya29.unified-a', token_type: 'Bearer', refresh_token: '1//refresh-unified-a', expiry: new Date(tUni + 3600_000).toISOString() },
+        auth_method: 'consumer',
+        unified: true,
+        id_token_email: 'unified-a@example.com',
+        writer_id: 'unifiedWriter123456789012345678901234567890',
+      });
+      assert.equal(sw.pickActiveKeyringPayload(slotLegacy, slotUnified, true).payload.id_token_email, 'unified-a@example.com');
+      assert.equal(sw.pickActiveKeyringPayload(slotLegacy, slotUnified, true).isUnified, true);
+      assert.equal(sw.pickActiveKeyringPayload(slotLegacy, slotUnified, false).payload.id_token_email, 'legacy-b@example.com');
+      assert.equal(sw.pickActiveKeyringPayload(slotLegacy, slotUnified, false).isUnified, false);
+
+      const uniEvents = [];
+      const toLegRes = await sw.switchAntigravityAccount(legBId, {
+        now: () => tUni,
+        platform: 'win32',
+        geminiDir: swGeminiDir,
+        appDataDir: swAppData,
+        readKeyring: () => slotLegacy,
+        writeKeyring: (raw) => { uniEvents.push('writeLegacy'); slotLegacy = raw; },
+        deleteKeyring: () => { uniEvents.push('deleteLegacy'); slotLegacy = null; },
+        readUnifiedKeyring: () => slotUnified,
+        writeUnifiedKeyring: (raw) => { uniEvents.push('writeUnified'); slotUnified = raw; },
+        deleteUnifiedKeyring: () => { uniEvents.push('deleteUnified'); slotUnified = null; },
+        listProcesses: () => [],
+        fetchLocalEmail: async () => '',
+        renewAll: async () => 0,
+        listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+        sleep: async () => {},
+      });
+      assert.equal(toLegRes.ok, true);
+      assert.equal(Boolean(toLegRes.alreadyActive), false, '新槽仍为旧号时绝不能误判 alreadyActive 早退');
+      assert.deepEqual(uniEvents, ['writeLegacy', 'deleteUnified']);
+      assert.equal(slotUnified, null, '切到传统槽后必须清掉 gemini:antigravity-unified');
+      assert.equal(fs.existsSync(unifiedFlag), false, '切到传统槽后必须删除 antigravity-unified-session 标记');
+      assert.equal(sw.parseAgyKeyringPayload(slotLegacy)?.id_token_email, 'legacy-b@example.com');
+      const rescuedUni = mod.readAgyAccountStore().accounts.find((a) => a.id === uniAId);
+      assert.equal(rescuedUni?.credential?.refreshToken, '1//refresh-unified-a', '自动抢救 unified 槽被换下的账号');
+      assert.equal(rescuedUni?.credential?.unified, true, '抢救的 unified 账号必须保留 unified=true 标记');
+
+      // 11b. 切回被抢救的 unified 账号：走 unified 刷新、写 unified 槽并建标记、清旧槽；再次切换时才命中 alreadyActive
+      const backEvents = [];
+      let refreshedWasUnified = false;
+      const toUniRes = await sw.switchAntigravityAccount(uniAId, {
+        now: () => tUni + 4000_000,
+        platform: 'win32',
+        geminiDir: swGeminiDir,
+        appDataDir: swAppData,
+        readKeyring: () => slotLegacy,
+        writeKeyring: (raw) => { backEvents.push('writeLegacy'); slotLegacy = raw; },
+        deleteKeyring: () => { backEvents.push('deleteLegacy'); slotLegacy = null; },
+        readUnifiedKeyring: () => slotUnified,
+        writeUnifiedKeyring: (raw) => { backEvents.push('writeUnified'); slotUnified = raw; },
+        deleteUnifiedKeyring: () => { backEvents.push('deleteUnified'); slotUnified = null; },
+        listProcesses: () => [],
+        fetchLocalEmail: async () => '',
+        renewAll: async () => 0,
+        refreshOne: async (cred) => {
+          refreshedWasUnified = Boolean(cred.unified);
+          return { ok: true, credential: { ...cred, token: 'ya29.unified-a-fresh', expiresAt: tUni + 7600_000 } };
+        },
+        listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+        sleep: async () => {},
+      });
+      assert.equal(toUniRes.ok, true);
+      assert.equal(refreshedWasUnified, true, 'unified 账号续期透传 unified=true');
+      assert.deepEqual(backEvents, ['writeUnified', 'deleteLegacy']);
+      assert.equal(slotLegacy, null, '切回 unified 后清理旧槽避免脑裂');
+      assert.equal(fs.existsSync(unifiedFlag), true, '切回 unified 后重建 antigravity-unified-session 标记');
+      const parsedUni = JSON.parse(slotUnified);
+      assert.equal(parsedUni.unified, true);
+      assert.equal(parsedUni.id_token_email, 'unified-a@example.com');
+      assert.equal('expires_in' in parsedUni.token, false, 'unified 负载结构与 Antigravity 2.42 对齐');
+
+      const alreadyUni = await sw.switchAntigravityAccount(uniAId, {
+        now: () => tUni + 4001_000,
+        platform: 'win32',
+        geminiDir: swGeminiDir,
+        appDataDir: swAppData,
+        readKeyring: () => slotLegacy,
+        readUnifiedKeyring: () => slotUnified,
+        listProcesses: () => [],
+        fetchLocalEmail: async () => 'unified-a@example.com',
+        renewAll: async () => 0,
+        listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+        sleep: async () => {},
+      });
+      assert.equal(alreadyUni.alreadyActive, true, 'unified 槽与标记均对齐时正常早退');
+
+      // 11c. 清理 unified 槽失败时完整回滚双槽、标记文件与 app_storage.json
+      const uniBeforeFail = slotUnified;
+      let uniRollbackErr = false;
+      try {
+        await sw.switchAntigravityAccount(legBId, {
+          now: () => tUni + 4002_000,
+          platform: 'win32',
+          geminiDir: swGeminiDir,
+          appDataDir: swAppData,
+          readKeyring: () => slotLegacy,
+          writeKeyring: (raw) => { slotLegacy = raw; },
+          deleteKeyring: () => { slotLegacy = null; },
+          readUnifiedKeyring: () => slotUnified,
+          writeUnifiedKeyring: (raw) => { slotUnified = raw; },
+          // 模拟删除 unified 槽未生效，导致写后核验失败触发回滚
+          deleteUnifiedKeyring: () => {},
+          listProcesses: () => [],
+          fetchLocalEmail: async () => 'unified-a@example.com',
+          renewAll: async () => 0,
+          refreshOne: async (cred) => ({ ok: true, credential: { ...cred, token: 'ya29.legacy-b-fresh', expiresAt: tUni + 8000_000 } }),
+          listStatus: async (at, email) => mod.listAgyAccountStatus(at, email),
+          sleep: async () => {},
+        });
+      } catch (err) {
+        uniRollbackErr = /已恢复原样/.test(err.message);
+      }
+      assert.equal(uniRollbackErr, true, 'unified 槽未清干净时核验失败并回滚');
+      assert.equal(slotLegacy, null, '回滚后旧槽恢复为 null');
+      assert.equal(slotUnified, uniBeforeFail, '回滚后 unified 槽恢复原值');
+      assert.equal(fs.existsSync(unifiedFlag), true, '回滚后恢复 antigravity-unified-session 标记');
+
+      // 11d. 从 2.42+ app.asar 语法中区分提取 personal 与 unified OAuth 客户端
+      const mock242Asar = path.join(root, 'fake-242-app.asar');
+      const idPersonal = `111111111111-personalclient000000000000.${hostTail}`;
+      const secPersonal = `${secHead}personalSecret00000000000000`;
+      const idUnified = `222222222222-unifiedclient0000000000000.${hostTail}`;
+      const secUnified = `${secHead}unifiedSecret000000000000000`;
+      fs.writeFileSync(mock242Asar, `
+        const SIGN_IN_CLIENTS = [
+          { clientId: "${idPersonal}", clientSecret: "${secPersonal}", scopeSets: [[...LS_GOOGLE_SCOPES, "https://www.googleapis.com/auth/aicode"]] },
+          { clientId: "${idUnified}", clientSecret: "${secUnified}", scopeSets: [LS_GOOGLE_SCOPES, LS_UNIFIED_SCOPES] },
+        ];
+      `);
+      assert.equal(mod.extractPersonalClientIdFromFile(mock242Asar), idPersonal);
+      assert.equal(mod.extractUnifiedClientIdFromFile(mock242Asar), idUnified);
+      const extPersonal = mod.extractAgyOAuthClientFromFile(mock242Asar, idPersonal, 'personal');
+      const extUnified = mod.extractAgyOAuthClientFromFile(mock242Asar, idUnified, 'unified');
+      assert.equal(extPersonal?.clientId, idPersonal);
+      assert.equal(extPersonal?.clientSecret, secPersonal);
+      assert.equal(extUnified?.clientId, idUnified);
+      assert.equal(extUnified?.clientSecret, secUnified);
+    }
+    pass('Antigravity 2.42+ unified keyring slot: split-brain recovery, flag sync, unified rescue/refresh, dual-slot rollback, and unified client extraction');
+
+    console.log(`\n${checks}/11 antigravity multi-account checks passed`);
   } catch (err) {
     console.error(err);
     process.exitCode = 1;

@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -2056,9 +2057,124 @@ export type AgyStatus = {
 
 type Hub = { pid: number; httpPort: number; csrfToken: string; at: number };
 
-/** 还活着的 language server。hub 文件可能是上次没删掉的，按进程还在不在挑最新的一个。 */
-export function antigravityHub(dirs: string[] = antigravityDirs()): Hub | null {
+const AGY_HUB_WIN_QPROC_RE = /^(?:language_ser|agy(?:\.exe)?$)/i;
+const AGY_HUB_IMAGE_RE = /^(?:language_server|agy(?:\.exe)?$)/i;
+let liveHubPidCache: { at: number; pids: Set<number> | null } | null = null;
+
+/** 清理本机 Antigravity hub 进程快照缓存（切号停/启进程后调用）。 */
+export function clearAntigravityHubCache(): void {
+  liveHubPidCache = null;
+}
+
+/** 解析 Windows `qprocess *` 输出，提取 language_server / agy 的 PID（列名末两项为 PID 与截断后的 IMAGE）。 */
+export function parseWindowsQprocessPids(out: string): Set<number> {
+  const pids = new Set<number>();
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/\s(\d+)\s+([^\s]+)\s*$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (Number.isInteger(pid) && pid > 0 && AGY_HUB_WIN_QPROC_RE.test(m[2])) pids.add(pid);
+  }
+  return pids;
+}
+
+/** 解析 Windows `tasklist /FO CSV /NH` 输出，提取 language_server* / agy.exe 的 PID。 */
+export function parseWindowsTasklistPids(out: string): Set<number> {
+  const pids = new Set<number>();
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^"([^"]+)","(\d+)"/);
+    if (!m) continue;
+    const pid = Number(m[2]);
+    if (Number.isInteger(pid) && pid > 0 && AGY_HUB_IMAGE_RE.test(m[1])) pids.add(pid);
+  }
+  return pids;
+}
+
+/** 解析 macOS / Linux `ps -eo pid=,comm=` 输出，提取 language_server* / agy 的 PID。 */
+export function parseUnixPsHubPids(out: string): Set<number> {
+  const pids = new Set<number>();
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const base = path.posix.basename(m[2]);
+    if (Number.isInteger(pid) && pid > 0 && AGY_HUB_IMAGE_RE.test(base)) pids.add(pid);
+  }
+  return pids;
+}
+
+function queryLiveHubPids(now = Date.now(), platform: NodeJS.Platform = process.platform): Set<number> | null {
+  if (liveHubPidCache && now - liveHubPidCache.at < 5_000) return liveHubPidCache.pids;
+  let pids: Set<number> | null = null;
+  if (platform === "win32") {
+    try {
+      const out = execFileSync("qprocess.exe", ["*"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      if (out.split(/\r?\n/).filter((l) => l.trim()).length >= 2) {
+        pids = parseWindowsQprocessPids(out);
+      }
+    } catch { /* Windows 家庭版可能无 qprocess.exe，回退 tasklist */ }
+    if (pids === null) {
+      try {
+        const out = execFileSync("tasklist.exe", ["/FO", "CSV", "/NH"], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 4_000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        pids = parseWindowsTasklistPids(out);
+      } catch {
+        pids = null;
+      }
+    }
+  } else if (platform === "darwin" || platform === "linux") {
+    try {
+      const out = execFileSync("ps", ["-eo", "pid=,comm="], {
+        encoding: "utf8",
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      pids = parseUnixPsHubPids(out);
+    } catch {
+      pids = null;
+    }
+  }
+  liveHubPidCache = { at: now, pids };
+  return pids;
+}
+
+function isLiveAntigravityHubPid(
+  pid: number,
+  getKnownPids: () => Set<number> | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  let eperm = false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
+    eperm = true;
+  }
+  // 单元测试在当前 Node/Electron 进程里起本地假 hub：免去子进程查询
+  if (pid === process.pid) return true;
+  // 校验该 PID 确实属于 language_server* / agy，避免 Windows 复用旧 PID（svchost/msedge/Antigravity.exe 等）造成假阳性
+  const known = getKnownPids();
+  if (known !== null) return known.has(pid);
+  // 进程列表命令不可用时的安全降级：Windows 上 EPERM 几乎必为 SYSTEM 服务，不认作用户态 language_server
+  return platform === "win32" ? !eperm : true;
+}
+
+function collectLiveHubs(dirs: string[], livePidsOverride?: Set<number> | null): Hub[] {
   const hubs: Hub[] = [];
+  let cachedPids: Set<number> | null | undefined = livePidsOverride;
+  const getKnownPids = () => {
+    if (cachedPids === undefined) cachedPids = queryLiveHubPids();
+    return cachedPids;
+  };
   for (const root of dirs) {
     const dir = path.join(root, "daemon");
     let names: string[] = [];
@@ -2069,29 +2185,22 @@ export function antigravityHub(dirs: string[] = antigravityDirs()): Hub | null {
         const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
         const pid = Number(raw.pid), httpPort = Number(raw.httpPort), csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
         if (!pid || !httpPort || !csrfToken) continue;
-        try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EPERM") continue; }
+        if (!isLiveAntigravityHubPid(pid, getKnownPids)) continue;
         hubs.push({ pid, httpPort, csrfToken, at: fs.statSync(file).mtimeMs });
       } catch { /* 写到一半、格式不对：跳过 */ }
     }
   }
-  return hubs.sort((a, b) => b.at - a.at)[0] ?? null;
+  return hubs;
+}
+
+/** 还活着的 language server。hub 文件可能是上次没删掉的，按进程确实是 language_server/agy 还在跑挑最新的一个。 */
+export function antigravityHub(dirs: string[] = antigravityDirs(), livePidsOverride?: Set<number> | null): Hub | null {
+  return collectLiveHubs(dirs, livePidsOverride).sort((a, b) => b.at - a.at)[0] ?? null;
 }
 
 function countLiveHubsInDir(root: string): number {
-  const dir = path.join(root, "daemon");
-  let names: string[] = [];
-  try { names = fs.readdirSync(dir).filter((name) => /^hub_\d+\.json$/.test(name)); } catch { return 0; }
   const pids = new Set<number>();
-  for (const name of names) {
-    try {
-      const file = path.join(dir, name);
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-      const pid = Number(raw.pid), httpPort = Number(raw.httpPort), csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
-      if (!pid || !httpPort || !csrfToken) continue;
-      try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EPERM") continue; }
-      pids.add(pid);
-    } catch { /* 忽略 */ }
-  }
+  for (const hub of collectLiveHubs([root])) pids.add(hub.pid);
   return pids.size;
 }
 
