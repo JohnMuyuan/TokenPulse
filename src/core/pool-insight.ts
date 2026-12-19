@@ -15,7 +15,7 @@ import { estimateCost } from "./model-pricing";
 import { isFastTier, speedSeriesOf, type SpeedSeries } from "./pass-speed";
 import { accountQuota, planPool, poolWeekRate, weeklyRateOf } from "./pool-order";
 import { readQuotaHistory, sameReset, type QuotaSample } from "./quota-history";
-import { routeLogDir } from "./route-ledger";
+import { forEachJsonlLine, routeLogDir } from "./route-ledger";
 
 export type PoolMemberDef = { key: string; type: "account" | "provider"; id: string; name: string };
 export type PoolDef = { id: string; name: string; app: string; strategy: string; members: PoolMemberDef[] };
@@ -58,14 +58,12 @@ export function poolRows(pool: PoolDef, since: number, now = Date.now()): PoolRo
   const names = new Map(pool.members.map((member) => [member.key, member.name]));
   for (const name of files) {
     if (since && name < oldestName) continue;
-    let lines: string[];
-    try { lines = fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n"); } catch { continue; }
-    for (const line of lines) {
-      if (!line || !line.includes('"pool":true')) continue;
+    forEachJsonlLine(path.join(routeLogDir(), name), (line) => {
+      if (!line || !line.includes('"pool":true')) return;
       let row: Record<string, unknown>;
-      try { row = JSON.parse(line); } catch { continue; }
+      try { row = JSON.parse(line); } catch { return; }
       const at = Number(row.at);
-      if (!(at >= since) || at > now + 60_000 || !belongs(row, pool)) continue;
+      if (!(at >= since) || at > now + 60_000 || !belongs(row, pool)) return;
       const status = Number(row.status) || 0, ok = status > 0 && status < 400 && !row.error;
       const output = num(row.output), cacheRead = num(row.cacheRead);
       // Anthropic 的 input_tokens 不含缓存读取，OpenAI 的 prompt_tokens 含：统一成含缓存的口径（同 usage-scan.ts）
@@ -79,7 +77,7 @@ export function poolRows(pool: PoolDef, since: number, now = Date.now()): PoolRo
         input, output, cacheRead, tokens: ok ? input + output : 0, costUsd: ok ? estimateCost(model, { input, output, cacheRead, cacheWrite: 0 }) : 0,
         speed: ok ? num(row.tokensPerSec) : 0, first: ok ? num(row.firstTokenMs ?? row.firstByteMs) : 0, fast: isFastTier(row.tier), ms,
       });
-    }
+    });
   }
   return rows.sort((a, b) => a.at - b.at);
 }

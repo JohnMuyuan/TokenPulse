@@ -74,14 +74,26 @@ function sha8(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 8);
 }
 
+type RawOAuthScan = {
+  size: number;
+  mtimeMs: number;
+  ids: string[];
+  secrets: string[];
+  directPairSecret: Map<string, string>;
+  inlinePreferredPersonal: string;
+  inlinePreferredUnified: string;
+};
+
 let cachedOAuthClient: AgyOAuthClient | null = null;
 let cachedUnifiedOAuthClient: AgyOAuthClient | null = null;
 let cachedUnifiedSupport: boolean | null = null;
+const rawOAuthScanCache = new Map<string, RawOAuthScan>();
 
 export function clearCachedAgyOAuthClient(): void {
   cachedOAuthClient = null;
   cachedUnifiedOAuthClient = null;
   cachedUnifiedSupport = null;
+  rawOAuthScanCache.clear();
 }
 
 function antigravityOAuthBinaryCandidates(): string[] {
@@ -222,20 +234,22 @@ function fileContainsAsciiMarkers(filePath: string, markers: readonly string[]):
     fd = rawFs.openSync(filePath, "r");
     const stat = rawFs.fstatSync(fd);
     if (!stat.isFile() || stat.size <= 0 || stat.size > 400 * 1024 * 1024) return false;
+    const markerBufs = markers.map((m) => Buffer.from(m, "latin1"));
     const CHUNK = 4 * 1024 * 1024;
     const OVERLAP = 256;
     const buf = Buffer.allocUnsafe(Math.min(CHUNK, stat.size));
     let pos = 0;
-    let tail = "";
+    let tail: Buffer = Buffer.alloc(0);
     while (pos < stat.size) {
       const toRead = Math.min(buf.length, stat.size - pos);
       const bytesRead = rawFs.readSync(fd, buf, 0, toRead, pos);
       if (bytesRead <= 0) break;
-      const text = tail + buf.subarray(0, bytesRead).toString("latin1");
-      for (const marker of markers) {
-        if (text.includes(marker)) return true;
+      const readSlice = buf.subarray(0, bytesRead);
+      const seam = tail.length ? Buffer.concat([tail, readSlice.subarray(0, Math.min(bytesRead, OVERLAP))]) : null;
+      for (const marker of markerBufs) {
+        if (readSlice.includes(marker) || (seam !== null && seam.includes(marker))) return true;
       }
-      tail = text.slice(Math.max(0, text.length - OVERLAP));
+      tail = Buffer.from(readSlice.subarray(Math.max(0, bytesRead - OVERLAP)));
       pos += bytesRead;
     }
     return false;
@@ -250,22 +264,32 @@ function fileContainsAsciiMarkers(filePath: string, markers: readonly string[]):
   }
 }
 
-export function extractAgyOAuthClientFromFile(
-  filePath: string,
-  preferredClientId = "",
-  mode: "personal" | "unified" = "personal",
-): AgyOAuthClient | null {
+function scanOAuthCandidatesInFile(filePath: string): RawOAuthScan | null {
   const rawFs = getRawFs();
   let fd: number | null = null;
   try {
+    const cached = rawOAuthScanCache.get(filePath);
+    if (cached) {
+      const quickStat = rawFs.statSync(filePath);
+      if (quickStat.isFile() && quickStat.size === cached.size && quickStat.mtimeMs === cached.mtimeMs) {
+        return cached;
+      }
+    }
     fd = rawFs.openSync(filePath, "r");
     const stat = rawFs.fstatSync(fd);
     if (!stat.isFile() || stat.size <= 0 || stat.size > 400 * 1024 * 1024) return null;
+
     const CHUNK = 4 * 1024 * 1024;
     const OVERLAP = 16 * 1024;
     const buf = Buffer.allocUnsafe(Math.min(CHUNK, stat.size));
-    const hostSuffix = ["apps", "googleusercontent", "com"].join("\\.");
+    const hostPlain = ["apps", "googleusercontent", "com"].join(".");
+    const hostSuffix = hostPlain.replace(/\./g, "\\.");
     const secretPrefix = "GOC" + "SPX-";
+    const hostBuf = Buffer.from(hostPlain, "latin1");
+    const secretBuf = Buffer.from(secretPrefix, "latin1");
+    const aicodeBuf = Buffer.from("auth/aicode", "latin1");
+    const uniScopesBuf = Buffer.from("LS_UNIFIED_SCOPES", "latin1");
+    const flexBuf = Buffer.from("auth/flexible-api", "latin1");
     const quotedIdRe = new RegExp(`["'](\\d{10,}-[A-Za-z0-9_]{20,}\\.${hostSuffix})["']`, "g");
     const quotedSecretRe = new RegExp(`["'](${secretPrefix}[A-Za-z0-9_-]{20,48})["']`, "g");
     const rawIdRe = new RegExp(`(\\d{10,}-[A-Za-z0-9_]{20,}\\.${hostSuffix})`, "g");
@@ -290,115 +314,79 @@ export function extractAgyOAuthClientFromFile(
       }
     };
 
-    let inlinePreferredId = "";
+    let inlinePreferredPersonal = "";
+    let inlinePreferredUnified = "";
     const directPairSecret = new Map<string, string>();
+    const needles = [hostBuf, secretBuf, aicodeBuf, uniScopesBuf, flexBuf];
 
     let pos = 0;
-    let tail = "";
+    let tailBuf: Buffer = Buffer.alloc(0);
     while (pos < stat.size) {
       const toRead = Math.min(buf.length, stat.size - pos);
       const bytesRead = rawFs.readSync(fd, buf, 0, toRead, pos);
       if (bytesRead <= 0) break;
-      const text = tail + buf.subarray(0, bytesRead).toString("latin1");
-
-      if (!inlinePreferredId) {
-        inlinePreferredId = mode === "unified"
-          ? (findClientIdNearKeywordInText(text, "LS_UNIFIED_SCOPES", hostSuffix) || findClientIdNearKeywordInText(text, "auth/flexible-api", hostSuffix))
-          : findClientIdNearKeywordInText(text, "auth/aicode", hostSuffix);
-      }
-
-      for (const m of text.matchAll(quotedSecretRe)) {
-        const sec = m[1];
-        addSecret(sec);
-        if (m.index !== undefined) {
-          const win = text.slice(Math.max(0, m.index - 512), Math.min(text.length, m.index + 512));
-          quotedIdRe.lastIndex = 0;
-          const nearIds = [...win.matchAll(quotedIdRe)];
-          if (nearIds.length === 1) {
-            directPairSecret.set(nearIds[0][1], sec);
-          }
+      const readSlice = buf.subarray(0, bytesRead);
+      const seam = tailBuf.length ? Buffer.concat([tailBuf, readSlice.subarray(0, Math.min(bytesRead, OVERLAP))]) : null;
+      // 原生 Buffer.includes 快速预筛，避免对 250 MB 二进制的无关块做 latin1 解码与 4 轮全局正则
+      let interesting = false;
+      for (const n of needles) {
+        if (readSlice.includes(n) || (seam !== null && seam.includes(n))) {
+          interesting = true;
+          break;
         }
       }
-      for (const m of text.matchAll(rawSecretRe)) {
-        addSecret(m[1]);
-      }
-      for (const m of text.matchAll(quotedIdRe)) {
-        addId(m[1]);
-      }
-      const activePreferred = preferredClientId || inlinePreferredId;
-      for (const m of text.matchAll(rawIdRe)) {
-        const raw = m[1];
-        // 防御 Go 字符串表紧邻前一项末尾恰好为数字时把前缀数字拼进项目编号，同时保持文件内原始下标顺序
-        let normalized = raw;
-        if (activePreferred && raw !== activePreferred && raw.endsWith(activePreferred)) {
-          normalized = activePreferred;
-        } else {
-          const wantSha = mode === "unified" ? UNIFIED_CLIENT_ID_SHA8 : PERSONAL_CLIENT_ID_SHA8;
-          for (let trim = 1; trim <= 8 && raw.length - trim > 35; trim += 1) {
-            const sub = raw.slice(trim);
-            if (!/^\d{10,}-/.test(sub)) break;
-            if (sha8(sub) === wantSha || sha8(sub) === PERSONAL_CLIENT_ID_SHA8) {
-              normalized = sub;
-              break;
+      if (interesting) {
+        const text = (tailBuf.length ? tailBuf.toString("latin1") : "") + readSlice.toString("latin1");
+        if (!inlinePreferredPersonal && text.includes("auth/aicode")) {
+          inlinePreferredPersonal = findClientIdNearKeywordInText(text, "auth/aicode", hostSuffix);
+        }
+        if (!inlinePreferredUnified && (text.includes("LS_UNIFIED_SCOPES") || text.includes("auth/flexible-api"))) {
+          inlinePreferredUnified =
+            findClientIdNearKeywordInText(text, "LS_UNIFIED_SCOPES", hostSuffix) ||
+            findClientIdNearKeywordInText(text, "auth/flexible-api", hostSuffix);
+        }
+        if (text.includes(secretPrefix)) {
+          for (const m of text.matchAll(quotedSecretRe)) {
+            const sec = m[1];
+            addSecret(sec);
+            if (m.index !== undefined) {
+              const win = text.slice(Math.max(0, m.index - 512), Math.min(text.length, m.index + 512));
+              quotedIdRe.lastIndex = 0;
+              const nearIds = [...win.matchAll(quotedIdRe)];
+              if (nearIds.length === 1) {
+                directPairSecret.set(nearIds[0][1], sec);
+              }
             }
           }
+          for (const m of text.matchAll(rawSecretRe)) {
+            addSecret(m[1]);
+          }
         }
-        addId(normalized);
+        if (text.includes(hostPlain)) {
+          for (const m of text.matchAll(quotedIdRe)) {
+            addId(m[1]);
+          }
+          for (const m of text.matchAll(rawIdRe)) {
+            addId(m[1]);
+          }
+        }
       }
-
-      tail = text.slice(Math.max(0, text.length - OVERLAP));
+      tailBuf = Buffer.from(readSlice.subarray(Math.max(0, bytesRead - OVERLAP)));
       pos += bytesRead;
     }
 
-    if (ids.length === 0 || secrets.length === 0) return null;
-
-    const targetPreferred = preferredClientId || inlinePreferredId;
-    const clientId = mode === "unified"
-      ? (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
-        ids.find((id) => sha8(id) === UNIFIED_CLIENT_ID_SHA8) ||
-        ids.find((id) => sha8(id) !== PERSONAL_CLIENT_ID_SHA8) ||
-        ids[0]
-      : (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
-        ids.find((id) => sha8(id) === PERSONAL_CLIENT_ID_SHA8) ||
-        ids.find((id) => !NON_PERSONAL_CLIENT_ID_SHA8.has(sha8(id))) ||
-        ids[0];
-
-    const orderedSecrets: string[] = [];
-    const pushSecret = (sec: string | undefined) => {
-      if (sec && !orderedSecrets.includes(sec)) orderedSecrets.push(sec);
+    const scan: RawOAuthScan = {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ids,
+      secrets,
+      directPairSecret,
+      inlinePreferredPersonal,
+      inlinePreferredUnified,
     };
-
-    pushSecret(directPairSecret.get(clientId));
-    if (mode === "unified") {
-      pushSecret(secrets.find((sec) => sha8(sec) === UNIFIED_CLIENT_SECRET_SHA8));
-      const idIdx = ids.indexOf(clientId);
-      if (idIdx >= 0 && idIdx < secrets.length && sha8(secrets[idIdx]) !== PERSONAL_CLIENT_SECRET_SHA8) {
-        pushSecret(secrets[idIdx]);
-      }
-      for (const sec of secrets) {
-        if (sha8(sec) !== PERSONAL_CLIENT_SECRET_SHA8) pushSecret(sec);
-      }
-      for (const sec of secrets) pushSecret(sec);
-    } else {
-      pushSecret(secrets.find((sec) => sha8(sec) === PERSONAL_CLIENT_SECRET_SHA8));
-      const idIdx = ids.indexOf(clientId);
-      if (idIdx >= 0 && idIdx < secrets.length && !NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(secrets[idIdx]))) {
-        pushSecret(secrets[idIdx]);
-      }
-      for (const sec of secrets) {
-        if (!NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(sec))) pushSecret(sec);
-      }
-      for (const sec of secrets) {
-        pushSecret(sec);
-      }
-    }
-
-    if (orderedSecrets.length === 0) return null;
-    return {
-      clientId,
-      clientSecret: orderedSecrets[0],
-      ...(orderedSecrets.length > 1 ? { candidateSecrets: orderedSecrets } : {}),
-    };
+    if (rawOAuthScanCache.size >= 8) rawOAuthScanCache.clear();
+    rawOAuthScanCache.set(filePath, scan);
+    return scan;
   } catch {
     return null;
   } finally {
@@ -408,6 +396,93 @@ export function extractAgyOAuthClientFromFile(
       } catch { /* ignore */ }
     }
   }
+}
+
+export function extractAgyOAuthClientFromFile(
+  filePath: string,
+  preferredClientId = "",
+  mode: "personal" | "unified" = "personal",
+): AgyOAuthClient | null {
+  const scan = scanOAuthCandidatesInFile(filePath);
+  if (!scan || scan.ids.length === 0 || scan.secrets.length === 0) return null;
+
+  const { secrets, directPairSecret } = scan;
+  const inlinePreferredId = mode === "unified" ? scan.inlinePreferredUnified : scan.inlinePreferredPersonal;
+  const activePreferred = preferredClientId || inlinePreferredId;
+  const ids: string[] = [];
+  const seenIds = new Set<string>();
+  const addId = (id: string) => {
+    if (id && !seenIds.has(id)) {
+      seenIds.add(id);
+      ids.push(id);
+    }
+  };
+  for (const raw of scan.ids) {
+    // 防御 Go 字符串表紧邻前一项末尾恰好为数字时把前缀数字拼进项目编号，同时保持文件内原始下标顺序
+    let normalized = raw;
+    if (activePreferred && raw !== activePreferred && raw.endsWith(activePreferred)) {
+      normalized = activePreferred;
+    } else {
+      const wantSha = mode === "unified" ? UNIFIED_CLIENT_ID_SHA8 : PERSONAL_CLIENT_ID_SHA8;
+      for (let trim = 1; trim <= 8 && raw.length - trim > 35; trim += 1) {
+        const sub = raw.slice(trim);
+        if (!/^\d{10,}-/.test(sub)) break;
+        if (sha8(sub) === wantSha || sha8(sub) === PERSONAL_CLIENT_ID_SHA8) {
+          normalized = sub;
+          break;
+        }
+      }
+    }
+    addId(normalized);
+  }
+
+  const targetPreferred = preferredClientId || inlinePreferredId;
+  const clientId = mode === "unified"
+    ? (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
+      ids.find((id) => sha8(id) === UNIFIED_CLIENT_ID_SHA8) ||
+      ids.find((id) => sha8(id) !== PERSONAL_CLIENT_ID_SHA8) ||
+      ids[0]
+    : (targetPreferred && ids.includes(targetPreferred) ? targetPreferred : "") ||
+      ids.find((id) => sha8(id) === PERSONAL_CLIENT_ID_SHA8) ||
+      ids.find((id) => !NON_PERSONAL_CLIENT_ID_SHA8.has(sha8(id))) ||
+      ids[0];
+
+  const orderedSecrets: string[] = [];
+  const pushSecret = (sec: string | undefined) => {
+    if (sec && !orderedSecrets.includes(sec)) orderedSecrets.push(sec);
+  };
+
+  pushSecret(directPairSecret.get(clientId));
+  if (mode === "unified") {
+    pushSecret(secrets.find((sec) => sha8(sec) === UNIFIED_CLIENT_SECRET_SHA8));
+    const idIdx = ids.indexOf(clientId);
+    if (idIdx >= 0 && idIdx < secrets.length && sha8(secrets[idIdx]) !== PERSONAL_CLIENT_SECRET_SHA8) {
+      pushSecret(secrets[idIdx]);
+    }
+    for (const sec of secrets) {
+      if (sha8(sec) !== PERSONAL_CLIENT_SECRET_SHA8) pushSecret(sec);
+    }
+    for (const sec of secrets) pushSecret(sec);
+  } else {
+    pushSecret(secrets.find((sec) => sha8(sec) === PERSONAL_CLIENT_SECRET_SHA8));
+    const idIdx = ids.indexOf(clientId);
+    if (idIdx >= 0 && idIdx < secrets.length && !NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(secrets[idIdx]))) {
+      pushSecret(secrets[idIdx]);
+    }
+    for (const sec of secrets) {
+      if (!NON_PERSONAL_CLIENT_SECRET_SHA8.has(sha8(sec))) pushSecret(sec);
+    }
+    for (const sec of secrets) {
+      pushSecret(sec);
+    }
+  }
+
+  if (orderedSecrets.length === 0) return null;
+  return {
+    clientId,
+    clientSecret: orderedSecrets[0],
+    ...(orderedSecrets.length > 1 ? { candidateSecrets: orderedSecrets } : {}),
+  };
 }
 
 function resolveAntigravityOAuthClientByMode(mode: "personal" | "unified", deps: AgyNetDeps = {}): AgyOAuthClient | null {
@@ -431,13 +506,46 @@ function resolveAntigravityOAuthClientByMode(mode: "personal" | "unified", deps:
     }
   }
 
+  const envBinary = str(process.env.TOKENPULSE_AGY_OAUTH_BINARY);
+  const envCli = str(process.env.TOKENPULSE_AGY_CLI);
+  const normKey = (p: string) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const uniquePaths = (list: string[]) => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const p of list) {
+      if (!p) continue;
+      const k = normKey(p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(p);
+    }
+    return out;
+  };
+  const uniqueAsars = uniquePaths(asarCandidates);
   let preferredClientId = "";
-  for (const asarPath of [...new Set(asarCandidates)]) {
-    preferredClientId = mode === "unified" ? extractUnifiedClientIdFromFile(asarPath) : extractPersonalClientIdFromFile(asarPath);
-    if (preferredClientId) break;
+  for (const asarPath of uniqueAsars) {
+    const quick = extractAgyOAuthClientFromFile(asarPath, "", mode);
+    if (quick) {
+      if (mode === "unified") cachedUnifiedOAuthClient = quick;
+      else cachedOAuthClient = quick;
+      return quick;
+    }
+    if (!preferredClientId) {
+      const scan = rawOAuthScanCache.get(asarPath);
+      if (scan) {
+        preferredClientId = mode === "unified" ? scan.inlinePreferredUnified : scan.inlinePreferredPersonal;
+      }
+    }
   }
 
-  for (const candidate of candidates) {
+  // 已试过的 app.asar 不再重复打开；保留显式环境变量指定的候选在最前，其余按原始顺序扫描（language_server 优先于体积更大的 agy.exe）
+  const asarSet = new Set(uniqueAsars.map(normKey));
+  const orderedCandidates = uniquePaths([
+    envBinary,
+    envCli,
+    ...candidates,
+  ]).filter((p) => !asarSet.has(normKey(p)));
+  for (const candidate of orderedCandidates) {
     const found = extractAgyOAuthClientFromFile(candidate, preferredClientId, mode);
     if (found) {
       if (mode === "unified") cachedUnifiedOAuthClient = found;

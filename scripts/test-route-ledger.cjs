@@ -95,6 +95,52 @@ try {
   ledger.appendRouteLog({ at: base + 1000, app: "codex", provider: "relay", status: 200, ms: 5, responseId: "resp_fresh_1", returnedModel: "gpt-fresh" });
   assert.equal(ledger.routeReturned("resp_fresh_1", base + 1000)?.returned, "gpt-fresh");
   console.log("PASS ledger lookups: files are checked at most once a second, and own writes are visible at once");
+
+  /* ---------------- 流式分块读写（>256 KB、多字节 UTF-8 跨块、倒序分页与缓存计数） ---------------- */
+  const bigMonth = "2026-08.jsonl";
+  const bigFile = path.join(ledger.routeLogDir(), bigMonth);
+  const bigRows = Array.from({ length: 1200 }, (_, i) => ({
+    at: new Date(2026, 7, 1, 0, 0, 0, i).getTime(),
+    app: "codex",
+    provider: `渠道-${i}-` + "测".repeat(90),
+    status: 200,
+    ms: 10,
+  }));
+  fs.writeFileSync(bigFile, bigRows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  assert.ok(fs.statSync(bigFile).size > 350 * 1024, "测试文件必须跨过 256 KB 分块边界");
+
+  // 倒序流式分页完整覆盖 1200 行且 UTF-8 中文零乱码
+  const collected = [];
+  let cursor;
+  for (let guard = 0; guard < 10; guard++) {
+    const page = ledger.readRouteLog({ limit: 300, before: bigRows.at(-1).at + 1, cursor });
+    collected.push(...page.rows.filter((r) => r.at >= bigRows[0].at && r.at <= bigRows.at(-1).at));
+    if (!page.more || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+  assert.equal(collected.length, bigRows.length);
+  assert.equal(collected[0].provider, bigRows.at(-1).provider);
+  assert.equal(collected.at(-1).provider, bigRows[0].provider);
+  assert.equal(new Set(collected.map((r) => r.id)).size, bigRows.length);
+
+  // 兼容旧版行号游标
+  const legacyPage = ledger.readRouteLog({ limit: 2, cursor: `${bigMonth}:5` });
+  assert.equal(legacyPage.rows.length, 2);
+  assert.equal(legacyPage.rows[0].provider, bigRows[4].provider);
+  assert.equal(legacyPage.rows[1].provider, bigRows[3].provider);
+
+  // countRouteLog() 对未改动文件命中缓存，不重复 openSync；文件改动后自动重算
+  const total1 = ledger.countRouteLog();
+  const realOpen = fs.openSync;
+  let openCount = 0;
+  fs.openSync = (...args) => { openCount++; return realOpen(...args); };
+  let total2 = 0;
+  try { total2 = ledger.countRouteLog(); } finally { fs.openSync = realOpen; }
+  assert.equal(total2, total1);
+  assert.equal(openCount, 0, "未改动的月度日志应命中计数缓存，不重复打开文件");
+  fs.appendFileSync(bigFile, JSON.stringify({ at: bigRows.at(-1).at + 1, app: "codex", provider: "new", status: 200, ms: 1 }) + "\n");
+  assert.equal(ledger.countRouteLog(), total1 + 1, "文件追加后计数缓存自动失效重算");
+  console.log("PASS route log streaming: >256KB UTF-8 chunks, byte-offset reverse pagination, legacy cursor compat, and cached countRouteLog");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
