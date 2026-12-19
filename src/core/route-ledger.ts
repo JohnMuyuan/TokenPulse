@@ -12,6 +12,7 @@
  */
 import fs from "fs";
 import path from "path";
+import { StringDecoder } from "string_decoder";
 import crypto from "crypto";
 import { dataFile } from "./paths";
 import type { OfficialAccountKind } from "./credentials";
@@ -180,44 +181,190 @@ export function appendRouteLog(entry: object & { at: number }) {
   } catch { /* 记不下来就算了 */ }
 }
 
-/** 转发记录一共有多少条（0.3.39，翻页时显示「第几页 / 共几页」用）。只数行，不解析。 */
+const JSONL_CHUNK_BYTES = 256 * 1024;
+const routeLogCountCache = new Map<string, { size: number; mtimeMs: number; count: number }>();
+
+/** 按 256 KB 分块顺序读取 JSONL 文件，避免把几十 MB 的月度日志整份读入内存；回调返回 false 可提前停止。 */
+export function forEachJsonlLine(filePath: string, onLine: (line: string) => boolean | void): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let rest = "";
+    let pos = 0;
+    for (;;) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      const chunk = rest + decoder.write(buf.subarray(0, bytesRead));
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf("\n", start);
+        if (nl < 0) break;
+        const line = nl > start && chunk.charCodeAt(nl - 1) === 13 ? chunk.slice(start, nl - 1) : chunk.slice(start, nl);
+        if (onLine(line) === false) return true;
+        start = nl + 1;
+      }
+      rest = chunk.slice(start);
+    }
+    const tail = rest + decoder.end();
+    if (tail) {
+      const line = tail.endsWith("\r") ? tail.slice(0, -1) : tail;
+      onLine(line);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** 按 256 KB 分块从文件末尾（或指定字节上限）倒序读取 JSONL；每行返回精确的起始字节偏移用于 O(page) 分页。 */
+export function forEachJsonlLineReverse(
+  filePath: string,
+  onLine: (line: string, startByte: number) => boolean | void,
+  endOffset = Infinity,
+): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const fileSize = fs.fstatSync(fd).size;
+    let pos = Math.max(0, Math.min(fileSize, Number.isFinite(endOffset) ? Math.floor(endOffset) : fileSize));
+    const buf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+    let carry: Buffer = Buffer.alloc(0);
+    const decodeSlice = (slice: Buffer) => {
+      const len = slice.length > 0 && slice[slice.length - 1] === 0x0d ? slice.length - 1 : slice.length;
+      return slice.subarray(0, len).toString("utf8");
+    };
+    while (pos > 0) {
+      const toRead = Math.min(buf.length, pos);
+      pos -= toRead;
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      const combined = carry.length ? Buffer.concat([slice, carry]) : slice;
+      let end = combined.length;
+      for (;;) {
+        const nl = combined.lastIndexOf(0x0a, end - 1);
+        if (nl < 0) {
+          if (pos === 0) {
+            if (end > 0) onLine(decodeSlice(combined.subarray(0, end)), 0);
+            carry = Buffer.alloc(0);
+          } else {
+            carry = Buffer.from(combined.subarray(0, end));
+          }
+          break;
+        }
+        const lineStart = nl + 1;
+        if (end > lineStart) {
+          if (onLine(decodeSlice(combined.subarray(lineStart, end)), pos + lineStart) === false) return true;
+        }
+        end = nl;
+        if (end === 0) {
+          carry = Buffer.alloc(0);
+          break;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** 转发记录一共有多少条（0.3.39，翻页时显示「第几页 / 共几页」用）。按文件 size/mtimeMs 缓存并流式计数，避免整份读入内存。 */
 export function countRouteLog(): number {
   let files: string[], total = 0;
   try { files = fs.readdirSync(routeLogDir()).filter((name) => /^\d{4}-\d{2}\.jsonl$/.test(name)); } catch { return 0; }
+  const seen = new Set<string>();
   for (const name of files) {
-    try { total += fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n").filter((line) => line.includes('"at":')).length; } catch { /* 读不了的月份不算 */ }
+    const file = path.join(routeLogDir(), name);
+    seen.add(file);
+    let stat: fs.Stats;
+    try { stat = fs.statSync(file); } catch { continue; }
+    const hit = routeLogCountCache.get(file);
+    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) {
+      total += hit.count;
+      continue;
+    }
+    let count = 0;
+    if (!forEachJsonlLine(file, (line) => { if (line.includes('"at":')) count += 1; })) continue;
+    routeLogCountCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, count });
+    total += count;
+  }
+  const dirPrefix = path.resolve(routeLogDir()) + path.sep;
+  for (const key of routeLogCountCache.keys()) {
+    if (key.startsWith(dirPrefix) && !seen.has(key)) routeLogCountCache.delete(key);
   }
   return total;
 }
 
 /**
- * 初次读取可按 before 限定时间；后续以月份文件 + 行位置作为游标，同毫秒的记录也能完整翻页。
- * 按月份文件从新到旧读，读够就停。
+ * 初次读取可按 before 限定时间；后续以月份文件 + 字节偏移作为游标，按 256 KB 从后往前流式读取，
+ * 读满一页立即停（兼容旧版行号游标）。同毫秒记录也能完整翻页，追加新行不改变已有行的字节偏移身份。
  */
 export function readRouteLog(options: { limit?: number; before?: number; cursor?: string } = {}): { rows: Record<string, unknown>[]; more: boolean; nextCursor: string | null } {
   const limit = Math.max(1, Math.min(500, Math.round(options.limit ?? 100)));
   const before = Number.isFinite(options.before) ? Number(options.before) : Infinity;
   const rows: Record<string, unknown>[] = [];
   let nextCursor: string | null = null;
-  const cursor = options.cursor ? /^(\d{4}-\d{2}\.jsonl):(\d+)$/.exec(options.cursor) : null;
+  const cursor = options.cursor ? /^(\d{4}-\d{2}\.jsonl):(b)?(\d+)$/.exec(options.cursor) : null;
   if (options.cursor && !cursor) throw new Error("转发记录分页游标无效");
   let files: string[];
   try { files = fs.readdirSync(routeLogDir()).filter((name) => /^\d{4}-\d{2}\.jsonl$/.test(name)).sort().reverse(); } catch { return { rows, more: false, nextCursor }; }
   for (const name of files) {
     if (cursor && name > cursor[1]) continue;
-    let lines: string[];
-    try { lines = fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n"); } catch { continue; }
-    for (let index = lines.length - 1; index >= 0; index--) {
-      if (cursor && name === cursor[1] && index >= Number(cursor[2])) continue;
-      if (!lines[index]) continue;
-      let row: Record<string, unknown>;
-      try { row = JSON.parse(lines[index]); } catch { continue; }
-      if (typeof row?.at !== "number" || (!cursor && row.at >= before)) continue;
-      if (rows.length >= limit) return { rows, more: true, nextCursor };
-      // 旧记录没有 UUID，文件位置提供稳定且唯一的身份，不改写历史文件。
-      rows.push({ ...row, id: typeof row.id === "string" && row.id ? row.id : `legacy:${name}:${index}` });
-      nextCursor = `${name}:${index}`;
+    const file = path.join(routeLogDir(), name);
+    const sameFileCursor = Boolean(cursor && name === cursor[1]);
+    if (sameFileCursor && !cursor![2]) {
+      // 兼容旧版行号游标：顺序流式读到 cursor 行号之前，仅保留最近 limit+1 条
+      const stopIndex = Number(cursor![3]);
+      const ring: { row: Record<string, unknown>; index: number }[] = [];
+      let index = 0;
+      forEachJsonlLine(file, (line) => {
+        if (index >= stopIndex) return false;
+        const cur = index++;
+        if (!line) return;
+        let row: Record<string, unknown>;
+        try { row = JSON.parse(line); } catch { return; }
+        if (typeof row?.at !== "number") return;
+        ring.push({ row, index: cur });
+        if (ring.length > limit + 1) ring.shift();
+      });
+      for (let i = ring.length - 1; i >= 0; i--) {
+        if (rows.length >= limit) return { rows, more: true, nextCursor };
+        rows.push({ ...ring[i].row, id: typeof ring[i].row.id === "string" && ring[i].row.id ? ring[i].row.id : `legacy:${name}:${ring[i].index}` });
+        nextCursor = `${name}:${ring[i].index}`;
+      }
+      continue;
     }
+    let hasMore = false;
+    const endByte = sameFileCursor && cursor![2] ? Number(cursor![3]) : Infinity;
+    forEachJsonlLineReverse(
+      file,
+      (line, startByte) => {
+        if (!line) return;
+        let row: Record<string, unknown>;
+        try { row = JSON.parse(line); } catch { return; }
+        if (typeof row?.at !== "number" || (!cursor && row.at >= before)) return;
+        if (rows.length >= limit) {
+          hasMore = true;
+          return false;
+        }
+        rows.push({ ...row, id: typeof row.id === "string" && row.id ? row.id : `legacy:${name}:b${startByte}` });
+        nextCursor = `${name}:b${startByte}`;
+      },
+      endByte,
+    );
+    if (hasMore) return { rows, more: true, nextCursor };
   }
   return { rows, more: false, nextCursor };
 }
@@ -251,17 +398,15 @@ export function passSpeed(days = 7, now = Date.now()): PassSpeedRow[] {
   const oldest = new Date(since), oldestName = since ? `${oldest.getFullYear()}-${String(oldest.getMonth() + 1).padStart(2, "0")}.jsonl` : "";
   for (const name of files) {
     if (name < oldestName) break;
-    let lines: string[];
-    try { lines = fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n"); } catch { continue; }
-    for (const line of lines) {
-      if (!line || !line.includes('"tokensPerSec"')) continue;
+    forEachJsonlLine(path.join(routeLogDir(), name), (line) => {
+      if (!line || !line.includes('"tokensPerSec"')) return;
       let row: Record<string, unknown>;
-      try { row = JSON.parse(line); } catch { continue; }
+      try { row = JSON.parse(line); } catch { return; }
       const at = Number(row.at), speed = Number(row.tokensPerSec);
-      if (!(at >= since) || at > now + 60_000 || !(speed > 0) || Number(row.status) >= 400 || row.error) continue;
+      if (!(at >= since) || at > now + 60_000 || !(speed > 0) || Number(row.status) >= 400 || row.error) return;
       const via = speedVia(row);
       const app = String(row.app || ""), model = String(row.requestModel || row.model || "").slice(0, 120);
-      if (!model) continue;
+      if (!model) return;
       // 快速模式（Codex 的 priority / fast / ultrafast、Claude 的 fast）单独算，不和普通模式混在一起
       const fast = row.tier === "priority" || row.tier === "fast" || row.tier === "ultrafast";
       const effort = typeof row.effort === "string" ? row.effort.slice(0, 20) : "";
@@ -273,7 +418,7 @@ export function passSpeed(days = 7, now = Date.now()): PassSpeedRow[] {
       group.output += Number(row.output) || 0;
       group.lastAt = Math.max(group.lastAt, at);
       groups.set(key, group);
-    }
+    });
   }
   const quantile = (values: number[], q: number) => { const sorted = values.slice().sort((a, b) => a - b), at = (sorted.length - 1) * q, lo = Math.floor(at), hi = Math.ceil(at); return sorted[lo] + (sorted[hi] - sorted[lo]) * (at - lo); };
   const round1 = (value: number) => Math.round(value * 10) / 10;

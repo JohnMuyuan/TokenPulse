@@ -1571,9 +1571,11 @@ const CODEX_LEGACY_NAME = "TokenPulse (earlier chats)";
 const CODEX_LEGACY_FIX = "Codex 旧对话用到的供应商配置（缺了会打不开旧对话）";
 const CODEX_PROVIDER_KEYS = ["name", "base_url", "wire_api", "experimental_bearer_token", "requires_openai_auth", "supports_websockets"];
 const CODEX_BUILTIN_PROVIDERS = new Set(["openai", "ollama", "lmstudio", "oss"]);
-/** 本机 Codex 对话里出现过的 model_provider。只读每个文件开头（session_meta 在第一行，这个字段在前 1 KB 左右）。 */
+/** 本机 Codex 对话里出现过的 model_provider。只读每个文件开头 16 KB，并按 size + mtimeMs 缓存，避免重复随机读盘。 */
+const codexProviderCache = new Map<string, { size: number; mtimeMs: number; provider: string }>();
 function codexSessionProviders(): string[] {
-  const names = new Set<string>(), buffer = Buffer.allocUnsafe(16 * 1024);
+  const names = new Set<string>(), seen = new Set<string>();
+  let buffer: Buffer | null = null;
   const walk = (dir: string, depth: number) => {
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
@@ -1581,17 +1583,38 @@ function codexSessionProviders(): string[] {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) { if (depth < 6) walk(file, depth + 1); continue; }
       if (!entry.name.endsWith(".jsonl")) continue;
+      seen.add(file);
+      let stat: fs.Stats;
+      try { stat = fs.statSync(file); } catch { continue; }
+      const cached = codexProviderCache.get(file);
+      if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        if (cached.provider) names.add(cached.provider);
+        continue;
+      }
       let fd: number | null = null;
+      let provider = "";
       try {
+        buffer ??= Buffer.allocUnsafe(16 * 1024);
         fd = fs.openSync(file, "r");
         const found = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8").match(/"model_provider"\s*:\s*"([^"\\]{1,64})"/);
-        if (found) names.add(found[1]);
+        if (found) provider = found[1];
       } catch { /* 读不了的文件跳过 */ }
       finally { if (fd != null) try { fs.closeSync(fd); } catch { /* 忽略 */ } }
+      codexProviderCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, provider });
+      if (provider) names.add(provider);
     }
   };
   const home = path.dirname(codexFile());
   walk(path.join(home, "sessions"), 0); walk(path.join(home, "archived_sessions"), 0);
+  const homePrefix = path.resolve(home) + path.sep;
+  for (const key of codexProviderCache.keys()) {
+    if (key.startsWith(homePrefix) && !seen.has(key)) codexProviderCache.delete(key);
+  }
+  while (codexProviderCache.size > 10_000) {
+    const oldest = codexProviderCache.keys().next();
+    if (oldest.done) break;
+    codexProviderCache.delete(oldest.value);
+  }
   return [...names].sort();
 }
 /** 返回有没有改动。 */

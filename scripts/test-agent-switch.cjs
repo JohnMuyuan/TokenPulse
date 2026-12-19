@@ -235,6 +235,12 @@ const grokFile = path.join(home, '.grok', 'config.toml');
     assert.match(table(now, 'custom'), /name = "Relay"/, '别的工具写的表不动');
     for (const name of ['tokenpulse_route', '"old relay"']) { assert.match(table(now, name), /name = "TokenPulse \(earlier chats\)"/, name); assert.match(table(now, name), /base_url = "https:\/\/relay\.example\/v1"/); assert.match(table(now, name), /experimental_bearer_token = "sk-relay"/); assert.doesNotMatch(table(now, name), /name = "Relay"/); }
     assert.deepEqual(sw.repairAgentConfigs(), [], '补过就不再改');
+    // 未改动的 Codex 会话文件二次调用 repairAgentConfigs 应命中 provider 缓存，不再 openSync 读取 .jsonl
+    const realOpen = fs.openSync;
+    let jsonlOpens = 0;
+    fs.openSync = (p, ...rest) => { if (String(p).endsWith('.jsonl')) jsonlOpens++; return realOpen(p, ...rest); };
+    try { assert.deepEqual(sw.repairAgentConfigs(), []); } finally { fs.openSync = realOpen; }
+    assert.equal(jsonlOpens, 0, '未改动的 Codex .jsonl 应命中缓存');
     fs.rmSync(path.join(path.dirname(codexFile), 'sessions'), { recursive: true }); fs.rmSync(path.join(path.dirname(codexFile), 'archived_sessions'), { recursive: true });
     await sw.activateProvider(codex);
     assert.doesNotMatch(read(codexFile), /earlier chats/, '没有旧对话就一张都不留');

@@ -1118,7 +1118,49 @@ function httpGet(url) {
     }
     pass('Antigravity 2.42+ Unified Google Login, business scope fallback, and unexpired legacy-to-unified rescue upgrade');
 
-    console.log(`\n${checks}/12 antigravity multi-account checks passed`);
+    // 13. OAuth 客户端提取缓存复用与 app.asar 优先（避免重复扫描 ~250 MB language_server）
+    {
+      const rawFs = require('../build/core/raw-fs').getRawFs();
+      const bigDir = path.join(root, 'oauth-priority');
+      const binDir = path.join(bigDir, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const idP = `333333333333-fastpersonal000000000000.${hostTail}`;
+      const secP = `${secHead}fastPersonalSec0000000000000`;
+      const idU = `444444444444-fastunified0000000000000.${hostTail}`;
+      const secU = `${secHead}fastUnifiedSec00000000000000`;
+      const asarFile = path.join(bigDir, 'app.asar');
+      const lsFile = path.join(binDir, 'language_server.exe');
+      fs.writeFileSync(asarFile, `
+        const SIGN_IN_CLIENTS = [
+          { clientId: "${idP}", clientSecret: "${secP}", scopeSets: [[...LS_GOOGLE_SCOPES, "https://www.googleapis.com/auth/aicode"]] },
+          { clientId: "${idU}", clientSecret: "${secU}", scopeSets: [LS_GOOGLE_SCOPES, LS_UNIFIED_SCOPES] },
+        ];
+      `);
+      fs.writeFileSync(lsFile, 'dummy-binary-must-not-be-scanned');
+
+      const opened = [];
+      const realOpen = rawFs.openSync;
+      rawFs.openSync = (p, ...args) => { opened.push(String(p)); return realOpen(p, ...args); };
+      const prevEnv = process.env.TOKENPULSE_AGY_OAUTH_BINARY;
+      try {
+        mod.clearCachedAgyOAuthClient();
+        process.env.TOKENPULSE_AGY_OAUTH_BINARY = lsFile;
+        const pClient = mod.resolveAntigravityOAuthClient();
+        const uClient = mod.resolveAntigravityUnifiedOAuthClient();
+        assert.equal(pClient?.clientId, idP);
+        assert.equal(uClient?.clientId, idU);
+        assert.equal(opened.some((p) => p === lsFile), false, 'app.asar 已含完整客户端配置时不得读取 language_server');
+        assert.equal(opened.filter((p) => p === asarFile).length, 1, 'personal + unified 提取应复用单次文件扫描缓存');
+      } finally {
+        rawFs.openSync = realOpen;
+        if (prevEnv === undefined) delete process.env.TOKENPULSE_AGY_OAUTH_BINARY;
+        else process.env.TOKENPULSE_AGY_OAUTH_BINARY = prevEnv;
+        mod.clearCachedAgyOAuthClient();
+      }
+    }
+    pass('Antigravity OAuth client extraction prioritizes app.asar and reuses single-pass scan cache');
+
+    console.log(`\n${checks}/13 antigravity multi-account checks passed`);
   } catch (err) {
     console.error(err);
     process.exitCode = 1;

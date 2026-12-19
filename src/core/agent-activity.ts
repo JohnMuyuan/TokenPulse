@@ -718,6 +718,26 @@ export class ActivityScanner {
   }
   /** 值得盯着的目录（里面的 .jsonl 变了就该看一次）。 */
   watchRoots() { return [this.roots.claude, this.roots.codex, this.roots.grok, this.roots.deepseek, this.roots.pi, this.roots.antigravity, this.roots.antigravityCli].filter((dir): dir is string => !!dir); }
+  /**
+   * 精细化的文件监听范围：Antigravity 根目录仅监听顶层（conversation_summaries.db*），
+   * conversations/ 仅监听顶层（<uuid>.db*），只有 brain/ 递归监听 Swarm/子代理状态，
+   * 避免递归订阅 daemon/、logs/、缓存等高频无关目录引发 ReadDirectoryChangesW 风暴。
+   */
+  watchSpecs(): { dir: string; recursive: boolean }[] {
+    const specs: { dir: string; recursive: boolean }[] = [];
+    for (const dir of [this.roots.claude, this.roots.codex, this.roots.grok, this.roots.deepseek, this.roots.pi]) {
+      if (dir) specs.push({ dir, recursive: true });
+    }
+    for (const root of [this.roots.antigravity, this.roots.antigravityCli]) {
+      if (!root) continue;
+      specs.push(
+        { dir: root, recursive: false },
+        { dir: path.join(root, "conversations"), recursive: false },
+        { dir: path.join(root, "brain"), recursive: true },
+      );
+    }
+    return specs;
+  }
 
   private async readClaudeSubMeta(file: string): Promise<string> {
     try {

@@ -14,7 +14,7 @@ import fs from "fs";
 import path from "path";
 import type { OfficialAccountKind } from "./credentials";
 import { accountLabels, readLoginTimeline, resolveAccount, routedAccount } from "./login-timeline";
-import { routeLogDir, speedVia } from "./route-ledger";
+import { forEachJsonlLine, routeLogDir, speedVia } from "./route-ledger";
 import { dataFile, readJson } from "./paths";
 
 /*
@@ -68,19 +68,17 @@ function requestSpeedRows(since: number, now = Date.now()): EstimateRow[] {
     try { stat = fs.statSync(file); } catch { continue; }
     let hit = estimateCache.get(file);
     if (!hit || hit.size !== stat.size || hit.mtimeMs !== stat.mtimeMs) {
-      let text = "";
-      try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
       // 同一条请求重扫时会再追加一次：按 kind + id 去重，留最后一份
       const byId = new Map<string, EstimateRow>();
-      for (const line of text.split("\n")) {
-        if (!line.includes('"estimate"') && !line.includes('"timing"')) continue;
+      const ok = forEachJsonlLine(file, (line) => {
+        if (!line.includes('"estimate"') && !line.includes('"timing"')) return;
         let row: Record<string, unknown>;
-        try { row = JSON.parse(line); } catch { continue; }
+        try { row = JSON.parse(line); } catch { return; }
         const kind = String(row.kind || "");
         const app = APP_OF_REQUEST[kind];
-        if (!app || row.compaction) continue;
+        if (!app || row.compaction) return;
         const model = String(row.model || "").slice(0, 120);
-        if (!model || model === "未知模型") continue;
+        if (!model || model === "未知模型") return;
         const effort = typeof row.effort === "string" ? row.effort.slice(0, 20) : "";
         const accountFields = {
           ...(typeof row.file === "string" && row.file ? { file: row.file } : {}),
@@ -114,19 +112,19 @@ function requestSpeedRows(since: number, now = Date.now()): EstimateRow[] {
                 output: Number(row.output) || 0,
                 ...accountFields,
               });
-              continue;
+              return;
             }
           }
           byId.delete(idKey);
-          continue;
+          return;
         }
         if (row.timing && typeof row.timing === "object") {
           byId.delete(idKey);
-          continue;
+          return;
         }
         const estimate = row.estimate as { tokensPerSec?: unknown } | undefined;
         const speed = positive(estimate?.tokensPerSec);
-        if (!speed) continue;
+        if (!speed) return;
         byId.set(idKey, {
           at: Number(row.at),
           app,
@@ -138,7 +136,8 @@ function requestSpeedRows(since: number, now = Date.now()): EstimateRow[] {
           output: Number(row.output) || 0,
           ...accountFields,
         });
-      }
+      });
+      if (!ok) continue;
       hit = { size: stat.size, mtimeMs: stat.mtimeMs, rows: [...byId.values()] };
       estimateCache.set(file, hit);
     }
@@ -223,22 +222,20 @@ export function accountSpeed(kind: OfficialAccountKind, account: string, days: n
   const oldest = new Date(since), oldestName = `${oldest.getFullYear()}-${String(oldest.getMonth() + 1).padStart(2, "0")}.jsonl`;
   for (const name of files) {
     if (since && name < oldestName) continue;
-    let lines: string[];
-    try { lines = fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n"); } catch { continue; }
-    for (const line of lines) {
-      if (!line || !/"(?:tokensPerSec|firstTokenMs|firstByteMs)"/.test(line)) continue;
+    forEachJsonlLine(path.join(routeLogDir(), name), (line) => {
+      if (!line || !/"(?:tokensPerSec|firstTokenMs|firstByteMs)"/.test(line)) return;
       let row: Record<string, unknown>;
-      try { row = JSON.parse(line); } catch { continue; }
+      try { row = JSON.parse(line); } catch { return; }
       const at = Number(row.at), speed = positive(row.tokensPerSec), first = positive(row.firstTokenMs ?? row.firstByteMs);
-      if (!(at >= since) || at > now + 60_000 || (!speed && !first) || Number(row.status) >= 400 || row.error) continue;
-      if (KIND_OF_APP[String(row.app)] !== kind) continue;
+      if (!(at >= since) || at > now + 60_000 || (!speed && !first) || Number(row.status) >= 400 || row.error) return;
+      if (KIND_OF_APP[String(row.app)] !== kind) return;
       const pooled = typeof row.account === "string" && row.account.startsWith(kind + ":") ? row.account : "";
-      if (row.pass !== true && !pooled) continue;
+      if (row.pass !== true && !pooled) return;
       const model = String(row.requestModel || row.model || "");
-      if (!model) continue;
-      if (account && (pooled || resolveAccount(kind, at, {}, timeline, labels)?.id) !== account) continue;
+      if (!model) return;
+      if (account && (pooled || resolveAccount(kind, at, {}, timeline, labels)?.id) !== account) return;
       rows.push({ at, model, fast: isFastTier(row.tier), speed, first, output: Number(row.output) || 0 });
-    }
+    });
   }
   // 按日志估算的（0.3.53）：排除中转/API Key 行，号池转发优先归到 routedAccount，其余归到会话或当时 CLI 登录的官方账号
   if (withEstimates) {
@@ -341,16 +338,14 @@ export function speedSeries(days: number, now = Date.now(), withEstimates = true
   const oldest = new Date(since), oldestName = `${oldest.getFullYear()}-${String(oldest.getMonth() + 1).padStart(2, "0")}.jsonl`;
   for (const name of files) {
     if (since && name < oldestName) continue;
-    let lines: string[];
-    try { lines = fs.readFileSync(path.join(routeLogDir(), name), "utf8").split("\n"); } catch { continue; }
-    for (const line of lines) {
-      if (!line || !/"(?:tokensPerSec|firstTokenMs|firstByteMs)"/.test(line)) continue;
+    forEachJsonlLine(path.join(routeLogDir(), name), (line) => {
+      if (!line || !/"(?:tokensPerSec|firstTokenMs|firstByteMs)"/.test(line)) return;
       let row: Record<string, unknown>;
-      try { row = JSON.parse(line); } catch { continue; }
+      try { row = JSON.parse(line); } catch { return; }
       const at = Number(row.at), speed = positive(row.tokensPerSec), first = positive(row.firstTokenMs ?? row.firstByteMs);
-      if (!(at >= since) || at > now + 60_000 || (!speed && !first) || Number(row.status) >= 400 || row.error) continue;
+      if (!(at >= since) || at > now + 60_000 || (!speed && !first) || Number(row.status) >= 400 || row.error) return;
       const app = String(row.app || ""), model = String(row.requestModel || row.model || "").slice(0, 120);
-      if (!model) continue;
+      if (!model) return;
       const fast = isFastTier(row.tier), effort = typeof row.effort === "string" ? row.effort.slice(0, 20) : "";
       const via = speedVia(row);
       rows.push({
@@ -359,7 +354,7 @@ export function speedSeries(days: number, now = Date.now(), withEstimates = true
         mergeKey: [app, model, fast ? "fast" : "", "", via].join("|"),
         app, model, fast, effort, via, speed, first,
       });
-    }
+    });
   }
   for (const row of measuredRequestRows(since, now)) {
     rows.push({

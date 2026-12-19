@@ -116,6 +116,18 @@ check('Grok fresh permission events keep an old updates file active',async()=>{
 check('future event timestamps cannot keep an abandoned task alive indefinitely',()=>{
   assert.equal(liveStatus({status:'tool',since:old,at:T+86400_000},old,T),null);
 });
+check('watchSpecs narrows Antigravity recursive watching to brain/ only',()=>{
+  const agy=path.join(root,'agy-watch'), agyCli=path.join(root,'agy-cli-watch');
+  const roots={...rootsFor('watch-specs'),antigravity:agy,antigravityCli:agyCli};
+  const specs=new ActivityScanner(roots,()=>T).watchSpecs();
+  const find=(dir)=>specs.find((s)=>s.dir===dir);
+  assert.equal(find(agy)?.recursive,false,'Antigravity 根目录应仅监听顶层');
+  assert.equal(find(path.join(agy,'conversations'))?.recursive,false,'conversations 目录应仅监听顶层');
+  assert.equal(find(path.join(agy,'brain'))?.recursive,true,'brain 目录递归监听 Swarm/子代理');
+  assert.equal(find(agyCli)?.recursive,false,'Antigravity CLI 根目录应仅监听顶层');
+  assert.equal(find(path.join(agyCli,'conversations'))?.recursive,false);
+  assert.equal(find(path.join(agyCli,'brain'))?.recursive,true);
+});
 (async()=>{
   let failed=0;
   try{for(const [name,run] of checks){try{await run();console.log('PASS '+name);}catch(e){failed++;console.error('FAIL '+name+': '+e.message);}}}

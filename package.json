@@ -1,6 +1,6 @@
 {
   "name": "tokenpulse",
-  "version": "0.4.28",
+  "version": "0.4.29",
   "private": true,
   "description": "TokenPulse — Your AI usage, at a glance.",
   "author": "TokenPulse",
@@ -46,7 +46,7 @@
       }
     ],
     "win": {
-      "icon": "packaging/icon.png",
+      "icon": "packaging/icon.ico",
       "target": [
         {
           "target": "nsis",
