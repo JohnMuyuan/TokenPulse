@@ -516,6 +516,33 @@ app.on('web-contents-created', (_event, contents) => contents.once('did-finish-l
     assert.equal(await evaluate('sidebarAnimations.size'), 0, 'keyboard-style activation is immediate');
     contents.debugger.detach();
     console.log('PASS sidebar motion: moving boundary, content glide, continuous reversal, cleanup, focus, reduced motion and keyboard');
+    // Grok 官方登录下的残留第三方模型表与 CLI 未登录提醒 + 一键清理
+    {
+      const grokDir = path.join(home, '.grok');
+      const grokCfg = path.join(grokDir, 'config.toml');
+      fs.mkdirSync(grokDir, { recursive: true });
+      fs.writeFileSync(grokCfg, '[models]\ndefault = "grok-4.7"\n\n[model."grok-4.6"]\nmodel = "grok-4.7"\nbase_url = "https://third.example"\napi_key = "sk-ui-residual"\n\n[ui]\ntheme = "dark"\n');
+      fs.writeFileSync(path.join(grokDir, 'auth.json'), '{}');
+      await evaluate("navigate('providers')");
+      await nav('grok');
+      await evaluate("window.tokenpulse.agentState().then(s => { window.dispatchEvent(new CustomEvent('agent-refresh')); return s; })");
+      // 显式启用 Grok 官方以触发后端状态刷新，展示残留模型表与 CLI 未登录告警
+      await evaluate(`(() => { const btn = [...document.querySelectorAll('${P} .pv-row')].find(r => r.textContent.includes('Grok 官方'))?.querySelector('.pv-use'); if (btn) btn.click(); })()`);
+      await until(`document.querySelector('${P} [data-action=clean-grok-residuals]') && document.querySelector('${P} [data-action=open-grok-accounts]')`);
+      assert.match(await evaluate(`document.querySelector('${P}').textContent`), /检测到残留的第三方模型表.*grok-4\.6/);
+      assert.match(await evaluate(`document.querySelector('${P}').textContent`), /Grok CLI 本机未登录/);
+      await evaluate(`document.querySelector('${P} [data-action=clean-grok-residuals]').click()`);
+      await until(`document.querySelector('#pv-confirm .btn-accent')`);
+      assert.match(await evaluate(`document.querySelector('#pv-confirm').textContent`), /config\.toml/);
+      assert.equal(await evaluate(`document.querySelector('#pv-confirm').textContent.includes('sk-ui-residual')`), false, '确认对比框里密钥必须打码');
+      await evaluate(`document.querySelector('#pv-confirm .btn-accent').click()`);
+      await until(`!document.querySelector('${P} [data-action=clean-grok-residuals]') && document.querySelector('${P} [data-action=open-grok-accounts]')`);
+      const cleanedGrok = fs.readFileSync(grokCfg, 'utf8');
+      assert.ok(!cleanedGrok.includes('sk-ui-residual') && cleanedGrok.includes('theme = "dark"'), 'UI 一键清理删除残留模型表并保留其他配置');
+      await nav('overview');
+      await until(`document.querySelector('${P} .pv-app-card.grok')?.textContent.includes('CLI 未登录')`);
+      console.log('PASS Grok UI alerts: residual model table one-click cleanup and missing CLI auth warning');
+    }
     // Failure to restore must cancel application quit, not leave a dead proxy address.
     const backend = require('../build/core/agent-switch');
     const { dialog } = require('electron');

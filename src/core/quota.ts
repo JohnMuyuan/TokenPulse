@@ -5,7 +5,7 @@ import path from "path";
 import { promisify } from "util";
 import { accountIdOf, readOfficialAccountStore, rememberOfficialAccount, renewStoredCredentials, visibleAccounts } from "./accounts";
 import { log, errorText, logUrl } from "./app-log";
-import { renewCliCredential, type CliRenewResult } from "./cli-renew";
+import { renewCliCredential, renewGrokCliCredential, type CliRenewResult } from "./cli-renew";
 import { curlBin, curlJson, HttpError } from "./curl";
 import { curlProxyArgs } from "./upstream-proxy";
 import { isExpired, readCliAccounts, type OfficialAccountKind } from "./credentials";
@@ -723,8 +723,11 @@ export async function fetchOfficialQuota(force = false, gate?: QuotaGate, pick?:
   }
   // TokenPulse 自己登录的账号需要由本软件负责续期，额度查询仍只使用各账号自己的凭据。
   if (allowed.length) await renewStoredCredentials(Date.now(), undefined, allowed).catch(() => 0);
-  // 登录在 Claude Code 里的账号：Claude Code 没在运行时替它续（见 cli-renew.ts）
-  const cliRenew: CliRenewResult | undefined = allowed.includes("claude") ? await renewCliCredential().catch(() => undefined) : undefined;
+  // 登录在 Claude Code / Grok CLI 里的账号：对应 CLI 没在运行时替它续（见 cli-renew.ts）
+  const [claudeCliRenew, grokCliRenew]: [CliRenewResult | undefined, CliRenewResult | undefined] = await Promise.all([
+    allowed.includes("claude") ? renewCliCredential().catch(() => undefined) : Promise.resolve(undefined),
+    allowed.includes("grok") ? renewGrokCliCredential().catch(() => undefined) : Promise.resolve(undefined),
+  ]);
   const value: OfficialQuotaMap = {};
   const query = { claude: claudeQuota, chatgpt: chatgptQuota, grok: grokQuota };
   const jobs: Promise<OfficialQuota | undefined>[] = [];
@@ -732,9 +735,10 @@ export async function fetchOfficialQuota(force = false, gate?: QuotaGate, pick?:
     const targets = targetsOf(kind);
     const queryable = new Set(targets.map((target) => target.accountId));
     const inCli = new Set(readCliAccounts(kind).filter((item) => item.credential.refreshToken).map((item) => accountIdOf(kind, item.ref)));
+    const cliRenew = kind === "claude" ? claudeCliRenew : kind === "grok" ? grokCliRenew : undefined;
     for (const account of visibleAccounts(kind)) {
       if (queryable.has(account.id) || !wanted(kind, account.id)) continue;
-      const dead = kind === "claude" && cliRenew?.dead && cliRenew.accountId === account.id;
+      const dead = Boolean(cliRenew?.dead && cliRenew.accountId === account.id);
       const reason = inCli.has(account.id) && !dead ? "cli-wait" : "expired";
       issues.push({ kind, accountId: account.id, who: whoOf(kind, account.id), reason });
     }

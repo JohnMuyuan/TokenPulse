@@ -107,6 +107,25 @@ export function isLegacyGrokRef(ref: string) {
   return ref.includes("::");
 }
 
+/**
+ * Grok 2.0 unified 频道会在 ~/.grok/auth.json 写入 Cursor 后端会话（scope 为 cursor::session，issuer 为 cursor.com / authentication.cursor.sh）。
+ * 它不是 xAI 计费凭据，读成 Grok 账号会多出一条无邮箱的坏记录并在查 xAI 额度时报错；读 auth.json 时统一跳过。
+ */
+export function isCursorGrokAuthEntry(scopeKey: string, row: unknown): boolean {
+  if (/^cursor::/i.test(scopeKey.trim())) return true;
+  if (!row || typeof row !== "object") return false;
+  const obj = row as Record<string, unknown>;
+  const isCursorHost = (url: string) =>
+    url === "https://cursor.com" ||
+    url === "https://authentication.cursor.sh" ||
+    /^https:\/\/[^/]*\.cursor\.(com|sh)(\/|$)/.test(url);
+  const issuer = str(obj.oidc_issuer).trim().toLowerCase();
+  if (issuer && isCursorHost(issuer)) return true;
+  const token = str(obj.key);
+  const jwtIss = token ? str(jwtClaims(token).iss).trim().toLowerCase() : "";
+  return Boolean(jwtIss && isCursorHost(jwtIss));
+}
+
 export function tokenRef(token: string) {
   return "token:" + createHash("sha256").update(token).digest("hex").slice(0, 16);
 }
@@ -154,7 +173,8 @@ function grokAccounts(home: string): CliAccount[] {
   const parsed = readJsonFile(authFile("grok", home));
   if (!parsed || typeof parsed !== "object") return [];
   const out: CliAccount[] = [];
-  for (const row of Object.values<any>(parsed)) {
+  for (const [scopeKey, row] of Object.entries<any>(parsed)) {
+    if (isCursorGrokAuthEntry(scopeKey, row)) continue;
     const token = str(row?.key);
     if (!token) continue;
     const email = str(row.email);

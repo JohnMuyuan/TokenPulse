@@ -105,6 +105,8 @@ async function check(exitMonitor: ExitMonitor): Promise<HealthReport> {
   let drift: HealthInputs["drift"] = [];
   let leftovers: HealthInputs["leftovers"] = [];
   let route: HealthInputs["route"] = { port: 0, running: false, listening: null, users: [] };
+  let grokResiduals: HealthInputs["grokResiduals"];
+  let grokCliAuth: HealthInputs["grokCliAuth"];
   try {
     drift = agentDrift().map((d) => ({ appName: appName(d.app), expectedName: d.expectedName, liveName: d.liveName }));
     leftovers = localRouteLeftovers().map((item) => ({ appName: appName(item.app), kind: item.kind, url: item.url }));
@@ -114,6 +116,11 @@ async function check(exitMonitor: ExitMonitor): Promise<HealthReport> {
       ...Object.entries(view.pass).filter(([, pass]) => pass.on).map(([app]) => `${appName(app as AgentApp)}（透明转发）`),
     ];
     route = { port: view.proxy.port, running: view.proxy.running, listening: view.proxy.running ? await canConnect(view.proxy.port) : null, users };
+    const grokOfficial = view.providers.some((provider) => provider.app === "grok" && provider.active && provider.official) && !view.proxy.apps.grok;
+    if (grokOfficial && view.grokDiagnostic) {
+      grokResiduals = view.grokDiagnostic.residualModels;
+      grokCliAuth = view.grokDiagnostic.cliAuth;
+    }
   } catch { /* 供应商数据读不了：这一组只剩能读到的 */ }
 
   const prefs = readPrefs();
@@ -160,6 +167,6 @@ async function check(exitMonitor: ExitMonitor): Promise<HealthReport> {
       : []),
   ]);
 
-  const inputs: HealthInputs = { now, drift, leftovers, route, readOnly: prefs.agentReadOnly === true, accounts, autoSwitchIdle, egress, proxy: await proxyInfo(), reach: reachRows, data: dataState() };
+  const inputs: HealthInputs = { now, drift, leftovers, grokResiduals, grokCliAuth, route, readOnly: prefs.agentReadOnly === true, accounts, autoSwitchIdle, egress, proxy: await proxyInfo(), reach: reachRows, data: dataState() };
   return buildHealthReport(inputs, Date.now() - started);
 }

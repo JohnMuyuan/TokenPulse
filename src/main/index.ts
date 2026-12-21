@@ -51,7 +51,7 @@ import { readQuotaChecks } from "../core/quota-history";
 import { switchCliAccount } from "../core/cli-switch";
 import { runHealthCheck } from "./health";
 import { formatRemainingDuration, isAccountExpiringSoon } from "../core/health-check";
-import { activateProvider, agentDrift, agentView as coreAgentView, usesOfficialLogin, poolAccountIds, deleteProvider, poolDef, importCcProviders, importCurrent, listPoolModels, listProviderModels, probeProvider, releaseAgentSwitch, restoreConfigBackup, waitAgentProxyClosed, reorderProviders, resumeAgentProxy, saveProvider, setAppPass, setAppProxy, setFailover, setProxyPort } from "../core/agent-switch";
+import { activateProvider, agentDrift, agentView as coreAgentView, cleanGrokResidualModels, usesOfficialLogin, poolAccountIds, deleteProvider, poolDef, importCcProviders, importCurrent, listPoolModels, listProviderModels, probeProvider, releaseAgentSwitch, restoreConfigBackup, waitAgentProxyClosed, reorderProviders, resumeAgentProxy, saveProvider, setAppPass, setAppProxy, setFailover, setProxyPort } from "../core/agent-switch";
 import { configExpect, configPreview, configReason, configureReadOnly } from "../core/agent-config";
 import { changeSignature, fileDiff, listHistory, listOriginals, type FileChange } from "../core/agent-history";
 import { randomUUID } from "crypto";
@@ -1784,6 +1784,7 @@ if (!app.requestSingleInstanceLock()) {
       if (!isAgentApp(app)) throw new Error("不认识这个工具");
       return importCurrent(app);
     }));
+    ipcMain.handle("agent:clean-grok-residuals", () => agentWrite("清理 Grok 残留模型表", () => cleanGrokResidualModels()));
     ipcMain.handle("agent:confirm", (_event, token: unknown) => agentConfirm(token));
     ipcMain.handle("agent:backups", () => agentBackups());
     ipcMain.handle("agent:restore", (_event, kind: unknown, id: unknown) => {

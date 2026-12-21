@@ -104,8 +104,21 @@ const agyReport = buildHealthReport(agyHealth);
 check("Antigravity 仅本机登录：info 提示", find(agyReport, "account-0")?.level === "info" && /仅登记了本机登录/.test(find(agyReport, "account-0").title));
 check("Antigravity 失效与即将过期提醒", find(agyReport, "account-1")?.level === "bad" && find(agyReport, "accounts-expiring")?.level === "warn" && /shaky@example\.com/.test(find(agyReport, "accounts-expiring").lines[0]) && !find(agyReport, "renew-log") && find(agyReport, "reach-cloudcode-pa.googleapis.com")?.level === "bad");
 
+const grokWarn = healthy();
+grokWarn.grokResiduals = [{ id: "grok-4.6", baseUrl: "https://relay.example", hasApiKey: true, hasEnvKey: false }];
+grokWarn.grokCliAuth = "missing";
+const grokReport = buildHealthReport(grokWarn);
+check("Grok 残留第三方模型表（带 API Key）：warn，按钮去供应商页", find(grokReport, "grok-residuals")?.level === "warn" && /grok-4\.6/.test(find(grokReport, "grok-residuals").detail) && /API Key/.test(find(grokReport, "grok-residuals").detail) && find(grokReport, "grok-residuals").action?.page === "providers");
+check("Grok CLI 本机未登录：warn，按钮去官方账号", find(grokReport, "grok-cli-missing")?.level === "warn" && /auth\.json/.test(find(grokReport, "grok-cli-missing").detail) && find(grokReport, "grok-cli-missing").action?.settings === "accounts");
+
+const grokExpired = healthy();
+grokExpired.grokResiduals = [{ id: "grok-custom", baseUrl: "https://relay.example", hasApiKey: false, hasEnvKey: false }];
+grokExpired.grokCliAuth = "expired";
+const grokExpiredReport = buildHealthReport(grokExpired);
+check("Grok 残留第三方模型表（无 Key）与 CLI 过期：warn", find(grokExpiredReport, "grok-residuals")?.level === "warn" && !/API Key/.test(find(grokExpiredReport, "grok-residuals").detail) && find(grokExpiredReport, "grok-cli-expired")?.level === "warn");
+
 // 英文：每一条标题和说明都要翻得出来（不能留中文）
-const english = [buildHealthReport(healthy()), buildHealthReport(broken), buildHealthReport(empty), buildHealthReport(listening), agyReport]
+const english = [buildHealthReport(healthy()), buildHealthReport(broken), buildHealthReport(empty), buildHealthReport(listening), agyReport, grokReport, grokExpiredReport]
   .flatMap((r) => r.items.flatMap((item) => [item.title, item.detail, item.action?.label, ...(item.lines || [])]))
   .filter(Boolean);
 const untranslated = [...new Set(english.filter((text) => /[\u4e00-\u9fff]/.test(translate(text))))];

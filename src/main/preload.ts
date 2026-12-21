@@ -295,6 +295,7 @@ contextBridge.exposeInMainWorld("tokenpulse", {
   agentReorder: (app: string, ids: string[]) => mutate("agent:reorder", app, ids),
   agentImportCc: () => mutate("agent:import-cc"),
   agentImportLive: (app: string) => mutate("agent:import-live", app),
+  agentCleanGrokResiduals: () => mutate("agent:clean-grok-residuals"),
   agentProbe: (id: string) => ipcRenderer.invoke("agent:probe", id),
   agentModels: (input: unknown) => ipcRenderer.invoke("agent:models", input),
   agentPoolModels: (input: unknown) => ipcRenderer.invoke("agent:pool-models", input),

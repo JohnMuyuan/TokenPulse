@@ -3,8 +3,8 @@ import path from "path";
 import os from "os";
 import { recordCliLogins } from "./login-timeline";
 import { accountIdOf, fresherCredential, readOfficialAccountStore, renewStoredCredentials, runWithKindRenewalLock, writeOfficialAccountStore, type StoredOfficialAccount } from "./accounts";
-import { authFile, claudeProfileFile, isExpired, readCliAccounts, type OfficialAccountKind, type OfficialCredential } from "./credentials";
-import { setClaudeCliSwitching, waitCliRenewIdle } from "./cli-renew";
+import { authFile, claudeProfileFile, isCursorGrokAuthEntry, isExpired, readCliAccounts, type OfficialAccountKind, type OfficialCredential } from "./credentials";
+import { setCliSwitching, waitCliRenewIdle } from "./cli-renew";
 import { dataDir } from "./paths";
 import { refreshCredential } from "./token-refresh";
 
@@ -65,7 +65,7 @@ const without = (obj: Record<string, unknown> | undefined, keys: string[]) => Ob
 function grokRow(home: string) {
   const parsed = readJsonFile(authFile("grok", home));
   if (!parsed || typeof parsed !== "object") return undefined;
-  return Object.entries<any>(parsed).find(([, row]) => typeof row?.key === "string" && row.key);
+  return Object.entries<any>(parsed).find(([key, row]) => !isCursorGrokAuthEntry(key, row) && typeof row?.key === "string" && row.key);
 }
 
 /** CLI 当前登录的 cliAuth（不含 access / refresh token）。isolated 见 credentials.ts 的 claudeProfileFile。 */
@@ -154,9 +154,10 @@ async function doSwitch(id: string, home: string): Promise<SwitchResult> {
   const first = readOfficialAccountStore().accounts.find((item) => item.id === id);
   if (!first) throw new Error("找不到这个官方账号");
   const kind = first.kind;
-  if (kind === "claude") setClaudeCliSwitching(true);
+  const renewKind = kind === "claude" || kind === "grok" ? kind : null;
+  if (renewKind) setCliSwitching(renewKind, true);
   try {
-    if (kind === "claude") await waitCliRenewIdle();
+    if (renewKind) await waitCliRenewIdle(renewKind);
     if (readCliAccounts(kind, home).some((item) => accountIdOf(kind, item.ref) === id)) return { ok: true, message: "CLI 现在登录的就是这个账号" };
     // 先把快过期的续上，免得写进 CLI 的是一份马上作废的
     await renewStoredCredentials(Date.now(), undefined, [kind]).catch(() => 0);
@@ -278,6 +279,6 @@ async function doSwitch(id: string, home: string): Promise<SwitchResult> {
     const name = target.alias || target.email || target.label;
     return { ok: true, message: `已把 CLI 的登录切换到 ${name}。已经开着的会话要重新打开才会用新账号。` };
   } finally {
-    if (kind === "claude") setClaudeCliSwitching(false);
+    if (renewKind) setCliSwitching(renewKind, false);
   }
 }

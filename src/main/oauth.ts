@@ -22,7 +22,7 @@ import { OFFICIAL_KINDS, authFile, claudeProfileFile, cliDir, isExpired, readCli
 import { pipeToLoginLog, startLoginLog } from "../core/login-log";
 import { systemProxyEnv } from "../core/upstream-proxy";
 import { readCliSnapshot, switchCliAccount } from "../core/cli-switch";
-import { renewCliCredential } from "../core/cli-renew";
+import { renewCliCredential, renewGrokCliCredential } from "../core/cli-renew";
 import { describeAutoSwitch, normalizeRule, readAutoSwitchEvents } from "../core/cli-auto-switch";
 import { usesOfficialLogin } from "../core/agent-switch";
 import { readPrefs } from "./prefs";
@@ -391,11 +391,13 @@ export async function listOfficialOAuthStatus(
 ): Promise<OfficialOAuthStatus[]> {
   const allowed = options.allowedKinds;
   const allowClaude = !allowed || allowed.includes("claude");
+  const allowGrok = !allowed || allowed.includes("grok");
   // 列表上的「可用 / 已过期」要反映续期之后的状态；遵守出口白名单限制，不在允许列表里的不向官方发续期请求。
-  const [installed, , cliRenew] = await Promise.all([
+  const [installed, , claudeCliRenew, grokCliRenew] = await Promise.all([
     Promise.all(OFFICIAL_KINDS.map(resolveCli)),
     options.skipRenew ? Promise.resolve(0) : renewStoredCredentials(now, undefined, allowed).catch(() => 0),
     options.skipRenew || !allowClaude ? Promise.resolve(undefined) : renewCliCredential(now).catch(() => undefined),
+    options.skipRenew || !allowGrok ? Promise.resolve(undefined) : renewGrokCliCredential(now).catch(() => undefined),
   ]);
   return OFFICIAL_KINDS.map((kind, index) => {
     const live = readCliAccounts(kind);
@@ -407,12 +409,13 @@ export async function listOfficialOAuthStatus(
       }
     }
     const store = readOfficialAccountStore();
+    const cliRenew = kind === "claude" ? claudeCliRenew : kind === "grok" ? grokCliRenew : undefined;
     const accounts = store.accounts
       .filter((item) => item.kind === kind)
       .map((item) => {
         const { credential, inCli } = resolveAccountCredential(item, now, live);
         const usable = !isExpired(credential, now);
-        const cliDead = kind === "claude" && cliRenew?.dead && cliRenew.accountId === item.id;
+        const cliDead = Boolean(cliRenew?.dead && cliRenew.accountId === item.id);
         return {
           id: item.id,
           email: item.email,

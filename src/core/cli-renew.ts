@@ -3,9 +3,9 @@ import { createHash } from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { accountIdOf, RENEW_BEFORE_MS } from "./accounts";
+import { accountIdOf, readOfficialAccountStore, RENEW_BEFORE_MS } from "./accounts";
 import { writeAtomic } from "./cli-switch";
-import { authFile, cliDir, readCliAccounts } from "./credentials";
+import { authFile, cliDir, grokUserOf, isCursorGrokAuthEntry, readCliAccounts, tokenRef } from "./credentials";
 import { logRenew } from "./renew-log";
 import { refreshCredential } from "./token-refresh";
 
@@ -47,28 +47,45 @@ type Deps = {
   running?: () => Promise<boolean>;
 };
 
+export type CliRenewKind = "claude" | "grok";
+
 const dead = new Set<string>();
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
-let inflight: Promise<CliRenewResult> | null = null;
-let cliSwitchDepth = 0;
+const inflight: Partial<Record<CliRenewKind, Promise<CliRenewResult>>> = {};
+const cliSwitchDepth: Record<CliRenewKind, number> = { claude: 0, grok: 0 };
 
-/** 供 cli-switch.ts 协调：切 Claude 账号前先等正在进行的 CLI 续期结束，且切换期间不再发起新的 CLI 续期，避免消耗单次 refresh token。 */
+/** 供 cli-switch.ts 协调：切换对应 CLI 账号前先等正在进行的 CLI 续期结束，且切换期间不再发起新的 CLI 续期，避免消耗单次 refresh token。 */
+export function setCliSwitching(kind: CliRenewKind, active: boolean) {
+  cliSwitchDepth[kind] = Math.max(0, cliSwitchDepth[kind] + (active ? 1 : -1));
+}
 export function setClaudeCliSwitching(active: boolean) {
-  cliSwitchDepth = Math.max(0, cliSwitchDepth + (active ? 1 : -1));
+  setCliSwitching("claude", active);
 }
-export async function waitCliRenewIdle() {
-  if (inflight) await inflight.catch(() => undefined);
+export async function waitCliRenewIdle(kind?: CliRenewKind) {
+  const pending = kind ? [inflight[kind]] : [inflight.claude, inflight.grok];
+  await Promise.all(pending.filter(Boolean).map((task) => task!.catch(() => undefined)));
 }
 
-/** 只续 Claude：Codex / Grok 的 CLI 凭据有效期长得多，目前没有这个问题。 */
+/** 续期 Claude Code 本机 CLI 登录（Claude Code 没在运行时才动手）。 */
 export function renewCliCredential(now = Date.now(), deps: Deps = {}): Promise<CliRenewResult> {
-  if (cliSwitchDepth > 0) return Promise.resolve({ state: "waiting" });
-  if (!inflight) inflight = run(now, deps).finally(() => { inflight = null; });
-  return inflight;
+  if (cliSwitchDepth.claude > 0) return Promise.resolve({ state: "waiting" });
+  if (!inflight.claude) inflight.claude = runClaude(now, deps).finally(() => { delete inflight.claude; });
+  return inflight.claude;
 }
 
-async function run(now: number, deps: Deps): Promise<CliRenewResult> {
-  if (cliSwitchDepth > 0) return { state: "waiting" };
+/**
+ * 续期 Grok CLI 本机登录（~/.grok/auth.json）：Grok CLI 的会话令牌约 7 天不用就会失效，
+ * 再次启动时被官方拒收（invalid_grant）会导致 Grok CLI 清空 auth.json。
+ * 规则与 Claude 相同：仅在没有 grok 进程运行、凭据临近过期或已过期、且未与 TokenPulse 托管库共用同一 refresh token 时动手。
+ */
+export function renewGrokCliCredential(now = Date.now(), deps: Deps = {}): Promise<CliRenewResult> {
+  if (cliSwitchDepth.grok > 0) return Promise.resolve({ state: "waiting" });
+  if (!inflight.grok) inflight.grok = runGrok(now, deps).finally(() => { delete inflight.grok; });
+  return inflight.grok;
+}
+
+async function runClaude(now: number, deps: Deps): Promise<CliRenewResult> {
+  if (cliSwitchDepth.claude > 0) return { state: "waiting" };
   const home = deps.home ?? os.homedir();
   const file = authFile("claude", home);
   const before = readText(file);
@@ -82,7 +99,7 @@ async function run(now: number, deps: Deps): Promise<CliRenewResult> {
   if (fs.existsSync(path.join(cliDir("claude", home), ".oauth_refresh.lock"))) return { state: "waiting", accountId };
   if (await (deps.running ?? claudeCodeRunning)()) return { state: "waiting", accountId };
   // 查进程可能花几百毫秒：再确认一次没开始切号、没被 CLI 加锁、凭据文件没变，避免浪费单次 refresh token
-  if (cliSwitchDepth > 0 || fs.existsSync(path.join(cliDir("claude", home), ".oauth_refresh.lock")) || readText(file) !== before) {
+  if (cliSwitchDepth.claude > 0 || fs.existsSync(path.join(cliDir("claude", home), ".oauth_refresh.lock")) || readText(file) !== before) {
     return { state: "waiting", accountId };
   }
 
@@ -112,6 +129,81 @@ async function run(now: number, deps: Deps): Promise<CliRenewResult> {
     writeAtomic(file, before.includes("\n") ? JSON.stringify(current, null, 2) : JSON.stringify(current));
   } catch (error) {
     // 新 refresh token 没写进去，旧的已经作废：只能让用户在 Claude Code 里重新登录。如实记下来。
+    const message = error instanceof Error ? error.message : String(error);
+    log(true, { note: "续上了但写回 CLI 凭据文件失败", error: message });
+    return { state: "failed", accountId, error: "写回 CLI 凭据文件失败：" + message };
+  }
+  log(true);
+  return { state: "renewed", accountId };
+}
+
+async function runGrok(now: number, deps: Deps): Promise<CliRenewResult> {
+  if (cliSwitchDepth.grok > 0) return { state: "waiting" };
+  const home = deps.home ?? os.homedir();
+  const file = authFile("grok", home);
+  const before = readText(file);
+  const parsed = parse(before);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { state: "none" };
+  const hit = Object.entries<any>(parsed).find(
+    ([scopeKey, row]) =>
+      !isCursorGrokAuthEntry(scopeKey, row) &&
+      row &&
+      typeof row === "object" &&
+      typeof row.key === "string" &&
+      row.key &&
+      typeof row.refresh_token === "string" &&
+      row.refresh_token &&
+      typeof row.oidc_issuer === "string" &&
+      row.oidc_issuer &&
+      typeof row.oidc_client_id === "string" &&
+      row.oidc_client_id,
+  );
+  if (!hit) return { state: "none" };
+  const [rowKey, row] = hit;
+  const refreshToken = String(row.refresh_token);
+  const ref = grokUserOf(row.key, row.user_id) || tokenRef(refreshToken || row.key);
+  const accountId = accountIdOf("grok", ref);
+  const expiresAt = Date.parse(typeof row.expires_at === "string" ? row.expires_at : "");
+  if (!Number.isFinite(expiresAt) || expiresAt - now > RENEW_BEFORE_MS) return { state: "fresh", accountId };
+  if (dead.has(hash(refreshToken))) return { state: "failed", accountId, error: "refresh token 已被官方拒绝", dead: true };
+  // 防止与 TokenPulse 托管账号库双主竞争消费同一个 refresh token
+  try {
+    if (readOfficialAccountStore().accounts.some((item) => item.kind === "grok" && !item.hidden && item.credential?.refreshToken === refreshToken)) {
+      return { state: "waiting", accountId };
+    }
+  } catch { /* 读不到账号库不影响继续检查进程 */ }
+  // 注意：Grok CLI 的 auth.json.lock / auth.json.commit.lock 是常驻 flock 文件，空闲时也不会删除，因此不能以文件存在判忙，只看进程。
+  if (await (deps.running ?? grokCliRunning)()) return { state: "waiting", accountId };
+  if (cliSwitchDepth.grok > 0 || readText(file) !== before) return { state: "waiting", accountId };
+
+  const result = await (deps.refresh ?? refreshCredential)(
+    "grok",
+    { token: row.key, expiresAt, refreshToken, issuer: row.oidc_issuer, clientId: row.oidc_client_id },
+    now,
+  );
+  const log = (ok: boolean, extra: Record<string, unknown> = {}) =>
+    logRenew({ at: now, kind: "grok", accountId, source: "cli", ok, ...extra });
+  if (!result.ok) {
+    if (result.permanent) dead.add(hash(refreshToken));
+    log(false, { status: result.status, code: result.code, error: result.error, permanent: result.permanent });
+    return { state: "failed", accountId, error: result.error, dead: result.permanent };
+  }
+  // 走网络这段时间文件变了：Grok CLI 启动后自己续过，或者用户重新登录了。以文件为准，不覆盖。
+  const latest = readText(file);
+  const current = parse(latest);
+  if (latest !== before || current?.[rowKey]?.refresh_token !== refreshToken) {
+    log(true, { note: "续期期间 CLI 凭据被改过，没有写回" });
+    return { state: "failed", accountId, error: "续期期间 CLI 凭据被改过" };
+  }
+  current[rowKey] = {
+    ...current[rowKey],
+    key: result.credential.token,
+    refresh_token: result.credential.refreshToken ?? refreshToken,
+    ...(result.credential.expiresAt != null ? { expires_at: new Date(result.credential.expiresAt).toISOString() } : {}),
+  };
+  try {
+    writeAtomic(file, before.includes("\n") ? JSON.stringify(current, null, 2) : JSON.stringify(current));
+  } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log(true, { note: "续上了但写回 CLI 凭据文件失败", error: message });
     return { state: "failed", accountId, error: "写回 CLI 凭据文件失败：" + message };
@@ -156,6 +248,34 @@ export async function claudeCodeRunning(): Promise<boolean> {
 export function isClaudeCodeProcess(name: string, exe: string, cmd: string) {
   if (/^claude\.exe$/i.test(name)) return !/\\WindowsApps\\Claude_|\\AnthropicClaude\\/i.test(exe);
   return /claude-code|@anthropic-ai[\\/]claude/i.test(cmd);
+}
+
+/** 有没有 Grok CLI（含 ACP agent / gork / ~/.grok/bin/agent）在跑。查不清楚时返回 true（宁可不续）。 */
+export async function grokCliRunning(): Promise<boolean> {
+  try {
+    if (process.platform === "win32") {
+      const script = "Get-CimInstance Win32_Process -Filter \"Name='grok.exe' or Name='gork.exe' or Name='agent.exe' or Name='node.exe' or Name='bun.exe'\" | ForEach-Object { [string]$_.Name + [char]9 + [string]$_.ExecutablePath + [char]9 + [string]$_.CommandLine }";
+      const out = await execText("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+      return out.split(/\r?\n/).some((line) => {
+        const [name = "", exe = "", ...rest] = line.split("\t");
+        return isGrokCliProcess(name, exe, rest.join("\t"));
+      });
+    }
+    const out = await execText("ps", ["-axo", "args="]);
+    return out.split("\n").some((line) => {
+      const trimmed = line.trim();
+      return /(^|\/)(grok|gork)(\s|$)/.test(trimmed) || /\.grok\/bin\/agent(\s|$)/.test(trimmed) || /@xai-official\/grok/.test(trimmed);
+    });
+  } catch {
+    return true;
+  }
+}
+
+/** Windows 上的一个进程是不是 Grok CLI。路径为空（查不到权限）的 grok.exe / gork.exe / agent.exe 保守按在运行处理。 */
+export function isGrokCliProcess(name: string, exe: string, cmd: string) {
+  if (/^(grok|gork)\.exe$/i.test(name)) return true;
+  if (/^agent\.exe$/i.test(name)) return !exe || /[\\/]\.grok[\\/]/i.test(exe);
+  return /@xai-official[\\/]grok|[\\/]\.grok[\\/]bin[\\/](grok|gork|agent)/i.test(cmd);
 }
 
 function execText(cmd: string, args: string[]) {

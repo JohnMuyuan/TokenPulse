@@ -20,6 +20,10 @@ export type HealthInputs = {
   drift: { appName: string; expectedName: string; liveName: string }[];
   /** 还指着本地地址、但路由 / 转发没在跑的工具（localRouteLeftovers）。 */
   leftovers: { appName: string; kind: "route" | "pass"; url: string }[];
+  /** Grok 官方登录下 config.toml 中残留的第三方 [model.*] 表。 */
+  grokResiduals?: { id: string; baseUrl: string; hasApiKey: boolean; hasEnvKey: boolean }[];
+  /** Grok 官方登录下本机 ~/.grok/auth.json 的登录状态。 */
+  grokCliAuth?: "ok" | "missing" | "expired" | "uninstalled";
   /** 本地路由：有没有工具要走它、在不在跑、端口能不能连上（没在跑时 listening 是 null）。 */
   route: { port: number; running: boolean; listening: boolean | null; users: string[] };
   readOnly: boolean;
@@ -82,6 +86,20 @@ export function buildHealthReport(input: HealthInputs, ms = 0): HealthReport {
   for (const [i, left] of input.leftovers.entries()) {
     add({ id: `leftover-${i}`, group: "tools", level: "bad", title: `${left.appName} 的配置还指向 TokenPulse 的${left.kind === "pass" ? "透明转发" : "本地路由"}，但它没在运行`, detail: `配置里的地址是 ${left.url}，现在这个工具连不上。常见原因是 TokenPulse 上次被强制结束，没来得及把配置改回去。到供应商页重新打开${left.kind === "pass" ? "透明转发" : "本地路由"}，或者切回官方登录。`, action: providers });
   }
+  if (input.grokResiduals?.length) {
+    const names = input.grokResiduals.map((item) => item.id).join("、");
+    const hasKey = input.grokResiduals.some((item) => item.hasApiKey || item.hasEnvKey);
+    add({
+      id: "grok-residuals",
+      group: "tools",
+      level: "warn",
+      title: "Grok 配置里残留了第三方模型表",
+      detail: hasKey
+        ? `config.toml 里还有第三方表（${names}）带有 API Key，会劫持对应型号并导致第三方工具误判为 API Key 登录、拉不到官方模型列表。可在供应商 → Grok CLI 页一键清理。`
+        : `config.toml 里还有第三方表（${names}），会劫持对应官方型号。可在供应商 → Grok CLI 页一键清理。`,
+      action: providers,
+    });
+  }
 
   const route = input.route;
   if (route.users.length) {
@@ -121,6 +139,25 @@ export function buildHealthReport(input: HealthInputs, ms = 0): HealthReport {
   else if (healthy) add({ id: "accounts", group: "accounts", level: "ok", title: `另外 ${healthy} 个官方账号的凭据正常` });
 
   for (const [i, idle] of input.autoSwitchIdle.entries()) add({ id: `auto-switch-${i}`, group: "accounts", level: "info", title: `${idle.cli} 的自动切换暂时不起作用`, detail: idle.reason, action: accountsPage });
+  if (input.grokCliAuth === "missing") {
+    add({
+      id: "grok-cli-missing",
+      group: "accounts",
+      level: "warn",
+      title: "Grok CLI 本机未登录",
+      detail: "供应商里选的是「Grok 官方」，但本机 ~/.grok/auth.json 为空，第三方工具和 CLI 会拉不到官方模型。可在设置 → 官方账号里一键切换 CLI 登录，或在终端运行 grok login。",
+      action: accountsPage,
+    });
+  } else if (input.grokCliAuth === "expired") {
+    add({
+      id: "grok-cli-expired",
+      group: "accounts",
+      level: "warn",
+      title: "Grok CLI 本机登录已过期",
+      detail: "供应商里选的是「Grok 官方」，但本机 ~/.grok/auth.json 里的凭据已过期。请先在终端运行一次 grok，或在设置 → 官方账号里一键切换 CLI 登录。",
+      action: accountsPage,
+    });
+  }
 
   /* ---- 网络 ---- */
   const proxy = input.proxy;

@@ -21,6 +21,7 @@ import { AGENT_APPS, AGENT_LABEL, NATIVE_UPSTREAM, POOL_KEY, POOL_OFFICIAL, POOL
 import { accountQuota, leftOf, LIMIT_HOLD_MS, orderPool, planPool, poolWeekRate, spent, type MemberQuota } from "./pool-order";
 import type { PoolDef } from "./pool-insight";
 import { readOfficialAccountStore, resolveAccountCredential } from "./accounts";
+import { isCursorGrokAuthEntry } from "./credentials";
 import { dataDir, dataFile, piDir, readJson, writeJson } from "./paths";
 
 type Endpoint = { baseUrl: string; apiKey: string; model: string; upstream: Upstream };
@@ -122,6 +123,10 @@ type PoolMemberView = PoolMember & {
   quota?: { fiveLeft: number | null; fiveResetAt: number | null; weekLeft: number | null; weekResetAt: number | null; left: number | null; at: number; limited: boolean } | null;
 };
 
+export type GrokResidualModel = { table: string; id: string; baseUrl: string; hasApiKey: boolean; hasEnvKey: boolean };
+export type GrokCliAuthState = "ok" | "missing" | "expired" | "uninstalled";
+export type GrokDiagnostic = { residualModels: GrokResidualModel[]; cliAuth: GrokCliAuthState };
+
 export type AgentView = {
   providers: ProviderView[];
   notice?: string;
@@ -130,6 +135,8 @@ export type AgentView = {
   logs: ProxyLog[];
   /** 透明转发：on = 开关开着；connected = 工具配置现在确实指着本机；blocked = 现在不能开的原因（能开是空的）。 */
   pass: Record<PassApp, PassView>;
+  /** Grok 官方登录模式下的配置与 CLI 登录诊断（残留第三方模型表、auth.json 缺失/过期）。 */
+  grokDiagnostic: GrokDiagnostic;
 };
 
 const CLAUDE_TOP = ["apiKeyHelper", "apiBaseUrl", "primaryModel", "smallFastModel", "apiKey", "model", "fallbackModel", "modelOverrides", "advisorModel", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh"];
@@ -356,6 +363,7 @@ export function agentView(): AgentView {
       try { connected = on && passIsOurs(app); blocked = on ? "" : passBlocked(store, app); } catch (error) { blocked = error instanceof Error ? error.message : "读不了工具配置"; }
       return [app, { on, connected, blocked }];
     })) as Record<PassApp, PassView>,
+    grokDiagnostic: grokDiagnostic(),
   };
 }
 
@@ -1885,8 +1893,140 @@ function writeGrok(provider: Provider, baseUrl: string, apiKey: string, _proxy: 
     if (foreign && declared && declared !== model) setTableKey(blocks, own, "model", quote(model));
   }
   dropEmptyTable(blocks, 'model.' + GROK_TABLE);
-  writeText(file, stringifyToml(blocks));
+  const next = stringifyToml(blocks);
+  writeText(file, next);
+  if (provider.official || !baseUrl) {
+    const residuals = grokResidualModels(next);
+    if (residuals.length) {
+      configNotice = [
+        configNotice,
+        `检测到 Grok 配置里还有残留的第三方模型表（${residuals.map((item) => item.id).join("、")}），可能劫持对应型号或导致第三方工具误判为 API Key 登录；可在「Grok CLI」页一键清理。`,
+      ].filter(Boolean).join(" ");
+    }
+  }
   if (!provider.official && baseUrl && !configPreviewing()) dismissGrokCampaigns();
+}
+
+/**
+ * 检测 ~/.grok/config.toml 中残留的非 tokenpulse_route 第三方 [model.*] 表：
+ * 只要表里带有 api_key / env_key（会触发 Grok CLI ACP 误判为 xai.api_key 认证）
+ * 或非透明转发的第三方 base_url（会劫持内置官方型号），就列出来供界面与体检提示或一键清理。
+ */
+export function grokResidualModels(text?: string): GrokResidualModel[] {
+  const source = text ?? readText(grokFile());
+  if (!source.trim()) return [];
+  let blocks: Block[];
+  try { blocks = parseToml(source); } catch { return []; }
+  const out: GrokResidualModel[] = [];
+  for (const block of blocks) {
+    if (!block.header) continue;
+    let name: string;
+    try { name = headerName(block.header); } catch { continue; }
+    if (!name.startsWith("model.") || name === "model." + GROK_TABLE) continue;
+    const raw = name.slice("model.".length);
+    const id = raw.startsWith('"') ? unquote(raw) : raw;
+    if (!id || tableName("model", id) !== name) continue;
+    const baseUrl = notPass(readKey(block.lines, "base_url") || "").trim();
+    const hasApiKey = Boolean((readKey(block.lines, "api_key") || "").trim());
+    const envVal = readValue(block.lines, "env_key");
+    const hasEnvKey = typeof envVal === "string"
+      ? Boolean(envVal.trim())
+      : Array.isArray(envVal)
+        ? envVal.some((item) => typeof item === "string" && Boolean(item.trim()))
+        : false;
+    if (baseUrl || hasApiKey || hasEnvKey) out.push({ table: name, id, baseUrl, hasApiKey, hasEnvKey });
+  }
+  return out;
+}
+
+/** 只读检查本机 Grok CLI 凭据文件（~/.grok/auth.json）状态，口径与 grokFile() 目录保持一致。 */
+export function grokCliAuthState(now = Date.now()): GrokCliAuthState {
+  const dir = path.dirname(grokFile());
+  if (!fs.existsSync(dir)) return "uninstalled";
+  const file = path.join(dir, "auth.json");
+  let parsed: unknown;
+  try { parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); } catch { return "missing"; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "missing";
+  const rows = Object.entries(parsed as Record<string, unknown>)
+    .filter(([scopeKey, row]) => !isCursorGrokAuthEntry(scopeKey, row))
+    .map(([, row]) => row)
+    .filter((row): row is Record<string, unknown> => {
+      if (!row || typeof row !== "object") return false;
+      const key = (row as Record<string, unknown>).key;
+      return typeof key === "string" && Boolean(key.trim());
+    });
+  if (!rows.length) return "missing";
+  const fresh = rows.some((row) => {
+    const exp = Date.parse(typeof row.expires_at === "string" ? row.expires_at : "");
+    return !Number.isFinite(exp) || exp >= now + 30_000;
+  });
+  return fresh ? "ok" : "expired";
+}
+
+function grokDiagnostic(): GrokDiagnostic {
+  try {
+    return { residualModels: grokResidualModels(), cliAuth: grokCliAuthState() };
+  } catch {
+    return { residualModels: [], cliAuth: "uninstalled" };
+  }
+}
+
+/** 删除一个 TOML 表块，保留紧贴在下一张表上方的注释行。 */
+function removeTomlBlock(blocks: Block[], index: number) {
+  const [removed] = blocks.splice(index, 1);
+  const firstComment = removed.lines.findIndex((line) => line.trim().startsWith("#"));
+  if (firstComment >= 0 && index > 0) {
+    const trailing = removed.lines.slice(firstComment);
+    if (trailing.every((line) => !line.trim() || line.trim().startsWith("#"))) {
+      const prev = blocks[index - 1];
+      if (prev.lines.length && prev.lines[prev.lines.length - 1] !== "") prev.lines.push("");
+      prev.lines.push(...trailing);
+    }
+  }
+}
+
+/** 一键清理 ~/.grok/config.toml 里残留的第三方 [model.*] 表（走配置事务与备份；若 [models].default 指着被删的表也一并清掉）。 */
+export function cleanGrokResidualModels() {
+  return syncMutation(() => {
+    const file = grokFile();
+    const text = readText(file);
+    const residuals = grokResidualModels(text);
+    if (!residuals.length) return { removed: [] as string[], message: "Grok 配置里没有残留的第三方模型表。" };
+    const store = load();
+    const wasOwned = stillOwned(store, "grok");
+    const blocks = parseToml(text);
+    const removeTables = new Set(residuals.map((item) => item.table));
+    const removePrefixes = residuals.map((item) => item.table + ".");
+    const removeIds = new Set(residuals.map((item) => item.id));
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const header = blocks[i].header;
+      if (!header) continue;
+      let name: string;
+      try { name = headerName(header); } catch { continue; }
+      if (removeTables.has(name) || removePrefixes.some((prefix) => name.startsWith(prefix))) {
+        removeTomlBlock(blocks, i);
+      }
+    }
+    const models = blocks.find((block) => block.header && headerName(block.header) === "models");
+    if (models) {
+      const def = readKey(models.lines, "default");
+      if (def && removeIds.has(def)) {
+        upsertKey(models.lines, "default", null);
+        dropEmptyTable(blocks, "models");
+      }
+    }
+    writeText(file, stringifyToml(blocks));
+    if (wasOwned) {
+      store.owned.grok = snapshotFiles("grok");
+      save(store);
+    }
+    const ids = residuals.map((item) => item.id);
+    return {
+      removed: ids,
+      message: `已清理 Grok 残留模型表（${ids.join("、")}）。请重新打开 Grok 或第三方工具让配置生效。`,
+      restart: true,
+    };
+  });
 }
 
 const CATALOG_REJECTED = '本机的 Codex 读不了 TokenPulse 生成的模型目录（多半是 Codex 更新后格式变了），这次没有写入模型目录：Codex 能正常使用，模型列表和思考等级用它自带的。请更新 TokenPulse。';

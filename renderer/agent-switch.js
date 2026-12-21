@@ -187,7 +187,7 @@
     }
   }
   function sig(data) {
-    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.codexFastMode, p.isFullUrl, p.commonConfigEnabled, p.endpointAutoSelect, p.promptCacheKey, p.promptCacheRouting, p.dailyLimitUsd, p.monthlyLimitUsd, p.envOverrides, p.requestHeaders, p.requestBody, p.thinking, p.supportsImage, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass]);
+    return JSON.stringify([data.readOnly, data.providers.map(p => [p.id, p.name, p.active, p.direct, p.failover, p.baseUrl, p.model, p.upstream, p.keyHint, p.notes, p.sort, p.slots, p.desktopMode, p.contextWindow, p.codexContextWindow, p.codexAutoCompact, p.codexFastMode, p.isFullUrl, p.commonConfigEnabled, p.endpointAutoSelect, p.promptCacheKey, p.promptCacheRouting, p.dailyLimitUsd, p.monthlyLimitUsd, p.envOverrides, p.requestHeaders, p.requestBody, p.thinking, p.supportsImage, p.icon, p.avatar ? p.avatar.length : 0, p.pool]), data.proxy.apps, data.proxy.running, data.proxy.port, data.health, (data.logs || []).length && data.logs[0]?.at, data.pass, data.grokDiagnostic]);
   }
 
   /* ---------------- 整体结构 ---------------- */
@@ -295,6 +295,7 @@
       el('div', { class: 'pv-app-card-foot' }, [
         el('span', { text: `${providersOf(a.id).length} 家供应商` }),
         routed && queue.length > 1 ? el('span', { text: `故障转移 ${queue.length - 1} 家备用` }) : null,
+        ...grokCardTags(a.id, cur, routed),
         el('span', { class: 'pv-go' }, [icon('arrow')]),
       ]),
     ]);
@@ -321,6 +322,7 @@
     const out = [
       head(a.name, routed ? `本地路由开着：${a.name} 连 ${routeAddress(app)}，由 TokenPulse 转发给下面选中的供应商。` : `直连：${a.name} 的配置里写的就是当前供应商的地址。`, actions, appMark(app, 'pv-head-avatar')),
       cur ? currentCard(cur, routed) : el('div', { class: 'pv-current empty' }, [el('b', { text: '没有识别到当前供应商' }), el('p', { text: '工具当前连接未与已保存的地址、密钥、接口和模型匹配。可以导入现有配置，或明确启用下面的一家。' })]),
+      ...grokAlerts(app, cur, routed),
       el('div', { class: 'pv-list-head' }, [el('h3', { text: '其他供应商' }), el('small', { text: '拖动左边的把手调整顺序；本地路由的故障转移按这个顺序依次尝试加入了备用的供应商。' })]),
       list,
     ];
@@ -348,6 +350,59 @@
       p.pool ? memberChips(p) : null,
       p.notes ? el('p', { class: 'pv-notes', text: p.notes, translate: 'no' }) : null,
     ]);
+  }
+  function grokCardTags(app, cur, routed) {
+    if (app !== 'grok' || !cur?.official || routed) return [];
+    const diag = view?.grokDiagnostic;
+    if (!diag) return [];
+    const tags = [];
+    if (diag.residualModels?.length) tags.push(el('span', { class: 'pv-tag warn', text: '残留模型表' }));
+    if (diag.cliAuth === 'missing') tags.push(el('span', { class: 'pv-tag warn', text: 'CLI 未登录' }));
+    else if (diag.cliAuth === 'expired') tags.push(el('span', { class: 'pv-tag warn', text: 'CLI 已过期' }));
+    return tags;
+  }
+  function grokAlerts(app, cur, routed) {
+    if (app !== 'grok' || !cur?.official || routed) return [];
+    const diag = view?.grokDiagnostic;
+    if (!diag) return [];
+    const out = [];
+    if (diag.residualModels?.length) {
+      const names = diag.residualModels.map(item => item.id).join('、');
+      const hasKey = diag.residualModels.some(item => item.hasApiKey || item.hasEnvKey);
+      const cleanBtn = button('清理残留模型表', cleanGrokResiduals, 'btn');
+      cleanBtn.dataset.action = 'clean-grok-residuals';
+      out.push(el('section', { class: 'pv-alert' }, [
+        el('div', { class: 'pv-alert-body' }, [
+          el('b', { text: '检测到残留的第三方模型表' }),
+          el('small', {
+            text: hasKey
+              ? `config.toml 里还有第三方表（${names}）带有 API Key，会劫持对应型号并导致第三方工具误判为 API Key 登录、拉不到官方模型列表。`
+              : `config.toml 里还有第三方表（${names}），会劫持对应官方型号。`,
+          }),
+        ]),
+        el('div', { class: 'pv-alert-actions' }, [cleanBtn]),
+      ]));
+    }
+    if (diag.cliAuth === 'missing' || diag.cliAuth === 'expired') {
+      const goBtn = button('去设置 → 官方账号', () => { if (typeof openSettings === 'function') openSettings('accounts'); }, 'btn');
+      goBtn.dataset.action = 'open-grok-accounts';
+      out.push(el('section', { class: 'pv-alert' }, [
+        el('div', { class: 'pv-alert-body' }, [
+          el('b', { text: diag.cliAuth === 'missing' ? 'Grok CLI 本机未登录' : 'Grok CLI 本机登录已过期' }),
+          el('small', {
+            text: diag.cliAuth === 'missing'
+              ? '供应商里选的是「Grok 官方」，但本机 ~/.grok/auth.json 为空，第三方工具和 CLI 会拉不到官方模型。可在设置 → 官方账号里一键切换 CLI 登录，或在终端运行 grok login。'
+              : '供应商里选的是「Grok 官方」，但本机 ~/.grok/auth.json 里的凭据已过期。请先在终端运行一次 grok，或在设置 → 官方账号里一键切换 CLI 登录。',
+          }),
+        ]),
+        el('div', { class: 'pv-alert-actions' }, [goBtn]),
+      ]));
+    }
+    return out;
+  }
+  async function cleanGrokResiduals() {
+    if (!api.agentCleanGrokResiduals) return;
+    await run(() => api.agentCleanGrokResiduals(), r => r.result?.message || '已清理 Grok 残留模型表。', '正在清理 Grok 残留模型表…');
   }
   function fact(label, value, raw) { return el('div', { class: 'pv-fact' }, [el('small', { text: label }), el('span', { text: value, translate: raw ? 'no' : null })]); }
 
