@@ -1569,8 +1569,8 @@
       build();
       drawList();
       if (!S.loaded) loadList();
-      // 列表放了半分钟以上再悄悄刷新一遍（有索引缓存，几十毫秒）；对话区不跟着重画，免得打断阅读
-      else if (Date.now() - S.listAt > 30000) loadList(false, true);
+      // 列表放了一分钟以上再悄悄刷新一遍（有索引缓存，几十毫秒）；对话区不跟着重画，免得打断阅读
+      else if (Date.now() - S.listAt > 60000) loadList(false, true);
       if (!N.drawn) {
         N.drawn = true;
         if (S.key && !S.detail) {

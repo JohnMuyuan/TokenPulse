@@ -279,3 +279,218 @@ test('i18n skips building EN dictionary and regex patterns in Chinese mode until
   assert.equal(zhSandbox.PulseI18n.t('总览'), 'Overview');
   assert.equal(zhSandbox.PulseI18n._loaded(), true);
 });
+
+test('antigravitySwarmMeta skips re-statting settled historical brain subagents and daemon hub cache avoids re-reading', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-perf-agy-'));
+  const agyDir = path.join(dir, 'agy');
+  const oldSubDir = path.join(agyDir, 'brain', 'old-conv', '.system_generated', 'subagents');
+  const hotSubDir = path.join(agyDir, 'brain', 'hot-conv', '.system_generated', 'subagents');
+  const daemonDir = path.join(agyDir, 'daemon');
+  fs.mkdirSync(oldSubDir, { recursive: true });
+  fs.mkdirSync(hotSubDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+  try {
+    const oldTime = new Date(Date.now() - 2 * 3600_000);
+    for (let i = 0; i < 20; i++) {
+      const f = path.join(oldSubDir, `old-sub-${i}.json`);
+      fs.writeFileSync(f, JSON.stringify({ conversationId: `old-sub-${i}`, state: 'COMPLETED', subagentDescriptor: { typeName: 'research' } }));
+      fs.utimesSync(f, oldTime, oldTime);
+    }
+    fs.utimesSync(oldSubDir, oldTime, oldTime);
+    fs.writeFileSync(path.join(hotSubDir, 'hot-sub-1.json'), JSON.stringify({ conversationId: 'hot-sub-1', state: 'RUNNING', subagentDescriptor: { typeName: 'research' } }));
+
+    for (let i = 0; i < 10; i++) {
+      fs.writeFileSync(path.join(daemonDir, `hub_${10000 + i}.json`), JSON.stringify({ pid: 999990 + i, httpPort: 10000 + i, csrfToken: 'tok' }));
+    }
+
+    const agy = require('../build/core/antigravity.js');
+    agy.invalidateAntigravitySwarmCache();
+    agy.clearAntigravityHubCache();
+
+    // Cold scan populates caches
+    const meta1 = agy.antigravitySwarmMeta([agyDir]);
+    assert.equal(meta1.descriptorsById.size, 21);
+
+    // Warm scan must skip statSync on the 20 settled historical subagents
+    const origStat = fs.statSync;
+    const origReaddir = fs.readdirSync;
+    const origRead = fs.readFileSync;
+    let statCalls = 0;
+    let readdirCalls = 0;
+    let readCalls = 0;
+    fs.statSync = function (...a) { statCalls++; return origStat.apply(this, a); };
+    fs.readdirSync = function (...a) { readdirCalls++; return origReaddir.apply(this, a); };
+    fs.readFileSync = function (...a) { readCalls++; return origRead.apply(this, a); };
+    try {
+      const meta2 = agy.antigravitySwarmMeta([agyDir]);
+      assert.equal(meta2.descriptorsById.size, 21);
+      assert.ok(statCalls < 10, `历史空闲 brain 应跳过子文件 statSync，实际 statCalls=${statCalls}`);
+      assert.equal(readdirCalls, 0, '历史与未变动 subagents 目录不应重复 readdirSync');
+      assert.equal(readCalls, 0);
+
+      // Hub cache: first call reads 10 files, second call reads 0 files
+      agy.antigravityHub([agyDir], new Set());
+      readCalls = 0;
+      statCalls = 0;
+      agy.antigravityHub([agyDir], new Set());
+      assert.equal(readCalls, 0, 'daemon/hub_*.json 命中目录缓存时不应重复 readFileSync');
+      assert.ok(statCalls <= 2, `daemon 目录缓存命中时不应逐文件 statSync，实际 statCalls=${statCalls}`);
+    } finally {
+      fs.statSync = origStat;
+      fs.readdirSync = origReaddir;
+      fs.readFileSync = origRead;
+    }
+    agy.invalidateAntigravitySwarmCache();
+    agy.clearAntigravityHubCache();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('request-log incremental month cache handles tail appends, compaction rewrites, and rawFilter', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-perf-req-'));
+  const prev = process.env.TOKENPULSE_DATA_DIR;
+  process.env.TOKENPULSE_DATA_DIR = dir;
+  try {
+    const reqDir = path.join(dir, 'requests');
+    fs.mkdirSync(reqDir, { recursive: true });
+    const t1 = new Date(2026, 10, 10, 12, 0, 0).getTime();
+    const t2 = new Date(2026, 10, 11, 12, 0, 0).getTime();
+    const file = path.join(reqDir, '2026-11.jsonl');
+    fs.writeFileSync(
+      file,
+      [
+        { id: 'r1', at: t1, kind: 'claude-code', file: 'f1', model: 'claude-sonnet-4-6', input: 100, output: 20, cacheRead: 0, cacheWrite: 0, reasoning: 0, costUsd: 0.01, calls: 1 },
+        { id: 'r2', at: t1, kind: 'antigravity', file: 'f2', model: 'gemini-3-pro', input: 200, output: 30, cacheRead: 0, cacheWrite: 0, reasoning: 0, costUsd: 0.02, calls: 1 },
+      ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    );
+    const { queryRequests, appendRequests, compactRequests, clearRequestLogCaches } = require('../build/core/request-log.js');
+    clearRequestLogCaches();
+
+    const q1 = queryRequests({ from: '2026-11-01', to: '2026-11-30', source: 'all', status: 'all', search: '', sort: 'time', page: 0, pageSize: 10, all: true, skipSessionMeta: true });
+    assert.equal(q1.total, 2);
+
+    // Tail append should be picked up incrementally
+    appendRequests([
+      { id: 'r3', at: t2, kind: 'deepseek-harness', file: 'f3', model: 'deepseek-chat', input: 300, output: 40, cacheRead: 0, cacheWrite: 0, reasoning: 0, costUsd: 0.01, calls: 1 },
+      { id: 'r1', at: t1, kind: 'claude-code', file: 'f1', model: 'claude-sonnet-4-6', input: 999, output: 20, cacheRead: 0, cacheWrite: 0, reasoning: 0, costUsd: 0.05, calls: 1 },
+    ]);
+    const q2 = queryRequests({ from: '2026-11-01', to: '2026-11-30', source: 'all', status: 'all', search: '', sort: 'time', page: 0, pageSize: 10, all: true, skipSessionMeta: true });
+    assert.equal(q2.total, 3);
+    assert.equal(q2.rows.find((r) => r.key === 'claude-code\u0000r1').input, 999, '增量尾读应覆盖重复键为最新记录');
+
+    // rawFilter skips unrelated rows before toRow()
+    const qDs = queryRequests({
+      from: '2026-11-01', to: '2026-11-30', source: 'all', status: 'all', search: '', sort: 'time', page: 0, pageSize: 10, all: true, skipSessionMeta: true,
+      rawFilter: (raw) => raw.kind === 'deepseek-harness',
+    });
+    assert.equal(qDs.total, 1);
+    assert.equal(qDs.rows[0].model, 'deepseek-chat');
+
+    // compactRequests rewrites file cleanly and invalidates stale head/size cache
+    compactRequests();
+    const q3 = queryRequests({ from: '2026-11-01', to: '2026-11-30', source: 'all', status: 'all', search: '', sort: 'time', page: 0, pageSize: 10, all: true, skipSessionMeta: true });
+    assert.equal(q3.total, 3);
+    assert.equal(q3.rows.find((r) => r.key === 'claude-code\u0000r1').input, 999);
+    clearRequestLogCaches();
+  } finally {
+    if (prev === undefined) delete process.env.TOKENPULSE_DATA_DIR;
+    else process.env.TOKENPULSE_DATA_DIR = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AntigravityQuota offloads 30d JSONL scan via loadRows, deduplicates concurrent calls, and caches by stamp', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-perf-agy-offload-'));
+  const agyDir = path.join(dir, 'agy');
+  fs.mkdirSync(agyDir, { recursive: true });
+  const prevData = process.env.TOKENPULSE_DATA_DIR;
+  const prevAgy = process.env.TOKENPULSE_ANTIGRAVITY_DIR;
+  process.env.TOKENPULSE_DATA_DIR = dir;
+  process.env.TOKENPULSE_ANTIGRAVITY_DIR = agyDir;
+  try {
+    const { AntigravityQuota } = require('../build/main/antigravity-quota.js');
+    let loadRowsCalls = 0;
+    let syncRecentCalls = 0;
+    const q = new AntigravityQuota({
+      loadRows: async () => {
+        loadRowsCalls++;
+        await new Promise((r) => setTimeout(r, 15));
+        return [];
+      },
+    });
+    const origRecent = q.recentRows.bind(q);
+    q.recentRows = (...args) => { syncRecentCalls++; return origRecent(...args); };
+
+    // Concurrent stateAsync + timelineAsync + speedAsync should coalesce into 1 worker call and 0 sync scans on main
+    await Promise.all([q.stateAsync(), q.timelineAsync({ days: 7 }), q.speedAsync(7)]);
+    assert.equal(loadRowsCalls, 1, '并发异步查询应合并为单次 worker 加载');
+    // Subsequent call within 5 min with unchanged files hits cache (0 extra worker calls)
+    await q.stateAsync();
+    assert.equal(loadRowsCalls, 1, '文件未变化时应命中 5 分钟签名缓存');
+    // sync recentRows is called inside state() ONLY after rowCache is already warm (so it returns immediately without scanning)
+    assert.ok(syncRecentCalls >= 1);
+    q.trimMemory();
+    await q.stateAsync();
+    assert.equal(loadRowsCalls, 2, 'trimMemory 清空缓存后下次应重新通过 worker 加载');
+    q.stop();
+  } finally {
+    if (prevData === undefined) delete process.env.TOKENPULSE_DATA_DIR;
+    else process.env.TOKENPULSE_DATA_DIR = prevData;
+    if (prevAgy === undefined) delete process.env.TOKENPULSE_ANTIGRAVITY_DIR;
+    else process.env.TOKENPULSE_ANTIGRAVITY_DIR = prevAgy;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Live2D actionClips switch to lazy mode above budget and skip redundant GPU uploads on identical video frames', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-perf-l2d-'));
+  try {
+    const live2dDir = path.join(dir, 'live2d');
+    const clipsDir = path.join(live2dDir, 'clips');
+    fs.mkdirSync(clipsDir, { recursive: true });
+    fs.writeFileSync(path.join(live2dDir, 'm.moc3'), Buffer.concat([Buffer.from('MOC3'), Buffer.alloc(16)]));
+    fs.writeFileSync(path.join(live2dDir, 'tex.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]));
+    fs.writeFileSync(path.join(live2dDir, 'm.model3.json'), JSON.stringify({
+      Version: 3,
+      FileReferences: { Moc: 'm.moc3', Textures: ['tex.png'] },
+    }));
+    // Create 3 clips totaling > LIVE2D_EAGER_CLIPS_MAX_BYTES (4 MB)
+    const webmHead = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84]), Buffer.from('webm')]);
+    const bigClip = Buffer.concat([webmHead, Buffer.alloc(2 * 1024 * 1024)]);
+    for (const name of ['a.webm', 'b.webm', 'c.webm']) fs.writeFileSync(path.join(clipsDir, name), bigClip);
+    const { readStoredLive2dBundle, LIVE2D_EAGER_CLIPS_MAX_BYTES } = require('../build/core/pet-live2d.js');
+    assert.equal(LIVE2D_EAGER_CLIPS_MAX_BYTES, 4 * 1024 * 1024);
+    const bundle = readStoredLive2dBundle(dir, {
+      model: 'm.model3.json',
+      actionClips: {
+        a: { file: 'clips/a.webm', durationMs: 1000 },
+        b: { file: 'clips/b.webm', durationMs: 1000 },
+        c: { file: 'clips/c.webm', durationMs: 1000 },
+      },
+    });
+    assert.equal(bundle.actionClips.a.lazy, true, '超过 4 MB 预算的动作视频应改为按需懒加载');
+    assert.equal(bundle.actionClips.a.data, undefined, '懒加载动作视频启动时不应携带全量字节');
+
+    // Verify _clipNeedsTexUpload returns false when video is playing but frame has not advanced
+    const live2dCode = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'pet-live2d.js'), 'utf8');
+    const sb = { window: {}, console, performance, Math, Date, Set, Map, Float32Array, Uint8Array, Uint16Array, Array, Object, Number, String, Boolean, Promise, RegExp, Error, JSON, isFinite, isNaN };
+    sb.window = sb;
+    vm.runInNewContext(live2dCode, sb);
+    const view = new sb.PulsePetLive2d.Live2dView({ width: 100, height: 100, getContext: () => null });
+    const fakeClip = {
+      failed: false,
+      uploaded: true,
+      lastFrameTime: 1.25,
+      presentedFrames: 10,
+      uploadedFrame: 10,
+      rvfcActive: true,
+      video: { readyState: 4, videoWidth: 200, seeking: false, paused: false, currentTime: 1.25 },
+    };
+    assert.equal(view._clipNeedsTexUpload(fakeClip), false, '视频未换帧时不应重复 texImage2D 上传');
+    fakeClip.presentedFrames = 11;
+    assert.equal(view._clipNeedsTexUpload(fakeClip), true, '视频真实推进到下一帧时应触发上传');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

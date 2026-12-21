@@ -34,6 +34,24 @@ function runTask(data: Record<string, any>) {
   if (data.sessions === "search") {
     return searchSessions(data.query, data.kind);
   }
+  if (data.agyRows) {
+    const { from, to, since, until } = data.agyRows as { from: string; to: string; since: number; until: number };
+    const res = queryRequests({
+      from,
+      to,
+      since,
+      until,
+      source: "Antigravity",
+      status: "all",
+      search: "",
+      sort: "time",
+      page: 0,
+      pageSize: 1,
+      all: true,
+      skipSessionMeta: true,
+    });
+    return [...res.rows].sort((a, b) => a.at - b.at);
+  }
   if (data.query) {
     // 请求流水查询：按月读文件、现算核验，同样放在 worker 里
     return queryRequests(data.query);

@@ -166,6 +166,7 @@ contextBridge.exposeInMainWorld("tokenpulse", {
     onIdle: (handler: (seconds: number) => void) => { const listener = (_event: unknown, seconds: number) => handler(Number(seconds) || 0); ipcRenderer.on("desk-pet-idle", listener); return () => ipcRenderer.off("desk-pet-idle", listener); },
     onCursor: (handler: (rel: { x: number; y: number; cx?: number; cy?: number; mx?: number; my?: number }) => void) => { const listener = (_event: unknown, rel: { x: number; y: number; cx?: number; cy?: number; mx?: number; my?: number }) => handler(rel); ipcRenderer.on("desk-pet-cursor", listener); return () => ipcRenderer.off("desk-pet-cursor", listener); },
     onInput: (handler: (input: unknown) => void) => { const listener = (_event: unknown, input: unknown) => handler(input); ipcRenderer.on("desk-pet-input", listener); return () => ipcRenderer.off("desk-pet-input", listener); },
+    onPaused: (handler: (paused: boolean) => void) => { const listener = (_event: unknown, paused: unknown) => handler(paused === true); ipcRenderer.on("desk-pet-paused", listener); return () => ipcRenderer.off("desk-pet-paused", listener); },
     bubbleData: () => ipcRenderer.invoke("desk-pet:bubble-data"),
     bubbleSize: (width: number, height: number) => ipcRenderer.send("desk-pet:bubble-size", width, height),
     bubbleAction: (action: "close" | "sessions", value?: string) => ipcRenderer.send("desk-pet:bubble-action", action, value),

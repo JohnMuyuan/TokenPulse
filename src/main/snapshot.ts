@@ -4,7 +4,7 @@ import type { PoolQuery } from "../core/pool-insight";
 import path from "path";
 import { Worker } from "worker_threads";
 import type { Snapshot } from "../core/report";
-import type { RequestPage, RequestQuery } from "../core/request-log";
+import type { RequestPage, RequestQuery, RequestRow } from "../core/request-log";
 import type { SessionDetail, SessionSummary } from "../core/sessions";
 import type { SearchResult } from "../core/session-search";
 
@@ -12,18 +12,24 @@ import type { SearchResult } from "../core/session-search";
  * 扫描与查询隔离执行器：
  *
  * 在 Electron 运行时使用单个短空闲复用的 `utilityProcess`（独立 OS 进程）：
- * - 连续查询/刷新复用同一进程，免去反复冷启动开销，并天然串行化并发大查询（避免多份 40 MB 流水同时拉高峰值）；
- * - 空闲 3 秒无在途任务即自动退出，由操作系统 100% 回收全部内存，绝不在主进程残留 V8/原生堆碎片。
+ * - 连续切专区/刷新复用同一进程及其增量月缓存，免去每 3 秒冷启动进程与清零缓存的卡顿；
+ * - 默认空闲 90 秒无在途任务自动退出，或由主进程在隐藏到托盘 / 内存修剪时主动调用 releaseScanWorker() 提前回收，
+ *   由操作系统 100% 回收全部内存，绝不在主进程残留 V8/原生堆碎片。
  * - 非 Electron 环境（如 Node 单测）回退到一次性 `worker_threads.Worker`。
  */
-const UTILITY_IDLE_MS = 3_000;
+const DEFAULT_UTILITY_IDLE_MS = 90_000;
+function utilityIdleMs(): number {
+  const raw = Number(process.env.TOKENPULSE_SCAN_WORKER_IDLE_MS);
+  return Number.isFinite(raw) && raw >= 500 ? raw : DEFAULT_UTILITY_IDLE_MS;
+}
 type PendingTask = { resolve: (value: unknown) => void; reject: (error: Error) => void };
-let utilityChild: Electron.UtilityProcess | null = null;
+type UtilitySlot = { child: Electron.UtilityProcess; pending: Map<number, PendingTask> };
+let utilitySlot: UtilitySlot | null = null;
 let utilityEnvSig = "";
 let utilityNextId = 1;
 let utilityIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let utilityQuitHooked = false;
-const utilityPending = new Map<number, PendingTask>();
+let releaseWhenIdle = false;
 
 function envSignature() {
   return [
@@ -48,21 +54,36 @@ function clearUtilityIdleTimer() {
 
 function shutdownUtilityProcess() {
   clearUtilityIdleTimer();
-  const child = utilityChild;
-  utilityChild = null;
+  releaseWhenIdle = false;
+  const slot = utilitySlot;
+  utilitySlot = null;
   utilityEnvSig = "";
-  if (!child) return;
-  try { child.postMessage({ shutdown: true }); } catch { /* ignore */ }
-  try { child.kill(); } catch { /* ignore */ }
+  if (!slot) return;
+  try { slot.child.postMessage({ shutdown: true }); } catch { /* ignore */ }
+  try { slot.child.kill(); } catch { /* ignore */ }
+}
+
+/** 窗口隐藏到托盘或空闲修剪时提前退出空闲扫描进程，100% 归还 OS 内存；若有在途任务则等其完成后立刻退出。 */
+export function releaseScanWorker() {
+  if (!utilitySlot) return;
+  if (utilitySlot.pending.size === 0) {
+    shutdownUtilityProcess();
+  } else {
+    releaseWhenIdle = true;
+  }
 }
 
 function scheduleUtilityIdleShutdown() {
   clearUtilityIdleTimer();
-  if (!utilityChild || utilityPending.size > 0) return;
+  if (!utilitySlot || utilitySlot.pending.size > 0) return;
+  if (releaseWhenIdle) {
+    shutdownUtilityProcess();
+    return;
+  }
   utilityIdleTimer = setTimeout(() => {
     utilityIdleTimer = null;
-    if (utilityPending.size === 0) shutdownUtilityProcess();
-  }, UTILITY_IDLE_MS);
+    if (utilitySlot && utilitySlot.pending.size === 0) shutdownUtilityProcess();
+  }, utilityIdleMs());
   utilityIdleTimer.unref?.();
 }
 
@@ -82,50 +103,53 @@ function runInUtilityProcess<T>(workerPath: string, workerData: Record<string, u
   }
 
   const sig = envSignature();
-  if (utilityChild && utilityEnvSig !== sig && utilityPending.size === 0) {
+  if (utilitySlot && utilityEnvSig !== sig && utilitySlot.pending.size === 0) {
     shutdownUtilityProcess();
   }
   clearUtilityIdleTimer();
+  releaseWhenIdle = false;
 
-  if (!utilityChild) {
+  if (!utilitySlot) {
     const child = electronMod.utilityProcess.fork(workerPath, [], {
       env: { ...process.env },
       serviceName: "TokenPulse Scan Worker",
     });
-    utilityChild = child;
+    const slot: UtilitySlot = { child, pending: new Map<number, PendingTask>() };
+    utilitySlot = slot;
     utilityEnvSig = sig;
     child.on("message", (msg: unknown) => {
       const packet = msg as { id?: number; ok?: boolean; result?: unknown; error?: string } | null;
       if (!packet || typeof packet !== "object" || typeof packet.id !== "number") return;
-      const task = utilityPending.get(packet.id);
+      const task = slot.pending.get(packet.id);
       if (!task) return;
-      utilityPending.delete(packet.id);
+      slot.pending.delete(packet.id);
       if (packet.ok) task.resolve(packet.result);
       else task.reject(new Error(packet.error || "统计进程执行失败"));
-      if (utilityPending.size === 0) scheduleUtilityIdleShutdown();
+      if (utilitySlot === slot && slot.pending.size === 0) scheduleUtilityIdleShutdown();
     });
     child.once("exit", (code) => {
-      if (utilityChild === child) {
+      if (utilitySlot === slot) {
         clearUtilityIdleTimer();
-        utilityChild = null;
+        utilitySlot = null;
         utilityEnvSig = "";
       }
-      if (utilityPending.size > 0) {
+      if (slot.pending.size > 0) {
         const err = new Error(`统计进程提前退出 (${code})`);
-        for (const task of utilityPending.values()) task.reject(err);
-        utilityPending.clear();
+        for (const task of slot.pending.values()) task.reject(err);
+        slot.pending.clear();
       }
     });
   }
 
+  const activeSlot = utilitySlot!;
   return new Promise<T>((resolve, reject) => {
     const id = utilityNextId++;
-    utilityPending.set(id, { resolve: resolve as (value: unknown) => void, reject });
+    activeSlot.pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
     try {
-      utilityChild!.postMessage({ id, data: workerData });
+      activeSlot.child.postMessage({ id, data: workerData });
     } catch (error) {
-      utilityPending.delete(id);
-      shutdownUtilityProcess();
+      activeSlot.pending.delete(id);
+      if (utilitySlot === activeSlot) shutdownUtilityProcess();
       reject(error instanceof Error ? error : new Error(String(error)));
     }
   });
@@ -198,4 +222,9 @@ export function loadPool<T = unknown>(query: PoolQuery): Promise<T> {
 /** 模型容量校准和周期时间轴在 worker 计算，不占用窗口事件循环。 */
 export function loadModelStudy(query: ModelStudyQuery): Promise<ModelStudies> {
   return runWorker<ModelStudies>({ modelStudy: query });
+}
+
+/** Antigravity 额度分析所需的最近请求流水放到扫描 worker 读取，避免在 Electron 主线程同步扫几十 MB JSONL 造成整窗冻结。 */
+export function loadAgyRecentRows(query: { from: string; to: string; since: number; until: number }): Promise<RequestRow[]> {
+  return runWorker<RequestRow[]>({ agyRows: query });
 }

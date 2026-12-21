@@ -821,6 +821,32 @@ function readJsonCached(file: string): { value: unknown; mtimeMs: number } | nul
 const brainIndexCache = new Map<string, { mtimeMs: number; scannedAt: number; activeIds: string[] }>();
 const BRAIN_INDEX_TTL_MS = 30_000;
 
+type SubFileCacheEntry = {
+  mtimeMs: number;
+  size: number;
+  settled: boolean;
+  checkedAt: number;
+  desc: AgySubagentDescriptor | null;
+};
+type BrainEntryCache = {
+  swarm?: { id: string; title: string; members: AgySwarmMember[]; updatedAt: number };
+  subDirExists: boolean;
+  subDirMtimeMs: number;
+  subDirScannedAt: number;
+  subNames: string[];
+  subFiles: Map<string, SubFileCacheEntry>;
+  descriptors: AgySubagentDescriptor[];
+  latestMtimeMs: number;
+  hasActive: boolean;
+  checkedAt: number;
+};
+/** 历史空闲 brain 目录与已完结子代理描述的按条缓存：避免每 0.5–1.5s 对上千个历史 JSON 反复 statSync/readdirSync。 */
+const brainEntryCache = new Map<string, BrainEntryCache>();
+const COLD_BRAIN_AGE_MS = 15 * 60_000;
+const COLD_BRAIN_TTL_MS = 60_000;
+const SUBDIR_RESCAN_MS = 15_000;
+const SETTLED_SUBAGENT_RE = /^(?:COMPLETED|DONE|FAILED|ERROR|CANCELED|CANCELLED|KILLED|STOPPED)$/i;
+
 /** 缓存各 conversations 目录的文件名集合与陈旧历史 DB 的上次检查时间，避免每次扫描对上百个历史子库反复 existsSync/statSync。 */
 const convFilesCache = new Map<string, { mtimeMs: number; scannedAt: number; files: Set<string> }>();
 const staleDbCache = new Map<string, { mtimeMs: number; checkedAt: number }>();
@@ -839,6 +865,7 @@ const COLD_STAMP_AGE_MS = 10 * 60_000;
 /** 当 fs.watch 捕捉到 swarm/members.json 或 subagents/*.json 变动时立刻清空缓存。 */
 export function invalidateAntigravitySwarmCache(): void {
   brainIndexCache.clear();
+  brainEntryCache.clear();
   convFilesCache.clear();
   staleDbCache.clear();
   coldStampCache.clear();
@@ -906,16 +933,52 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
   const descriptorsById = new Map<string, AgySubagentDescriptor>();
 
   const filterLower = filterRoots ? new Set([...filterRoots].map((s) => s.toLowerCase())) : undefined;
+  const mergeSwarm = (bidLower: string, swarm: { id: string; title: string; members: AgySwarmMember[]; updatedAt: number }) => {
+    for (const member of swarm.members) {
+      const cidLower = member.conversationId.toLowerCase();
+      if (cidLower !== bidLower) {
+        const prevWorker = workerById.get(cidLower);
+        if (!prevWorker || (member.updatedAt ?? 0) >= (prevWorker.member.updatedAt ?? 0)) {
+          workerById.set(cidLower, { coordinatorId: swarm.id, swarmTitle: swarm.title, member });
+        }
+      }
+    }
+    const prevSwarm = swarmsByCoordinator.get(bidLower);
+    if (!prevSwarm || swarm.updatedAt >= prevSwarm.updatedAt) {
+      swarmsByCoordinator.set(bidLower, swarm);
+    }
+  };
+
   for (const root of dirs) {
     const brainDir = path.join(root, "brain");
     const entries = filterRoots ? [...filterRoots] : activeBrainIds(brainDir, now);
     for (const bid of entries) {
       const bidLower = bid.toLowerCase();
       if (filterLower && !filterLower.has(bidLower)) continue;
+      const cacheKey = `${brainDir.toLowerCase()}\u0000${bidLower}`;
+      const cached = lruGet(brainEntryCache, cacheKey);
+      if (
+        cached &&
+        !cached.hasActive &&
+        cached.latestMtimeMs > 0 &&
+        now - cached.latestMtimeMs >= COLD_BRAIN_AGE_MS &&
+        now >= cached.checkedAt &&
+        now - cached.checkedAt < COLD_BRAIN_TTL_MS
+      ) {
+        if (cached.swarm) mergeSwarm(bidLower, cached.swarm);
+        for (const desc of cached.descriptors) descriptorsById.set(desc.conversationId.toLowerCase(), desc);
+        continue;
+      }
+
       const sysDir = path.join(brainDir, bid, ".system_generated");
       const membersFile = path.join(sysDir, "swarm", "members.json");
+      let latestMtimeMs = 0;
+      let hasActive = false;
+      let swarm: { id: string; title: string; members: AgySwarmMember[]; updatedAt: number } | undefined;
+
       const parsedMembers = readJsonCached(membersFile);
       if (parsedMembers && parsedMembers.value && typeof parsedMembers.value === "object") {
+        latestMtimeMs = Math.max(latestMtimeMs, parsedMembers.mtimeMs);
         const obj = parsedMembers.value as Record<string, unknown>;
         const title = typeof obj.title === "string" ? obj.title.trim() : "";
         const rawMembers = obj.members;
@@ -947,44 +1010,109 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
             ...(typeof m.model === "string" && m.model ? { model: m.model } : {}),
             updatedAt: parsedMembers.mtimeMs,
           };
-          members.push(member);
-          if (cid.toLowerCase() !== bidLower) {
-            const prevWorker = workerById.get(cid.toLowerCase());
-            if (!prevWorker || parsedMembers.mtimeMs >= (prevWorker.member.updatedAt ?? 0)) {
-              workerById.set(cid.toLowerCase(), { coordinatorId: bid, swarmTitle: title, member });
-            }
+          if (!member.killed && member.wakeMode === "working" && member.phase !== "STOPPED" && member.phase !== "KILLED") {
+            hasActive = true;
           }
+          members.push(member);
         }
-        const prevSwarm = swarmsByCoordinator.get(bidLower);
-        if (!prevSwarm || parsedMembers.mtimeMs >= prevSwarm.updatedAt) {
-          swarmsByCoordinator.set(bidLower, { id: bid, title, members, updatedAt: parsedMembers.mtimeMs });
-        }
+        swarm = { id: bid, title, members, updatedAt: parsedMembers.mtimeMs };
+        mergeSwarm(bidLower, swarm);
       }
 
       const subDir = path.join(sysDir, "subagents");
-      let subNames: string[];
-      try { subNames = fs.readdirSync(subDir); } catch { continue; }
-      for (const name of subNames) {
-        if (!name.endsWith(".json")) continue;
-        const parsedSub = readJsonCached(path.join(subDir, name));
-        if (!parsedSub || !parsedSub.value || typeof parsedSub.value !== "object") continue;
-        const sObj = parsedSub.value as Record<string, unknown>;
-        const cid = typeof sObj.conversationId === "string" && sObj.conversationId.trim()
-          ? sObj.conversationId.trim()
-          : name.slice(0, -".json".length);
-        if (!cid) continue;
-        const desc = (sObj.subagentDescriptor && typeof sObj.subagentDescriptor === "object"
-          ? sObj.subagentDescriptor
-          : null) as Record<string, unknown> | null;
-        descriptorsById.set(cid.toLowerCase(), {
-          conversationId: cid,
-          parentId: bid,
-          ...(typeof desc?.typeName === "string" && desc.typeName.trim() ? { typeName: desc.typeName.trim() } : {}),
-          ...(typeof desc?.role === "string" && desc.role.trim() ? { role: desc.role.trim() } : {}),
-          ...(typeof sObj.state === "string" && sObj.state.trim() ? { state: sObj.state.trim() } : {}),
-          ...(typeof sObj.spawnStepIndex === "number" ? { spawnStepIndex: sObj.spawnStepIndex } : {}),
-        });
+      let subDirStat: fs.Stats | undefined;
+      try { subDirStat = fs.statSync(subDir, { throwIfNoEntry: false }); } catch { subDirStat = undefined; }
+      let subDirExists = false;
+      let subDirMtimeMs = 0;
+      let subDirScannedAt = cached?.subDirScannedAt ?? 0;
+      let subNames: string[] = [];
+      const nextSubFiles = new Map<string, SubFileCacheEntry>();
+      const descriptors: AgySubagentDescriptor[] = [];
+
+      if (subDirStat) {
+        subDirExists = true;
+        subDirMtimeMs = subDirStat.mtimeMs;
+        latestMtimeMs = Math.max(latestMtimeMs, subDirMtimeMs);
+        const reuseDirList = Boolean(
+          cached &&
+          cached.subDirExists &&
+          cached.subDirMtimeMs === subDirMtimeMs &&
+          now >= cached.subDirScannedAt &&
+          now - cached.subDirScannedAt < SUBDIR_RESCAN_MS,
+        );
+        if (reuseDirList) {
+          subNames = cached!.subNames;
+        } else {
+          try {
+            subNames = fs.readdirSync(subDir).filter((name) => name.endsWith(".json"));
+            subDirScannedAt = now;
+          } catch {
+            subNames = [];
+          }
+        }
+        for (const name of subNames) {
+          const prevSub = cached?.subFiles.get(name);
+          if (
+            prevSub &&
+            prevSub.settled &&
+            prevSub.mtimeMs > 0 &&
+            now - prevSub.mtimeMs >= COLD_BRAIN_AGE_MS &&
+            now >= prevSub.checkedAt &&
+            now - prevSub.checkedAt < COLD_BRAIN_TTL_MS
+          ) {
+            latestMtimeMs = Math.max(latestMtimeMs, prevSub.mtimeMs);
+            nextSubFiles.set(name, prevSub);
+            if (prevSub.desc) {
+              descriptors.push(prevSub.desc);
+              descriptorsById.set(prevSub.desc.conversationId.toLowerCase(), prevSub.desc);
+            }
+            continue;
+          }
+          const subFile = path.join(subDir, name);
+          const parsedSub = readJsonCached(subFile);
+          if (!parsedSub || !parsedSub.value || typeof parsedSub.value !== "object") continue;
+          latestMtimeMs = Math.max(latestMtimeMs, parsedSub.mtimeMs);
+          const sObj = parsedSub.value as Record<string, unknown>;
+          const cid = typeof sObj.conversationId === "string" && sObj.conversationId.trim()
+            ? sObj.conversationId.trim()
+            : name.slice(0, -".json".length);
+          if (!cid) continue;
+          const desc = (sObj.subagentDescriptor && typeof sObj.subagentDescriptor === "object"
+            ? sObj.subagentDescriptor
+            : null) as Record<string, unknown> | null;
+          const stateStr = typeof sObj.state === "string" && sObj.state.trim() ? sObj.state.trim() : undefined;
+          const descriptor: AgySubagentDescriptor = {
+            conversationId: cid,
+            parentId: bid,
+            ...(typeof desc?.typeName === "string" && desc.typeName.trim() ? { typeName: desc.typeName.trim() } : {}),
+            ...(typeof desc?.role === "string" && desc.role.trim() ? { role: desc.role.trim() } : {}),
+            ...(stateStr ? { state: stateStr } : {}),
+            ...(typeof sObj.spawnStepIndex === "number" ? { spawnStepIndex: sObj.spawnStepIndex } : {}),
+          };
+          const settled = Boolean(
+            (stateStr && SETTLED_SUBAGENT_RE.test(stateStr)) ||
+            now - parsedSub.mtimeMs >= COLD_BRAIN_AGE_MS,
+          );
+          if (!settled) hasActive = true;
+          nextSubFiles.set(name, { mtimeMs: parsedSub.mtimeMs, size: 0, settled, checkedAt: now, desc: descriptor });
+          descriptors.push(descriptor);
+          descriptorsById.set(cid.toLowerCase(), descriptor);
+        }
       }
+
+      if (latestMtimeMs > 0 && now - latestMtimeMs < COLD_BRAIN_AGE_MS) hasActive = true;
+      lruSet(brainEntryCache, cacheKey, {
+        ...(swarm ? { swarm } : {}),
+        subDirExists,
+        subDirMtimeMs,
+        subDirScannedAt,
+        subNames,
+        subFiles: nextSubFiles,
+        descriptors,
+        latestMtimeMs,
+        hasActive,
+        checkedAt: now,
+      }, 2048);
     }
   }
 
@@ -2060,10 +2188,15 @@ type Hub = { pid: number; httpPort: number; csrfToken: string; at: number };
 const AGY_HUB_WIN_QPROC_RE = /^(?:language_ser|agy(?:\.exe)?$)/i;
 const AGY_HUB_IMAGE_RE = /^(?:language_server|agy(?:\.exe)?$)/i;
 let liveHubPidCache: { at: number; pids: Set<number> | null } | null = null;
+const hubFileCache = new Map<string, { size: number; mtimeMs: number; hub: Hub | null }>();
+const daemonHubDirCache = new Map<string, { mtimeMs: number; scannedAt: number; entries: Hub[] }>();
+const DAEMON_HUB_DIR_TTL_MS = 15_000;
 
 /** 清理本机 Antigravity hub 进程快照缓存（切号停/启进程后调用）。 */
 export function clearAntigravityHubCache(): void {
   liveHubPidCache = null;
+  hubFileCache.clear();
+  daemonHubDirCache.clear();
 }
 
 /** 解析 Windows `qprocess *` 输出，提取 language_server / agy 的 PID（列名末两项为 PID 与截断后的 IMAGE）。 */
@@ -2168,8 +2301,46 @@ function isLiveAntigravityHubPid(
   return platform === "win32" ? !eperm : true;
 }
 
+function readDaemonHubEntries(dir: string, now: number): Hub[] {
+  let dirStat: fs.Stats | undefined;
+  try { dirStat = fs.statSync(dir, { throwIfNoEntry: false }); } catch { return []; }
+  if (!dirStat) return [];
+  const dirKey = dir.toLowerCase();
+  const dirHit = daemonHubDirCache.get(dirKey);
+  if (dirHit && dirHit.mtimeMs === dirStat.mtimeMs && now >= dirHit.scannedAt && now - dirHit.scannedAt < DAEMON_HUB_DIR_TTL_MS) {
+    return dirHit.entries;
+  }
+  let names: string[];
+  try { names = fs.readdirSync(dir).filter((name) => /^hub_\d+\.json$/.test(name)); } catch { return []; }
+  const entries: Hub[] = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let st: fs.Stats | undefined;
+    try { st = fs.statSync(file, { throwIfNoEntry: false }); } catch { continue; }
+    if (!st) continue;
+    const fKey = file.toLowerCase();
+    const cached = lruGet(hubFileCache, fKey);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      if (cached.hub) entries.push(cached.hub);
+      continue;
+    }
+    let hub: Hub | null = null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      const pid = Number(raw.pid), httpPort = Number(raw.httpPort), csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
+      if (pid && httpPort && csrfToken) hub = { pid, httpPort, csrfToken, at: st.mtimeMs };
+    } catch { /* 写到一半、格式不对：跳过 */ }
+    lruSet(hubFileCache, fKey, { size: st.size, mtimeMs: st.mtimeMs, hub }, 512);
+    if (hub) entries.push(hub);
+  }
+  if (daemonHubDirCache.size > 16) daemonHubDirCache.clear();
+  daemonHubDirCache.set(dirKey, { mtimeMs: dirStat.mtimeMs, scannedAt: now, entries });
+  return entries;
+}
+
 function collectLiveHubs(dirs: string[], livePidsOverride?: Set<number> | null): Hub[] {
   const hubs: Hub[] = [];
+  const now = Date.now();
   let cachedPids: Set<number> | null | undefined = livePidsOverride;
   const getKnownPids = () => {
     if (cachedPids === undefined) cachedPids = queryLiveHubPids();
@@ -2177,17 +2348,9 @@ function collectLiveHubs(dirs: string[], livePidsOverride?: Set<number> | null):
   };
   for (const root of dirs) {
     const dir = path.join(root, "daemon");
-    let names: string[] = [];
-    try { names = fs.readdirSync(dir).filter((name) => /^hub_\d+\.json$/.test(name)); } catch { continue; }
-    for (const name of names) {
-      try {
-        const file = path.join(dir, name);
-        const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-        const pid = Number(raw.pid), httpPort = Number(raw.httpPort), csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
-        if (!pid || !httpPort || !csrfToken) continue;
-        if (!isLiveAntigravityHubPid(pid, getKnownPids)) continue;
-        hubs.push({ pid, httpPort, csrfToken, at: fs.statSync(file).mtimeMs });
-      } catch { /* 写到一半、格式不对：跳过 */ }
+    for (const candidate of readDaemonHubEntries(dir, now)) {
+      if (!isLiveAntigravityHubPid(candidate.pid, getKnownPids)) continue;
+      hubs.push(candidate);
     }
   }
   return hubs;
@@ -2204,9 +2367,9 @@ function countLiveHubsInDir(root: string): number {
   return pids.size;
 }
 
-function countDirLiveConcurrency(dir: string, allDirs: string[], now: number): { requests: number; clients: number; upstream: number } {
+function countDirLiveConcurrency(dir: string, allDirs: string[], now: number, sharedSwarm?: AgySwarmMeta): { requests: number; clients: number; upstream: number } {
   const hubs = countLiveHubsInDir(dir);
-  const items = readSingleDirActivity(now - 5 * 60_000, dir, allDirs, now).items;
+  const items = readSingleDirActivity(now - 5 * 60_000, dir, allDirs, now, sharedSwarm).items;
   const activeRoots = items.filter((item) => !item.nested && item.running && now - item.at <= 5 * 60_000);
   let requests = 0;
   for (const root of activeRoots) {
@@ -2225,10 +2388,11 @@ export function readAntigravityLiveConcurrency(now = Date.now()): {
   const ideDir = antigravityDir();
   const cliDir = antigravityCliDir();
   const allDirs = antigravityDirs();
-  const ide = countDirLiveConcurrency(ideDir, allDirs, now);
+  const sharedSwarm = antigravitySwarmMeta(allDirs);
+  const ide = countDirLiveConcurrency(ideDir, allDirs, now, sharedSwarm);
   const cli = path.resolve(cliDir).toLowerCase() === path.resolve(ideDir).toLowerCase()
     ? { requests: 0, clients: 0, upstream: 0 }
-    : countDirLiveConcurrency(cliDir, allDirs, now);
+    : countDirLiveConcurrency(cliDir, allDirs, now, sharedSwarm);
   return { ide, cli };
 }
 

@@ -39,7 +39,7 @@ import { dataFile, readJson, writeJson } from "../core/paths";
 import type { PetAccount, PetQuotaPool, PetQuotaWindow } from "../core/desk-pet-model";
 import { robustRecencyEstimate, weightedMedian } from "../core/quota-monitor";
 import { pressureRule, readPressurePrefs, type PressurePrefs, type PressureRule } from "../core/quota-pressure";
-import { clearRequestLogCaches, queryRequests, type RequestRow } from "../core/request-log";
+import { clearRequestLogCaches, queryRequests, requestsDirStamp, type RequestRow } from "../core/request-log";
 
 export { robustRecencyEstimate, weightedMedian } from "../core/quota-monitor";
 
@@ -2599,8 +2599,9 @@ export class AntigravityQuota {
   private readonly fetcher: () => Promise<AgyStatus | null>;
   private readonly localSessionFetcher?: () => Promise<AgyLocalSession | null>;
   private readonly now: () => number;
-  private rowCache?: { rollupMtime: number; at: number; rows: RequestRow[] };
+  private rowCache?: { stamp: string; at: number; rows: RequestRow[] };
   private rowCacheTimer?: ReturnType<typeof setTimeout>;
+  private rowsInflight?: { stamp: string; promise: Promise<RequestRow[]> };
   private insightCache = new Map<string, { stamp: string; at: number; insight: AgyInsight }>();
 
   constructor(
@@ -2614,6 +2615,8 @@ export class AntigravityQuota {
       notifyAt?: () => number;
       fetcher?: () => Promise<AgyStatus | null>;
       localSessionFetcher?: () => Promise<AgyLocalSession | null>;
+      /** 可选的异进程加载器（Electron utilityProcess）：用于避免在主线程同步扫描几十 MB 请求流水造成界面卡死。 */
+      loadRows?: (query: { from: string; to: string; since: number; until: number }) => Promise<RequestRow[]>;
       now?: () => number;
     } = {},
   ) {
@@ -2698,12 +2701,14 @@ export class AntigravityQuota {
     }
   }
 
+  private static readonly ROW_CACHE_TTL_MS = 5 * 60_000;
+
   private scheduleRowCacheEvict() {
     if (this.rowCacheTimer) clearTimeout(this.rowCacheTimer);
     this.rowCacheTimer = setTimeout(() => {
       this.rowCacheTimer = undefined;
       this.rowCache = undefined;
-    }, 15_000);
+    }, AntigravityQuota.ROW_CACHE_TTL_MS);
     this.rowCacheTimer.unref?.();
   }
 
@@ -2714,8 +2719,26 @@ export class AntigravityQuota {
       this.rowCacheTimer = undefined;
     }
     this.rowCache = undefined;
+    this.rowsInflight = undefined;
     this.insightCache.clear();
     clearRequestLogCaches();
+  }
+
+  private rowsStamp(): string {
+    const fileSig = (name: string) => {
+      try {
+        const st = fs.statSync(dataFile(name));
+        return `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      } catch {
+        return "0";
+      }
+    };
+    return `${requestsDirStamp()}|${fileSig("usage-rollups.json")}|${fileSig("antigravity-logins.json")}`;
+  }
+
+  private hasFreshRowCache(now = this.now()): boolean {
+    if (!this.rowCache) return false;
+    return this.rowCache.stamp === this.rowsStamp() && now - this.rowCache.at < AntigravityQuota.ROW_CACHE_TTL_MS;
   }
 
   /** 确定当前本机活跃的单个 Antigravity 账号（优先正在运行的本机登录，其次最近一次本机登录时间线）。 */
@@ -2839,11 +2862,8 @@ export class AntigravityQuota {
   }
 
   recentRows(now = this.now()): RequestRow[] {
-    let rollupMtime = 0;
-    try {
-      rollupMtime = fs.statSync(dataFile("usage-rollups.json")).mtimeMs;
-    } catch { /* 还没生成账本 */ }
-    if (this.rowCache && this.rowCache.rollupMtime === rollupMtime && now - this.rowCache.at < 15_000) {
+    const stamp = this.rowsStamp();
+    if (this.rowCache && this.rowCache.stamp === stamp && now - this.rowCache.at < AntigravityQuota.ROW_CACHE_TTL_MS) {
       return this.rowCache.rows;
     }
     const since = now - KEEP_MS;
@@ -2863,12 +2883,48 @@ export class AntigravityQuota {
         skipSessionMeta: true,
       });
       const rows = [...res.rows].sort((a, b) => a.at - b.at);
-      this.rowCache = { rollupMtime, at: now, rows };
+      this.rowCache = { stamp, at: now, rows };
       this.scheduleRowCacheEvict();
       return rows;
     } catch {
       return [];
     }
+  }
+
+  /** 优先在独立扫描进程里加载最近 30 天 Antigravity 请求（并发去重 + 按文件签名缓存 5 分钟），杜绝主线程同步扫盘冻结。 */
+  async ensureRecentRows(now = this.now()): Promise<RequestRow[]> {
+    const stamp = this.rowsStamp();
+    if (this.rowCache && this.rowCache.stamp === stamp && now - this.rowCache.at < AntigravityQuota.ROW_CACHE_TTL_MS) {
+      return this.rowCache.rows;
+    }
+    if (!this.options.loadRows) {
+      return this.recentRows(now);
+    }
+    if (this.rowsInflight && this.rowsInflight.stamp === stamp) {
+      return this.rowsInflight.promise;
+    }
+    const since = now - KEEP_MS;
+    const loader = this.options.loadRows;
+    const promise = loader({
+      from: dayStr(since),
+      to: dayStr(now),
+      since,
+      until: now + 60_000,
+    })
+      .then((rows) => {
+        const sorted = Array.isArray(rows) ? rows : [];
+        if (!this.stopped) {
+          this.rowCache = { stamp, at: this.now(), rows: sorted };
+          this.scheduleRowCacheEvict();
+        }
+        return sorted;
+      })
+      .catch(() => this.rowCache?.rows ?? [])
+      .finally(() => {
+        if (this.rowsInflight?.promise === promise) this.rowsInflight = undefined;
+      });
+    this.rowsInflight = { stamp, promise };
+    return promise;
   }
 
   /**
@@ -3416,6 +3472,33 @@ export class AntigravityQuota {
     return out;
   }
 
+  async stateAsync(): Promise<AgyQuotaState> {
+    await this.ensureRecentRows(this.now());
+    return this.state();
+  }
+
+  async timelineAsync(query?: unknown) {
+    await this.ensureRecentRows(this.now());
+    return this.timeline(query);
+  }
+
+  async speedAsync(days: number, accountId?: string): Promise<SpeedSeries> {
+    const now = this.now();
+    if (days > 0 && days <= 30) {
+      await this.ensureRecentRows(now);
+      return this.speed(days, accountId);
+    }
+    if (!this.options.loadRows) return this.speed(days, accountId);
+    const since = days > 0 ? now - days * DAY : 0;
+    const baseRows = await this.options.loadRows({
+      from: dayStr(since || now - 365 * DAY),
+      to: dayStr(now),
+      since,
+      until: now + 60_000,
+    }).catch(() => this.ensureRecentRows(now));
+    return this.computeSpeed(days, accountId, baseRows, now);
+  }
+
   speed(days: number, accountId?: string): SpeedSeries {
     const now = this.now();
     const since = days > 0 ? now - days * DAY : 0;
@@ -3442,6 +3525,11 @@ export class AntigravityQuota {
               return this.recentRows(now);
             }
           })();
+    return this.computeSpeed(days, accountId, baseRows, now);
+  }
+
+  private computeSpeed(days: number, accountId: string | undefined, baseRows: RequestRow[], now: number): SpeedSeries {
+    const since = days > 0 ? now - days * DAY : 0;
 
     const visible = visibleAgyAccounts();
     const active = this.resolveActiveAccount(visible);
@@ -3496,7 +3584,17 @@ export class AntigravityQuota {
   }
 
   publish() {
-    if (!this.stopped) this.options.publish?.(this.state());
+    if (this.stopped || !this.options.publish) return;
+    if (this.options.loadRows && !this.hasFreshRowCache(this.now())) {
+      void this.publishAsync();
+      return;
+    }
+    this.options.publish(this.state());
+  }
+  async publishAsync() {
+    if (this.stopped || !this.options.publish) return;
+    const next = await this.stateAsync();
+    if (!this.stopped) this.options.publish?.(next);
   }
   private save() {
     try {
@@ -3659,6 +3757,7 @@ export class AntigravityQuota {
         };
         if (!this.stopped) this.options.onBackgroundUpdated?.();
       } else {
+        await this.ensureRecentRows(this.now());
         nextState = this.state();
         if (!this.stopped) this.options.publish?.(nextState);
       }

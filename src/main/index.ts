@@ -28,7 +28,7 @@ import { updateMark } from "../core/quota-offmachine";
 import { parseModelStudyQuery } from "../core/model-study";
 import { modelCandidates, parseStudyModels } from "../core/model-catalog";
 import { FAMILY as STUDY_FAMILY } from "../core/quota-offmachine";
-import { loadDeepSeek, loadModelStudy, loadPool, loadRequests, loadSessionDetail, loadSessions, loadSnapshot, searchSessionText } from "./snapshot";
+import { loadAgyRecentRows, loadDeepSeek, loadModelStudy, loadPool, loadRequests, loadSessionDetail, loadSessions, loadSnapshot, releaseScanWorker, searchSessionText } from "./snapshot";
 import { sessionCommand, type AgentKind } from "../core/sessions";
 import { cleanAgentEnv, deleteSession as deleteAgentSession, guardMode, openTerminal, resolveCli } from "./session-reply";
 import { checkKnowledge, knowledgeState, scheduleKnowledgeChecks } from "./knowledge-update";
@@ -176,6 +176,7 @@ function syncAgyLight() {
 /** 主动释放主进程可重建缓存与 V8 堆内存（隐藏到托盘、销毁闲置窗口或系统空闲时调用）。 */
 function trimMainMemory() {
   antigravityQuota.trimMemory();
+  releaseScanWorker();
   if (win && !win.isDestroyed()) {
     win.webContents.session.clearCache().catch(() => {});
   }
@@ -185,6 +186,7 @@ function trimMainMemory() {
 /** Google Antigravity 的多账号与本机额度监控，见 antigravity-quota.ts。提醒线和官方订阅共用。 */
 const antigravityQuota = new AntigravityQuota({
   hasListener: hasVisibleMainWindow,
+  loadRows: (query) => loadAgyRecentRows(query),
   onBackgroundUpdated: () => {
     agyStateHeld = true;
     syncAgyLight();
@@ -1413,13 +1415,13 @@ if (!app.requestSingleInstanceLock()) {
       return setDeepSeekMark(owner.id, from, to, mode, typeof input.note === "string" ? input.note : undefined);
     });
     deepseekBalance.start();
-    ipcMain.handle("antigravity-quota:state", () => antigravityQuota.state());
+    ipcMain.handle("antigravity-quota:state", () => antigravityQuota.stateAsync());
     ipcMain.handle("antigravity-quota:refresh", (_event, accountId?: unknown) =>
       antigravityQuota.refresh(true, typeof accountId === "string" && accountId.startsWith("antigravity:") ? accountId : undefined),
     );
-    ipcMain.handle("antigravity-quota:timeline", (_event, query: unknown) => antigravityQuota.timeline(query));
+    ipcMain.handle("antigravity-quota:timeline", (_event, query: unknown) => antigravityQuota.timelineAsync(query));
     ipcMain.handle("antigravity-quota:speed", (_event, days: unknown, accountId?: unknown) =>
-      antigravityQuota.speed(
+      antigravityQuota.speedAsync(
         Math.max(0, Math.min(3650, Number(days) || 0)),
         typeof accountId === "string" ? accountId : undefined,
       ),

@@ -127,7 +127,21 @@ export function isLocalDeepSeekRow(row: Pick<RequestRow, "source" | "model" | "r
 /** 最近 30 天本机 DeepSeek 请求流水（含 DeepSeek Harness、pi 等使用 DeepSeek 模型的本机工具），按时间从早到晚。days = 0 读全部。 */
 export function deepseekRows(days: number, now = Date.now()): RequestRow[] {
   const since = days > 0 ? now - days * DAY : 0;
-  const page = queryRequests({ from: days > 0 ? dayKey(since) : "2000-01-01", to: dayKey(now), ...(since ? { since } : {}), until: now, source: "all", status: "all", search: "", sort: "time", page: 0, pageSize: 1, all: true });
+  const page = queryRequests({
+    from: days > 0 ? dayKey(since) : "2000-01-01",
+    to: dayKey(now),
+    ...(since ? { since } : {}),
+    until: now,
+    source: "all",
+    status: "all",
+    search: "",
+    sort: "time",
+    page: 0,
+    pageSize: 1,
+    all: true,
+    skipSessionMeta: true,
+    rawFilter: (raw) => raw.kind === "deepseek-harness" || /deepseek/i.test(raw.returned || raw.model || raw.requested || ""),
+  });
   return page.rows.filter((row) => Number.isFinite(row.tokens) && row.tokens >= 0 && isLocalDeepSeekRow(row)).sort((a, b) => a.at - b.at);
 }
 

@@ -52,8 +52,18 @@ export function downloadedKnowledgeFile() {
 }
 
 const isDay = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
-/** 本地日期 YYYY-MM-DD（到期日按用户这边的日期算）。 */
-export const localDay = (at = Date.now()) => { const d = new Date(at); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+let localDaySlot = -1;
+let localDayValue = "";
+/** 本地日期 YYYY-MM-DD（到期日按用户这边的日期算；按 15 分钟槽缓存，兼容含 30/45 分偏移的时区与夏令时切换）。 */
+export const localDay = (at = Date.now()) => {
+  const slot = Math.floor(at / 900_000);
+  if (slot === localDaySlot) return localDayValue;
+  const d = new Date(at);
+  const str = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  localDaySlot = slot;
+  localDayValue = str;
+  return str;
+};
 const finite = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
 const text = (value: unknown, max = 200) => (typeof value === "string" ? value.slice(0, max) : "");
 /** 正则超长直接不要（截断会变成另一个意思）。 */

@@ -720,8 +720,8 @@ export class ActivityScanner {
   watchRoots() { return [this.roots.claude, this.roots.codex, this.roots.grok, this.roots.deepseek, this.roots.pi, this.roots.antigravity, this.roots.antigravityCli].filter((dir): dir is string => !!dir); }
   /**
    * 精细化的文件监听范围：Antigravity 根目录仅监听顶层（conversation_summaries.db*），
-   * conversations/ 仅监听顶层（<uuid>.db*），只有 brain/ 递归监听 Swarm/子代理状态，
-   * 避免递归订阅 daemon/、logs/、缓存等高频无关目录引发 ReadDirectoryChangesW 风暴。
+   * conversations/ 仅监听顶层（<uuid>.db*），brain/ 也仅监听顶层目录增删（避免递归订阅上万个 scratch/日志/产物文件引发 ReadDirectoryChangesW 风暴；
+   * 活跃会话的 swarm/ 与 subagents/ 由 desk-pet 按需做非递归精确监听）。
    */
   watchSpecs(): { dir: string; recursive: boolean }[] {
     const specs: { dir: string; recursive: boolean }[] = [];
@@ -733,10 +733,15 @@ export class ActivityScanner {
       specs.push(
         { dir: root, recursive: false },
         { dir: path.join(root, "conversations"), recursive: false },
-        { dir: path.join(root, "brain"), recursive: true },
+        { dir: path.join(root, "brain"), recursive: false },
       );
     }
     return specs;
+  }
+
+  /** 返回 Antigravity 与 Antigravity CLI 的根目录列表，供桌宠按活跃会话精准挂接非递归 swarm/subagents 监听。 */
+  antigravityRoots(): string[] {
+    return [this.roots.antigravity, this.roots.antigravityCli].filter((dir): dir is string => !!dir);
   }
 
   private async readClaudeSubMeta(file: string): Promise<string> {

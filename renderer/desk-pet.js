@@ -1189,7 +1189,7 @@
 
   /** 按 petFps / 空闲降帧上限（默认 30 FPS，空闲人偶/Live2D 呼吸降为 15 FPS）按需驱动键鼠/飘字/人偶与 Live2D；静止或隐藏时自动停止。 */
   function wakeDeskAnim() {
-    if (deskTimer || !Desk || !desk) return;
+    if (deskTimer || !Desk || !desk || screenPaused || document.visibilityState === 'hidden') return;
     const now0 = Date.now();
     const dm0 = view && ctl ? deskMode(now0) : { show: false, hands: false };
     const continuous = isPuppetBodyActive(dm0) || isLive2dActive(dm0);
@@ -1198,7 +1198,7 @@
     const wait = Math.max(0, minGap - (now0 - lastDeskPaintAt));
     const step = () => {
       deskTimer = 0;
-      if (!view || !ctl || document.visibilityState === 'hidden') return;
+      if (!view || !ctl || screenPaused || document.visibilityState === 'hidden') return;
       const now = Date.now();
       syncMouseSide();
       const busy = desk.step(now, reduced.matches);
@@ -2114,8 +2114,8 @@
    * 打盹、睡着时每秒 10 帧。界面是 CPU 光栅化（主进程 disable-gpu-rasterization），这个透明置顶窗口每一帧都要软件重画，
    * 用户反馈只挂着桌宠，宠物窗口 + GPU 进程也常驻 20%～40% 单核（2026-11-28）。干活、做动作、拖动、鼠标在动时回到设置的帧率。
    */
-  const REST_FPS = 15, SLEEP_FPS = 10, CURSOR_ACTIVE_MS = 1500;
-  let petFps = 30, capTimer = null, capFps = 0, cursorAt = 0;
+  const REST_FPS = 15, SLEEP_FPS = 10, MINI_WORK_FPS = 24, WORK_PASSIVE_FPS = 30, CURSOR_ACTIVE_MS = 1500;
+  let petFps = 30, capTimer = null, capFps = 0, cursorAt = 0, screenPaused = false;
   const adopted = new WeakMap();
   const timelineNow = () => document.timeline.currentTime ?? performance.now();
   function adopt(animation) {
@@ -2150,17 +2150,18 @@
   function stopFrameCap() {
     if (capTimer) { clearInterval(capTimer); capTimer = null; }
   }
-  /** 现在该按每秒几帧推进：见上面「空闲降帧」。 */
+  /** 现在该按每秒几帧推进：交互/键鼠打字时按设置满帧；空闲/打盹/贴边被动工作自动降帧省 CPU/GPU。 */
   function wantFps(now = Date.now()) {
-    if (!view || !ctl || dragging || press || ctl.action || now - cursorAt < CURSOR_ACTIVE_MS) return petFps;
+    if (!view || !ctl || dragging || press || ctl.action || hovering || peeking || now - cursorAt < CURSOR_ACTIVE_MS) return petFps;
     if (desk && view.desk === true && !view.mini && (desk.isUserActive(now) || desk.covering)) return petFps;
     const state = ctl.stateOf(ctx(now));
     if (state === 'sleep' || state === 'doze') return Math.min(petFps, SLEEP_FPS);
     if (state === 'idle') return Math.min(petFps, REST_FPS);
-    return petFps;
+    if (view.mini) return Math.min(petFps, MINI_WORK_FPS);
+    return Math.min(petFps, WORK_PASSIVE_FPS);
   }
   function ensureFrameCap() {
-    if (reduced.matches) { stopFrameCap(); return; }
+    if (reduced.matches || screenPaused) { stopFrameCap(); return; }
     if (capTimer || document.visibilityState === 'hidden') return;
     if (!petAnimations().length) return;
     capFps = wantFps();
@@ -2183,14 +2184,23 @@
     target.addEventListener('animationstart', onAnimationStart, true);
     target.addEventListener('transitionrun', onAnimationStart, true);
   }
-  document.addEventListener('visibilitychange', () => {
-    const hidden = document.visibilityState === 'hidden';
-    live2dView?.setPageHidden?.(hidden);
-    if (hidden) stopFrameCap();
-    else {
+  const syncHiddenOrPaused = () => {
+    const paused = screenPaused || document.visibilityState === 'hidden';
+    live2dView?.setPageHidden?.(paused);
+    if (paused) {
+      stopFrameCap();
+      if (deskTimer) { clearTimeout(deskTimer); deskTimer = 0; }
+      if (animTimer) { clearTimeout(animTimer); animTimer = 0; }
+    } else {
       ensureFrameCap();
       if (view && ctl && live2dView?.ready && !reduced.matches) wakeDeskAnim();
     }
+  };
+  document.addEventListener('visibilitychange', syncHiddenOrPaused);
+  api.onPaused?.((paused) => {
+    if (screenPaused === Boolean(paused)) return;
+    screenPaused = Boolean(paused);
+    syncHiddenOrPaused();
   });
   // 系统「减弱动态效果」实时切换时，立即定格或恢复静态关键姿态与限帧循环
   reduced.addEventListener?.('change', () => {
@@ -2221,7 +2231,7 @@
   // 每秒 10 帧；系统开了「减少动画」时每秒 2 帧、不做随机小动作。窗口被藏起来的时候不画；静止时跳过桌面重绘保持零空转
   let last = 0;
   setInterval(() => {
-    if (!view || !ctl || document.visibilityState === 'hidden') return;
+    if (!view || !ctl || screenPaused || document.visibilityState === 'hidden') return;
     const now = Date.now();
     if (reduced.matches && now - last < 500) return;
     last = now;

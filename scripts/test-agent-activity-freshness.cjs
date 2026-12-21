@@ -116,17 +116,19 @@ check('Grok fresh permission events keep an old updates file active',async()=>{
 check('future event timestamps cannot keep an abandoned task alive indefinitely',()=>{
   assert.equal(liveStatus({status:'tool',since:old,at:T+86400_000},old,T),null);
 });
-check('watchSpecs narrows Antigravity recursive watching to brain/ only',()=>{
+check('watchSpecs avoids recursive Antigravity watching including brain/',()=>{
   const agy=path.join(root,'agy-watch'), agyCli=path.join(root,'agy-cli-watch');
   const roots={...rootsFor('watch-specs'),antigravity:agy,antigravityCli:agyCli};
-  const specs=new ActivityScanner(roots,()=>T).watchSpecs();
+  const scanner=new ActivityScanner(roots,()=>T);
+  const specs=scanner.watchSpecs();
   const find=(dir)=>specs.find((s)=>s.dir===dir);
   assert.equal(find(agy)?.recursive,false,'Antigravity 根目录应仅监听顶层');
   assert.equal(find(path.join(agy,'conversations'))?.recursive,false,'conversations 目录应仅监听顶层');
-  assert.equal(find(path.join(agy,'brain'))?.recursive,true,'brain 目录递归监听 Swarm/子代理');
+  assert.equal(find(path.join(agy,'brain'))?.recursive,false,'brain 目录仅监听顶层目录增删，活跃会话由 desk-pet 定点非递归监听');
   assert.equal(find(agyCli)?.recursive,false,'Antigravity CLI 根目录应仅监听顶层');
   assert.equal(find(path.join(agyCli,'conversations'))?.recursive,false);
-  assert.equal(find(path.join(agyCli,'brain'))?.recursive,true);
+  assert.equal(find(path.join(agyCli,'brain'))?.recursive,false);
+  assert.deepEqual(scanner.antigravityRoots(),[agy,agyCli]);
 });
 (async()=>{
   let failed=0;

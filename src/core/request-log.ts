@@ -108,20 +108,20 @@ function monthOf(at: number) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-let lastDayStart = 0;
-let lastDayEnd = 0;
-let lastDayStr = "";
+// 按 15 分钟槽缓存本地日期（兼容半小时/45分时区偏移与夏令时），避免乱序记录击穿单槽缓存反复调用系统时区转换
+const daySlotCache = new Map<number, string>();
 function dayOf(at: number) {
-  if (at >= lastDayStart && at < lastDayEnd) return lastDayStr;
+  if (!Number.isFinite(at)) return "1970-01-01";
+  const slot = Math.floor(at / 900_000);
+  const hit = daySlotCache.get(slot);
+  if (hit !== undefined) return hit;
   const d = new Date(at);
   const y = d.getFullYear();
-  const m = d.getMonth();
-  const date = d.getDate();
   if (!Number.isFinite(y)) return "1970-01-01";
-  lastDayStart = new Date(y, m, date).getTime();
-  lastDayEnd = new Date(y, m, date + 1).getTime();
-  lastDayStr = `${y}-${String(m + 1).padStart(2, "0")}-${String(date).padStart(2, "0")}`;
-  return lastDayStr;
+  const str = `${y}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  if (daySlotCache.size >= 4096) daySlotCache.clear();
+  daySlotCache.set(slot, str);
+  return str;
 }
 
 const keyOf = (record: Pick<RequestRecord, "kind" | "id">) => `${record.kind}\u0000${record.id}`;
@@ -159,6 +159,160 @@ function monthFiles() {
       .sort();
   } catch {
     return [];
+  }
+}
+
+const CAPACITY_KINDS = new Set<RequestKind>(["claude-code", "codex", "grok-build", "pi"]);
+const HEAD_HASH_BYTES = 256;
+const MONTH_CACHE_MAX = 3;
+type MonthCacheEntry = {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  headHex: string;
+  byKey: Map<string, RequestRecord>;
+  records: RequestRecord[];
+  bySource: Map<string, RequestRecord[]>;
+  capacityRecords: RequestRecord[];
+};
+const monthRecordCache = new Map<string, MonthCacheEntry>();
+let requestLogCacheGen = 0;
+
+/** 供 report 等调用方检测 clearRequestLogCaches() 是否发生过清理。 */
+export function requestLogCacheGeneration(): number {
+  return requestLogCacheGen;
+}
+
+/** 快速采集 requests/ 目录下各月 JSONL 的 size + mtime + ctime 签名（不读文件内容，耗时 < 0.5ms）。 */
+export function requestsDirStamp(): string {
+  const dir = requestDir();
+  const names = monthFiles();
+  if (!names.length) return `${dir}|empty`;
+  const parts: string[] = [dir];
+  for (const name of names) {
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      parts.push(`${name}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
+    } catch { /* ignore */ }
+  }
+  return parts.join("|");
+}
+
+function readHeadHex(fd: number, size: number): string {
+  const len = Math.min(size, HEAD_HASH_BYTES);
+  if (len <= 0) return "";
+  const buf = Buffer.allocUnsafe(len);
+  const n = fs.readSync(fd, buf, 0, len, 0);
+  return n > 0 ? buf.subarray(0, n).toString("hex") : "";
+}
+
+function parseRangeIntoMap(fd: number, startOffset: number, byKey: Map<string, RequestRecord>): void {
+  const chunk = Buffer.allocUnsafe(256 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let pos = startOffset;
+  let n = 0;
+  while ((n = fs.readSync(fd, chunk, 0, chunk.length, pos)) > 0) {
+    pos += n;
+    const text = carry + decoder.write(chunk.subarray(0, n));
+    let start = 0;
+    let idx = text.indexOf("\n", start);
+    while (idx !== -1) {
+      const line = text.slice(start, idx);
+      start = idx + 1;
+      if (line.startsWith("{")) {
+        try {
+          const rec = JSON.parse(line) as RequestRecord;
+          byKey.set(keyOf(rec), rec);
+        } catch { /* 跳过半行 */ }
+      }
+      idx = text.indexOf("\n", start);
+    }
+    carry = text.slice(start);
+  }
+  carry += decoder.end();
+  if (carry.startsWith("{")) {
+    try {
+      const rec = JSON.parse(carry) as RequestRecord;
+      byKey.set(keyOf(rec), rec);
+    } catch { /* 跳过半行 */ }
+  }
+}
+
+function buildMonthBuckets(byKey: Map<string, RequestRecord>): Pick<MonthCacheEntry, "records" | "bySource" | "capacityRecords"> {
+  const records = [...byKey.values()];
+  const bySource = new Map<string, RequestRecord[]>();
+  const capacityRecords: RequestRecord[] = [];
+  for (const rec of records) {
+    const src = sourceOf(rec);
+    let bucket = bySource.get(src);
+    if (!bucket) {
+      bucket = [];
+      bySource.set(src, bucket);
+    }
+    bucket.push(rec);
+    if (CAPACITY_KINDS.has(rec.kind)) capacityRecords.push(rec);
+  }
+  return { records, bySource, capacityRecords };
+}
+
+/**
+ * 读取并按文件 size/mtime/ctime + 头部指纹做增量缓存：
+ * - 文件未变：零磁盘 I/O 直接复用去重后的记录与按来源分桶；
+ * - 尾部追加（最常见）：仅增量读取新增字节并原地更新去重 Map，毫秒级完成；
+ * - 整理重写或首次冷读：全量流式读取；最多保留最近 3 个月防止内存无界增长。
+ */
+function getMonthEntry(name: string): MonthCacheEntry | null {
+  const file = path.join(requestDir(), name);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    monthRecordCache.delete(file);
+    return null;
+  }
+  const hit = monthRecordCache.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs) {
+    monthRecordCache.delete(file);
+    monthRecordCache.set(file, hit);
+    return hit;
+  }
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch {
+    monthRecordCache.delete(file);
+    return null;
+  }
+  try {
+    const headHex = readHeadHex(fd, st.size);
+    let byKey: Map<string, RequestRecord>;
+    if (hit && st.size >= hit.size && hit.headHex === headHex && hit.size > 0) {
+      byKey = hit.byKey;
+      if (st.size > hit.size) parseRangeIntoMap(fd, hit.size, byKey);
+    } else {
+      byKey = new Map<string, RequestRecord>();
+      parseRangeIntoMap(fd, 0, byKey);
+    }
+    const buckets = buildMonthBuckets(byKey);
+    const entry: MonthCacheEntry = {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      headHex,
+      byKey,
+      ...buckets,
+    };
+    monthRecordCache.delete(file);
+    monthRecordCache.set(file, entry);
+    while (monthRecordCache.size > MONTH_CACHE_MAX) {
+      const oldest = monthRecordCache.keys().next().value;
+      if (oldest === undefined) break;
+      monthRecordCache.delete(oldest);
+    }
+    return entry;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
   }
 }
 
@@ -212,19 +366,27 @@ function readMonth(name: string) {
   return [...streamMonth(name)];
 }
 
-let firstAtCache: { name: string; size: number; mtimeMs: number; firstAt?: number } | null = null;
+let firstAtCache: { file: string; size: number; mtimeMs: number; firstAt?: number } | null = null;
 function readFirstAt(firstName?: string): number | undefined {
   if (!firstName) return undefined;
+  const file = path.join(requestDir(), firstName);
   try {
-    const st = fs.statSync(path.join(requestDir(), firstName));
-    if (firstAtCache && firstAtCache.name === firstName && firstAtCache.size === st.size && firstAtCache.mtimeMs === st.mtimeMs) {
+    const st = fs.statSync(file);
+    if (firstAtCache && firstAtCache.file === file && firstAtCache.size === st.size && firstAtCache.mtimeMs === st.mtimeMs) {
       return firstAtCache.firstAt;
     }
     let min: number | undefined;
-    for (const r of streamMonth(firstName)) {
-      if (Number.isFinite(r.at) && (min == null || r.at < min)) min = r.at;
+    const cachedMonth = monthRecordCache.get(file);
+    if (cachedMonth && cachedMonth.size === st.size && cachedMonth.mtimeMs === st.mtimeMs && cachedMonth.ctimeMs === st.ctimeMs) {
+      for (const r of cachedMonth.records) {
+        if (Number.isFinite(r.at) && (min == null || r.at < min)) min = r.at;
+      }
+    } else {
+      for (const r of streamMonth(firstName)) {
+        if (Number.isFinite(r.at) && (min == null || r.at < min)) min = r.at;
+      }
     }
-    firstAtCache = { name: firstName, size: st.size, mtimeMs: st.mtimeMs, firstAt: min };
+    firstAtCache = { file, size: st.size, mtimeMs: st.mtimeMs, firstAt: min };
     return min;
   } catch {
     return undefined;
@@ -262,6 +424,7 @@ export function compactRequests(replayed: RequestRecord[] = []) {
       for (let attempt = 0; ; attempt++) {
         try {
           fs.renameSync(tmp, file);
+          monthRecordCache.delete(file);
           break;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException)?.code;
@@ -338,6 +501,8 @@ export type RequestQuery = {
   capacityOnly?: boolean;
   /** 内部快速通道：调用方不需要会话标题/子代理元信息时跳过读取与缓存 sessions-index.json。 */
   skipSessionMeta?: boolean;
+  /** 内部快速预筛：在构造 RequestRow 之前过滤无关记录，避免把数万条其他来源行做完核验/估价再丢弃。 */
+  rawFilter?: (record: RequestRecord) => boolean;
 };
 
 /** 一个项目里某个「型号 × 思考等级 × 工具」组合的用量。effort 没记录的为 "unknown"。 */
@@ -625,11 +790,14 @@ function sessionMetaIndex() {
   return sessionMetaCache;
 }
 
-/** 释放模块级缓存（主进程空闲或窗口隐藏时调用，避免 usage-rollups / sessions-index 索引常驻堆内存）。 */
+/** 释放模块级缓存（主进程空闲或窗口隐藏时调用，避免 usage-rollups / sessions-index / 月度流水索引常驻堆内存）。 */
 export function clearRequestLogCaches() {
+  requestLogCacheGen++;
   attributionCache = null;
   sessionMetaCache = null;
   firstAtCache = null;
+  monthRecordCache.clear();
+  daySlotCache.clear();
 }
 
 /** 对账号要用到的：登录时间线和账号名，一次查询读一次。 */
@@ -743,12 +911,13 @@ function toRow(record: RequestRecord, fileOfficial: boolean | undefined, account
   const piOfficial = record.kind === "pi" ? isPiProviderOfficialAt(record.provider, record.at, accounts.piStore) : undefined;
   const official = routed ? true : record.kind === "antigravity" ? (fileOfficial ?? true) : record.kind === "pi" ? (record.provider ? piOfficial : fileOfficial) : fileOfficial;
   // 走中转 / API Key 的不是官方账号发的；CC Switch 导入的走它代理的也一样
-  const account = routed ? routed :
+  const resolvedAccount = routed ? routed :
     official === false || (record.kind === "cc-switch" && record.viaProxy)
       ? null
       : record.kind === "pi"
         ? resolvePiAccount(record.provider, record.at, accounts.piStore, accounts.labels, accounts.officialIndex)
         : resolveAccount(ACCOUNT_KIND_OF_SOURCE[sourceOf(record)], record.at, { ref: record.accountRef, email: record.accountEmail, at: record.accountAt, org: record.accountOrg, orgAt: record.accountOrgAt }, accounts.timeline, accounts.labels, accounts.agyTimeline);
+  const account = resolvedAccount ? internAccount(resolvedAccount, accounts.internedAccounts) : null;
   const verdict: { status: VerifyStatus; reasons: string[]; channel: string } = record.compaction
     ? { status: "unverified", reasons: [COMPACTION_REASON], channel: "压缩上下文（估算）" }
     : verifyRequest({
@@ -1210,19 +1379,23 @@ export function queryRequests(query: RequestQuery): RequestPage {
   );
 
   const inMonths = function* () {
-    // 倒序遍历月份并在单月内按「后写覆盖前写」去重，与 compactRequests() 保持一致（避免整理前读到旧重复行）
+    // 倒序遍历月份：命中增量月缓存时直接按来源/容量分桶迭代，避免每次查询从头全量解析几十 MB JSONL
     for (let i = names.length - 1; i >= 0; i--) {
       const name = names[i];
       const month = name.slice(0, 7);
       if (month < fromMonth || month > toMonth) continue;
-      const latest = new Map<string, RequestRecord>();
-      for (const raw of streamMonth(name, hint, Boolean(query.capacityOnly))) {
-        if (query.capacityOnly && raw.kind !== "claude-code" && raw.kind !== "codex" && raw.kind !== "grok-build" && raw.kind !== "pi") continue;
-        if (query.source !== "all" && sourceOf(raw) !== query.source) continue;
+      const entry = getMonthEntry(name);
+      if (!entry) continue;
+      const list = query.source !== "all"
+        ? (entry.bySource.get(query.source) ?? [])
+        : query.capacityOnly
+          ? entry.capacityRecords
+          : entry.records;
+      for (const raw of list) {
+        if (query.capacityOnly && !CAPACITY_KINDS.has(raw.kind)) continue;
         if (raw.at < preMinAt || raw.at > preMaxAt) continue;
-        latest.set(keyOf(raw), raw);
+        yield raw;
       }
-      yield* latest.values();
     }
     yield* cc.own;
   };
@@ -1231,6 +1404,7 @@ export function queryRequests(query: RequestQuery): RequestPage {
       if (raw.routeEventId) seenRouteEvents.add(raw.routeEventId);
       if (query.capacityOnly && raw.kind !== "claude-code" && raw.kind !== "codex" && raw.kind !== "grok-build" && raw.kind !== "pi") return;
       if (query.source !== "all" && sourceOf(raw) !== query.source) return;
+      if (query.rawFilter && !query.rawFilter(raw)) return;
       if (query.since != null && raw.at < query.since) return;
       if (query.until != null && raw.at > query.until) return;
       const day = dayOf(raw.at);

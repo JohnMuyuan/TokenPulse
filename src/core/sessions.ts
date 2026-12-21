@@ -1753,17 +1753,19 @@ function fileStamp(kind: AgentKind, file: string, agyLabelsMtime: number): { siz
   let size = st.size;
   let mtimeMs = st.mtimeMs;
   if (kind === "claude" && (/(?:^|[\\/])subagents[\\/]/i.test(file) || /^agent-/i.test(path.basename(file, ".jsonl")))) {
-    try {
-      const ms = fs.statSync(file.replace(/\.jsonl$/i, ".meta.json"));
+    let ms: fs.Stats | undefined;
+    try { ms = fs.statSync(file.replace(/\.jsonl$/i, ".meta.json"), { throwIfNoEntry: false }); } catch { ms = undefined; }
+    if (ms) {
       size += ms.size;
       mtimeMs = Math.max(mtimeMs, ms.mtimeMs);
-    } catch { /* 没有 .meta.json */ }
+    }
   } else if (kind === "grok") {
-    try {
-      const ss = fs.statSync(path.join(path.dirname(file), "summary.json"));
+    let ss: fs.Stats | undefined;
+    try { ss = fs.statSync(path.join(path.dirname(file), "summary.json"), { throwIfNoEntry: false }); } catch { ss = undefined; }
+    if (ss) {
       size += ss.size;
       mtimeMs = Math.max(mtimeMs, ss.mtimeMs);
-    } catch { /* 没有 summary.json */ }
+    }
   }
   return { size, mtimeMs };
 }
@@ -1772,15 +1774,38 @@ function indexFile() {
   return dataFile("sessions-index.json");
 }
 
+let cachedSessionIndex: { file: string; size: number; mtimeMs: number; ctimeMs: number; data: SessionIndex | null } | null = null;
+function readSessionIndex(): SessionIndex | null {
+  const file = indexFile();
+  let st: fs.Stats | undefined;
+  try { st = fs.statSync(file, { throwIfNoEntry: false }); } catch { st = undefined; }
+  if (!st) {
+    cachedSessionIndex = null;
+    return null;
+  }
+  if (
+    cachedSessionIndex &&
+    cachedSessionIndex.file === file &&
+    cachedSessionIndex.size === st.size &&
+    cachedSessionIndex.mtimeMs === st.mtimeMs &&
+    cachedSessionIndex.ctimeMs === st.ctimeMs
+  ) {
+    return cachedSessionIndex.data;
+  }
+  const data = readJson<SessionIndex | null>(file, null);
+  cachedSessionIndex = { file, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, data };
+  return data;
+}
+
 /** 索引文件是否已是当前版本（后台扫描仅在尚未建索引或版本升级时预热，避免每分钟全量重扫活跃会话）。 */
 export function hasCurrentSessionIndex(): boolean {
-  const stored = readJson<{ version?: number } | null>(indexFile(), null);
+  const stored = readSessionIndex();
   return stored?.version === INDEX_VERSION;
 }
 
 /** 列表。只重读大小或修改时间变了的会话文件，并统一做父子层级、Swarm 关联与子树用量归集。 */
 export function listSessions(): SessionSummary[] {
-  const stored = readJson<SessionIndex | null>(indexFile(), null);
+  const stored = readSessionIndex();
   const previous = stored?.version === INDEX_VERSION ? stored.files : {};
   const next: SessionIndex = { version: INDEX_VERSION, files: {} };
   let changed = !stored || stored.version !== INDEX_VERSION;
@@ -1983,13 +2008,22 @@ export function listSessions(): SessionSummary[] {
     if (!changed && JSON.stringify(entry) !== JSON.stringify(previous[file])) changed = true;
   }
   if (!changed && Object.keys(previous).some((file) => !(file in next.files))) changed = true;
-  if (changed) writeJson(indexFile(), next);
+  if (changed) {
+    const file = indexFile();
+    writeJson(file, next);
+    try {
+      const st = fs.statSync(file);
+      cachedSessionIndex = { file, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, data: next };
+    } catch {
+      cachedSessionIndex = null;
+    }
+  }
 
   return [...byKey.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 
 function filesOf(kind: AgentKind, id: string) {
-  const index = readJson<SessionIndex | null>(indexFile(), null);
+  const index = readSessionIndex();
   if (index?.version !== INDEX_VERSION) return [];
   return Object.entries(index.files ?? {})
     .filter(([, entry]) => entry.summary?.kind === kind && entry.summary.id === id)

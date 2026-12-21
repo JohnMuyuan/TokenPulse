@@ -8864,6 +8864,7 @@
       this._absorbedWakeSerial = -1;
       this._absorbedFlopSerial = -1;
       this._clipDirty = false;
+      this._lastFullClipSig = '';
       this._baseClipsIntact = false;
     }
 
@@ -9068,6 +9069,9 @@
           ready: false,
           failed: false,
           lastFrameTime: -1,
+          presentedFrames: 0,
+          uploadedFrame: -1,
+          rvfcActive: false,
           uploaded: false,
           hasFrame: false,
           lastW: 0,
@@ -9326,9 +9330,32 @@
         video.addEventListener('seeked', () => {
           if (mapRef.get(entry.key) !== entry || entry.failed) return;
           entry.uploaded = false;
+          entry.presentedFrames = (entry.presentedFrames || 0) + 1;
           markReady();
           notifyDirty();
         });
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          entry.rvfcActive = true;
+          let rvfcScheduled = false;
+          const scheduleRvfc = () => {
+            if (rvfcScheduled || entry.failed || mapRef.get(entry.key) !== entry || entry.video !== video) return;
+            rvfcScheduled = true;
+            try {
+              video.requestVideoFrameCallback(() => {
+                rvfcScheduled = false;
+                if (mapRef.get(entry.key) !== entry || entry.video !== video || entry.failed) return;
+                entry.presentedFrames = (entry.presentedFrames || 0) + 1;
+                notifyDirty();
+                if (!video.paused && !video.ended) scheduleRvfc();
+              });
+            } catch {
+              rvfcScheduled = false;
+              entry.rvfcActive = false;
+            }
+          };
+          video.addEventListener('play', scheduleRvfc);
+          video.addEventListener('loadeddata', scheduleRvfc);
+        }
         video.addEventListener('error', () => {
           if (mapRef.get(entry.key) !== entry) return;
           entry.failed = true;
@@ -9360,13 +9387,14 @@
         this._clipPlay?.action || '',
         this._clipPlay?.holdAction || '',
         this._pendingDirectEntry?.fromBridgeKey || '',
+        this._pendingDirectEntry?.toAction || '',
         ...this._bridgeQueue.map((b) => b.key),
       ]);
-      while (this._lazyTransitionLru.length > MAX_LAZY_TRANSITION_VIDEOS) {
+      while (this._lazyTransitionLru.length > MAX_LAZY_CLIP_VIDEOS) {
         const victimIdx = this._lazyTransitionLru.findIndex((k) => !keep.has(k));
         if (victimIdx < 0) break;
         const victimKey = this._lazyTransitionLru.splice(victimIdx, 1)[0];
-        const v = this._transitionClipsByKey.get(victimKey);
+        const v = this._getClip(victimKey);
         if (!v) continue;
         if (v.video) {
           try { v.video.pause(); v.video.removeAttribute('src'); v.video.load(); } catch { /* ignore */ }
@@ -9385,6 +9413,10 @@
         v.uploaded = false;
         v.hasFrame = false;
         v.loading = false;
+        v.lastFrameTime = -1;
+        v.presentedFrames = 0;
+        v.uploadedFrame = -1;
+        v.rvfcActive = false;
       }
     }
 
@@ -9536,6 +9568,19 @@
       this._clipPlay = null;
     }
 
+    _clipNeedsTexUpload(clip) {
+      if (!clip || clip.failed) return false;
+      if (!clip.uploaded) return true;
+      if (!clip.video) return false;
+      const v = clip.video;
+      if (!(v.readyState >= 2 && v.videoWidth > 0 && !v.seeking)) return false;
+      const curT = Number(v.currentTime);
+      if (clip.rvfcActive) {
+        return clip.presentedFrames !== clip.uploadedFrame || Math.abs(curT - clip.lastFrameTime) > 0.04;
+      }
+      return Math.abs(curT - clip.lastFrameTime) > 1e-4;
+    }
+
     _drawActionClip(clip, mix) {
       const gl = this.gl;
       if (!gl || !clip || clip.failed) return false;
@@ -9567,12 +9612,13 @@
       }
 
       const curT = clip.video ? Number(clip.video.currentTime) : 0;
-      const needUpload = canUpload && (!clip.uploaded || (clip.video && (!clip.video.paused || curT !== clip.lastFrameTime)));
+      const needUpload = canUpload && this._clipNeedsTexUpload(clip);
       if (needUpload) {
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
         clip.lastFrameTime = curT;
+        clip.uploadedFrame = clip.presentedFrames || 0;
         clip.uploaded = true;
         clip.hasFrame = true;
       } else if (!clip.hasFrame) {
@@ -11381,19 +11427,31 @@
       );
       const clipMix = activeClip && (activeClip.ready || (activeClip.tex && activeClip.hasFrame)) && !activeClip.failed ? this._clipPlay.mix : 0;
       if (clipMix >= 0.998) {
+        const fullSig = !softBlending
+          ? `${activeClip.key}|${this.canvas.width}x${this.canvas.height}|${needLaptopOverlay ? 1 : 0}|${activeClip.uploadedFrame ?? 0}|${Math.round((activeClip.lastFrameTime || 0) * 1000)}`
+          : '';
+        if (fullSig && this._lastFullClipSig === fullSig && !this._clipDirty && activeClip.hasFrame && !this._clipNeedsTexUpload(activeClip)) {
+          return true;
+        }
         let drew = false;
         if (softBlending) {
+          this._lastFullClipSig = '';
           const u = clamp(smoothstep(0, this._clipPlay.softBlendMs, blendElapsed), 0, 1);
           drew = this._drawActionClip(heldClip, 1);
           if (u > 0.001) drew = this._drawActionClip(activeClip, u) || drew;
         } else {
           drew = this._drawActionClip(activeClip, 1);
+          if (drew) {
+            this._clipDirty = false;
+            this._lastFullClipSig = `${activeClip.key}|${this.canvas.width}x${this.canvas.height}|${needLaptopOverlay ? 1 : 0}|${activeClip.uploadedFrame ?? 0}|${Math.round((activeClip.lastFrameTime || 0) * 1000)}`;
+          }
         }
         if (drew) {
           if (needLaptopOverlay) this._drawStageOverlay(this.workLaptopTex, 1);
           return true;
         }
       }
+      this._lastFullClipSig = '';
       const d = this.model.drawables;
       const tf = this._renderTransform();
       const { bounds, mat, leanVec, scaleVec, leanPivotX, leanPivotY, groundVec, groundPivotY } = tf;
@@ -11586,7 +11644,7 @@
 
   /** 默认 01 站姿锚点对应的 Live2D 精确呼吸相位（经真实 Electron WebGL 逐像素标定，earIoU=0.9983 / IoU=0.9996）。 */
   const DEFAULT_CLIP_BREATH = 0.30;
-  const MAX_LAZY_TRANSITION_VIDEOS = 12;
+  const MAX_LAZY_CLIP_VIDEOS = 6;
   const DIRECT_TRANSITION_KEY_RE = /^(?:tr_([A-Za-z0-9_-]{1,40})_to_([A-Za-z0-9_-]{1,40})|([A-Za-z0-9_-]{1,40})(?:->|__to__)([A-Za-z0-9_-]{1,40}))$/;
   function parseDirectTransitionKey(key) {
     if (typeof key !== 'string' || !key) return null;

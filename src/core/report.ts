@@ -1,17 +1,18 @@
+import fs from "fs";
 import { estimateCost, priceOf } from "./model-pricing";
 import { analyzeAccount, ACCOUNT_KINDS, rowsOfModelFamily, type AccountKind, type AccountReport, type HourRow, type WindowReport } from "./quota-monitor";
 import { readQuotaChecks, readQuotaHistory } from "./quota-history";
-import type { RequestRow } from "./request-log";
+import { queryRequests, requestLogCacheGeneration, requestsDirStamp, type RequestRow } from "./request-log";
 import { accountLabels } from "./login-timeline";
 import { readOfficialAccountStore } from "./accounts";
 import { localOnlyAccounts } from "./quota-calibration";
 import { readPressurePrefs } from "./quota-pressure";
 import { accountRows, cleanCapacity, FAMILY, readMarks } from "./quota-offmachine";
-import { queryRequests } from "./request-log";
 import type { QuotaSample } from "./quota-history";
 import { ccSwitchBuckets, ccSwitchEnabled, coveredDays, readCcSwitch, type CcSwitchStatus } from "./cc-switch";
 import { isPiProviderOfficialAt, readPiLoginStore } from "./pi-accounts";
 import { readRollups, emptyBucket, addUsage, type DayBuckets, type UsageBucket } from "./usage-scan";
+import { dataFile } from "./paths";
 
 /**
  * 把散落在各个文件状态里的账汇总成界面要的一份快照。
@@ -24,6 +25,28 @@ import { readRollups, emptyBucket, addUsage, type DayBuckets, type UsageBucket }
  */
 
 const HOUR_MS = 3_600_000;
+
+let officialRowsCache: { stamp: string; gen: number; rows: RequestRow[] } | null = null;
+function statSig(file: string): string {
+  try {
+    const st = fs.statSync(file);
+    return `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return "0";
+  }
+}
+function officialRowsStamp(sinceDay: string, since: number): string {
+  return [
+    sinceDay,
+    Math.floor(since / 60_000),
+    requestsDirStamp(),
+    statSig(dataFile("usage-rollups.json")),
+    statSig(dataFile("login-timeline.json")),
+    statSig(dataFile("pi-logins.json")),
+    statSig(dataFile("official-accounts.json")),
+    statSig(dataFile("route-ledger.jsonl")),
+  ].join("|");
+}
 
 export type Totals = UsageBucket & { tokens: number };
 export type UsageDetail = Totals & { day: string; source: string; model: string; priced: boolean; officialCostUsd?: number; apiCostUsd?: number };
@@ -459,20 +482,28 @@ export function buildSnapshot(now = Date.now()): Snapshot {
           official = [];
         } else {
           const since = Math.max(0, minSampleAt - 8 * 86_400_000);
-          official = queryRequests({
-            from: dayKey(since),
-            to: "2999-12-31",
-            since,
-            source: "all",
-            status: "all",
-            search: "",
-            sort: "time",
-            page: 0,
-            pageSize: 1,
-            all: true,
-            channel: "official",
-            capacityOnly: true,
-          }).rows;
+          const sinceDay = dayKey(since);
+          const stamp = officialRowsStamp(sinceDay, since);
+          const gen = requestLogCacheGeneration();
+          if (officialRowsCache && officialRowsCache.stamp === stamp && officialRowsCache.gen === gen) {
+            official = officialRowsCache.rows;
+          } else {
+            official = queryRequests({
+              from: sinceDay,
+              to: "2999-12-31",
+              since,
+              source: "all",
+              status: "all",
+              search: "",
+              sort: "time",
+              page: 0,
+              pageSize: 1,
+              all: true,
+              channel: "official",
+              capacityOnly: true,
+            }).rows;
+            officialRowsCache = { stamp, gen, rows: official };
+          }
         }
       } catch {
         official = [];

@@ -98,6 +98,9 @@ let scanTimer: NodeJS.Timeout | null = null, cursorTimer: NodeJS.Timeout | null 
 let listening = false, interactive = false, bubbleShown = false, bubbleReady = false, bubbleWantOpen = false, menuOpen = false;
 /** 盯着会话目录的 watcher；soonTimer 是文件变了以后那次扫描；scanGen 每次 stopTimers 加一，旧的扫描循环看到就不再排下一次。 */
 let watchers: fs.FSWatcher[] = [], soonTimer: NodeJS.Timeout | null = null, scanGen = 0;
+/** 仅针对当前活跃 Antigravity 会话动态挂接的非递归 swarm/subagents 监听器，替代对整个 brain/（数万文件）的递归监听。 */
+const activeBrainWatchers = new Map<string, fs.FSWatcher>();
+let screenPaused = false;
 let lastView = "", lastCursor = "", lastQuota: { id: string; quota: number; mood: PetMood } | null = null, lastKind = "", lastDeskStyle = "", lastMode: "idle" | "work" | "sleep" | "" = "";
 /** 最近一次有任务的是哪家（任务做完十分钟后不在 activity 里了，靠它记住「最近用的」）。 */
 let lastUsedKind: PetAccountKind | null = null;
@@ -212,9 +215,20 @@ export function setupDeskPet(next: Options) {
     const replace = () => { if (pet && !pet.isDestroyed() && !drag) { placePet(); keepOnTop(); } };
     screen.on("display-removed", replace);
     screen.on("display-metrics-changed", replace);
-    // 睡醒、解锁回来：锁屏界面、全屏程序之类可能把宠物压下去了
-    powerMonitor.on("resume", () => keepOnTop());
-    powerMonitor.on("unlock-screen", () => keepOnTop());
+    // 锁屏/休眠时暂停桌宠动画与高频光标轮询，醒来/解锁后立刻恢复并置顶
+    const pauseScreen = () => {
+      screenPaused = true;
+      if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", true);
+    };
+    const resumeScreen = () => {
+      screenPaused = false;
+      if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", false);
+      keepOnTop();
+    };
+    powerMonitor.on("lock-screen", pauseScreen);
+    powerMonitor.on("suspend", pauseScreen);
+    powerMonitor.on("resume", resumeScreen);
+    powerMonitor.on("unlock-screen", resumeScreen);
   }
   syncDeskPet();
 }
@@ -348,6 +362,7 @@ function startTimers() {
       pushDeskPet();
       if (bubbleVisible()) pushBubble(true);
       syncAsk();
+      syncActiveBrainWatchers(current, activity, soon);
     } catch (error) { console.error("[TokenPulse] 桌宠读取会话状态失败", error); }
     finally { scanning = false; if (again && gen === scanGen) { again = false; soon(); } }
   };
@@ -361,13 +376,18 @@ function startTimers() {
     scanTimer = setTimeout(() => { void scan().finally(loop); }, activity?.running.length ? SCAN_BUSY_MS : SCAN_EVERY_MS);
   };
   void scan().finally(loop);
-  topTimer = setInterval(() => keepOnTop(false), TOPMOST_EVERY_MS);
+  topTimer = setInterval(() => { if (!screenPaused) keepOnTop(false); }, TOPMOST_EVERY_MS);
   // 会话目录有 .jsonl（DeepSeek 是 .jsonl.zstd、Antigravity 是对话列表库与对话库）变了：马上看一次（新文件或未跟踪的老会话先把目录重扫一遍）。建不起来（目录不存在之类）就只靠定时扫描
   for (const { dir, recursive } of scanner.watchSpecs()) {
+    const isBrainRoot = !recursive && path.basename(dir).toLowerCase() === "brain";
     try {
       const watcher = fs.watch(dir, { recursive, persistent: false }, (event, name) => {
-        // Antigravity 的对话状态在 conversation_summaries.db、conversations/<id>.db（WAL 模式，先写 -wal / -shm）及 swarm/members.json
         const rel = String(name || "");
+        if (isBrainRoot) {
+          if (event === "rename" && rel) { invalidateAntigravitySwarmCache(); soon(); }
+          return;
+        }
+        // Antigravity 的对话状态在 conversation_summaries.db、conversations/<id>.db（WAL 模式，先写 -wal / -shm）
         if (!rel || !/\.jsonl(\.zstd)?$|\.db(-(wal|shm))?$|members\.json$|subagents[\\/][^\\/]+\.json$/.test(rel)) return;
         if (/members\.json$|subagents[\\/][^\\/]+\.json$/.test(rel)) invalidateAntigravitySwarmCache();
         else if (/\.db(-(wal|shm))?$/.test(rel)) noteAntigravityFileChanged(path.join(dir, rel));
@@ -378,13 +398,18 @@ function startTimers() {
       watchers.push(watcher);
     } catch { /* 目录不在：等定时扫描 */ }
   }
-  // 眼睛跟着鼠标：只发宠物身体中心到鼠标的相对位置，变了才发。光标在窗口外且停住超过 400ms 后自动降频至 ~48ms，减少主进程空转
+  // 眼睛跟着鼠标：只发宠物身体中心到鼠标的相对位置，变了才发。
+  // 光标在窗口外停住 >400ms 降频至 ~48ms，停住 >2s 进一步降频至 ~128ms，静止且未到空闲秒检时跳过窗口几何与屏幕查询。
   let tick = 0, movedAt = 0, idleAt = 0, lastInside = false;
   cursorTimer = setInterval(() => {
-    if (!pet || pet.isDestroyed() || !pet.isVisible() || drag) return;
+    if (screenPaused || !pet || pet.isDestroyed() || !pet.isVisible() || drag) return;
     const now = Date.now();
-    if (!lastInside && now - movedAt > 400 && ++tick % 3) return;
-    const point = screen.getCursorScreenPoint(), bounds = pet.getBounds(), sprite = spriteSize();
+    if (!lastInside) {
+      const stillMs = now - movedAt;
+      if (stillMs > 2000 && ++tick % 8) return;
+      if (stillMs > 400 && stillMs <= 2000 && ++tick % 3) return;
+    }
+    const point = screen.getCursorScreenPoint();
     const hadCursor = Number.isFinite(lastScreenCursor.x) && Number.isFinite(lastScreenCursor.y);
     const cursorMoved = point.x !== lastScreenCursor.x || point.y !== lastScreenCursor.y;
     if (cursorMoved) lastScreenCursor = { x: point.x, y: point.y, at: now };
@@ -398,6 +423,8 @@ function startTimers() {
       if (idle !== lastIdle) { lastIdle = idle; pet.webContents.send("desk-pet-idle", idle); }
       if (lastMode === "sleep" && (idle === 0 || (prevIdle >= 0 && idle < prevIdle))) pushDeskPet(true);
     }
+    if (hadCursor && !cursorMoved && !lastInside) return;
+    const bounds = pet.getBounds(), sprite = spriteSize();
     const rel: { x: number; y: number; cx?: number; cy?: number; mx?: number; my?: number } = { x: Math.round(point.x - (bounds.x + bounds.width / 2)), y: Math.round(point.y - (bounds.y + bounds.height - sprite.height * 0.55)) };
     // 键鼠互动桌面开着时，把光标在当前屏幕上的归一化坐标（0~1，右移增大）顺路带给宠物窗口，驱动小鼠标同向移动
     const prefsNow = options?.prefs();
@@ -423,12 +450,56 @@ function startTimers() {
   syncInputMonitor();
 }
 
+function syncActiveBrainWatchers(current: ActivityScanner, state: ActivityState, onChange: () => void) {
+  const roots = current.antigravityRoots();
+  if (!roots.length) return;
+  const wanted = new Set<string>();
+  const agyIds = new Set<string>();
+  for (const task of [...state.running, ...state.recent]) {
+    if (task.kind === "antigravity" && task.id) agyIds.add(task.id);
+    if (agyIds.size >= 8) break;
+  }
+  for (const root of roots) {
+    for (const id of agyIds) {
+      const sysDir = path.join(root, "brain", id, ".system_generated");
+      for (const sub of ["swarm", "subagents"]) {
+        const target = path.join(sysDir, sub);
+        if (fs.existsSync(target)) wanted.add(target);
+      }
+    }
+  }
+  for (const [dir, w] of [...activeBrainWatchers.entries()]) {
+    if (!wanted.has(dir)) {
+      try { w.close(); } catch { /* ignore */ }
+      activeBrainWatchers.delete(dir);
+    }
+  }
+  for (const dir of wanted) {
+    if (activeBrainWatchers.has(dir)) continue;
+    try {
+      const w = fs.watch(dir, { recursive: false, persistent: false }, (_event, name) => {
+        const rel = String(name || "");
+        if (rel && !rel.endsWith(".json")) return;
+        invalidateAntigravitySwarmCache();
+        onChange();
+      });
+      w.on("error", () => {
+        try { w.close(); } catch { /* ignore */ }
+        if (activeBrainWatchers.get(dir) === w) activeBrainWatchers.delete(dir);
+      });
+      activeBrainWatchers.set(dir, w);
+    } catch { /* 目录可能刚消失 */ }
+  }
+}
+
 function stopTimers() {
   scanGen++;
   for (const timer of [scanTimer, cursorTimer, dragTimer, flyTimer, soonTimer, topTimer]) if (timer) clearInterval(timer);
   scanTimer = cursorTimer = dragTimer = flyTimer = soonTimer = topTimer = null;
   for (const watcher of watchers) watcher.close();
   watchers = [];
+  for (const watcher of activeBrainWatchers.values()) { try { watcher.close(); } catch { /* ignore */ } }
+  activeBrainWatchers.clear();
   if (inputMonitor) { inputMonitor.stop(); inputMonitor = null; }
   autoPasswordActive = false;
   lastScreenCursor = { x: Number.NaN, y: Number.NaN, at: 0 };

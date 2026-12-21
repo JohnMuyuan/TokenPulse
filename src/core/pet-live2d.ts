@@ -218,7 +218,8 @@ export type Live2dActionTransitionConfig = Live2dActionClipConfig & {
 export type Live2dActionClipAsset = {
   path: string;
   mime: string;
-  data: Uint8Array;
+  data?: Uint8Array;
+  lazy?: boolean;
   source?: "base" | "outfit";
   durationMs?: number;
   stillMs?: number;
@@ -303,7 +304,8 @@ export const LIVE2D_PACK_MAX = 2048 * 1024 * 1024;
 export const LIVE2D_ACTION_CLIPS_MAX = 1024;
 export const LIVE2D_ACTION_TRANSITIONS_MAX = 1024;
 export const LIVE2D_FILES_MAX = 1200;
-export const LIVE2D_EAGER_TRANSITIONS_MAX_BYTES = 32 * 1024 * 1024;
+export const LIVE2D_EAGER_CLIPS_MAX_BYTES = 4 * 1024 * 1024;
+export const LIVE2D_EAGER_TRANSITIONS_MAX_BYTES = 2 * 1024 * 1024;
 export const LIVE2D_OUTFITS_MAX = 40;
 export const LIVE2D_OUTFIT_MANIFEST_MAX = 1024 * 1024;
 export const LIVE2D_OUTFIT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
@@ -1514,23 +1516,34 @@ export function readStoredLive2dBundle(packDir: string, config: Live2dConfig, op
 
   let actionClips: Record<string, Live2dActionClipAsset> | undefined;
   if (includeClips && config.actionClips) {
-    const map: Record<string, Live2dActionClipAsset> = {};
+    const entries: Array<{ key: string; clip: Live2dActionClipConfig; full: string; size: number; mime: string }> = [];
+    let clipBytes = 0;
     for (const [key, clip] of Object.entries(config.actionClips)) {
       const info = resolveSafeFile(root, clip.file, `actionClips.${key}`);
       if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error("动作片段超出大小限制");
       checkBudget(info.stat.size);
-      const buf = fs.readFileSync(info.full);
-      const mime = detectClipMime(buf);
+      const mime = detectClipMime(readHead(info.full, 128));
       if (!mime) throw new Error(`动作片段格式无效：${clip.file}`);
-      map[key] = {
-        path: clip.file,
-        mime,
-        data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      clipBytes += info.stat.size;
+      entries.push({ key, clip, full: info.full, size: info.stat.size, mime });
+    }
+    const eager = clipBytes <= LIVE2D_EAGER_CLIPS_MAX_BYTES;
+    const map: Record<string, Live2dActionClipAsset> = {};
+    for (const item of entries) {
+      let data: Uint8Array | undefined;
+      if (eager) {
+        const buf = fs.readFileSync(item.full);
+        data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      }
+      map[item.key] = {
+        path: item.clip.file,
+        mime: item.mime,
+        ...(data ? { data } : { lazy: true }),
         ...(clipSource ? { source: clipSource } : {}),
-        ...(clip.durationMs != null ? { durationMs: clip.durationMs } : {}),
-        ...(clip.stillMs != null ? { stillMs: clip.stillMs } : {}),
-        ...(clip.loop ? { loop: true } : {}),
-        ...(clip.bottomShow != null ? { bottomShow: clip.bottomShow } : {}),
+        ...(item.clip.durationMs != null ? { durationMs: item.clip.durationMs } : {}),
+        ...(item.clip.stillMs != null ? { stillMs: item.clip.stillMs } : {}),
+        ...(item.clip.loop ? { loop: true } : {}),
+        ...(item.clip.bottomShow != null ? { bottomShow: item.clip.bottomShow } : {}),
       };
     }
     if (Object.keys(map).length) actionClips = map;
@@ -1976,24 +1989,35 @@ export function readStoredLive2dMedia(
   };
   let actionClips: Record<string, Live2dActionClipAsset> | undefined;
   if (includeClips && config.actionClips) {
-    const map: Record<string, Live2dActionClipAsset> = {};
+    const entries: Array<{ key: string; clip: Live2dActionClipConfig; full: string; size: number; mime: string }> = [];
+    let clipBytes = 0;
     for (const [key, clip] of Object.entries(config.actionClips)) {
       if (disabled?.has(key)) continue;
       const info = resolveSafeFile(root, clip.file, `actionClips.${key}`);
       if (info.stat.size > LIVE2D_CLIP_MAX) throw new Error("动作片段超出大小限制");
       checkBudget(info.stat.size);
-      const buf = fs.readFileSync(info.full);
-      const mime = detectClipMime(buf);
+      const mime = detectClipMime(readHead(info.full, 128));
       if (!mime) throw new Error(`动作片段格式无效：${clip.file}`);
-      map[key] = {
-        path: clip.file,
-        mime,
-        data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      clipBytes += info.stat.size;
+      entries.push({ key, clip, full: info.full, size: info.stat.size, mime });
+    }
+    const eager = clipBytes <= LIVE2D_EAGER_CLIPS_MAX_BYTES;
+    const map: Record<string, Live2dActionClipAsset> = {};
+    for (const item of entries) {
+      let data: Uint8Array | undefined;
+      if (eager) {
+        const buf = fs.readFileSync(item.full);
+        data = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      }
+      map[item.key] = {
+        path: item.clip.file,
+        mime: item.mime,
+        ...(data ? { data } : { lazy: true }),
         source,
-        ...(clip.durationMs != null ? { durationMs: clip.durationMs } : {}),
-        ...(clip.stillMs != null ? { stillMs: clip.stillMs } : {}),
-        ...(clip.loop ? { loop: true } : {}),
-        ...(clip.bottomShow != null ? { bottomShow: clip.bottomShow } : {}),
+        ...(item.clip.durationMs != null ? { durationMs: item.clip.durationMs } : {}),
+        ...(item.clip.stillMs != null ? { stillMs: item.clip.stillMs } : {}),
+        ...(item.clip.loop ? { loop: true } : {}),
+        ...(item.clip.bottomShow != null ? { bottomShow: item.clip.bottomShow } : {}),
       };
     }
     if (Object.keys(map).length) actionClips = map;

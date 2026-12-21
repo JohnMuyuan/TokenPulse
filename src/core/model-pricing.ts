@@ -40,25 +40,43 @@ export type EstimateCostOptions = {
   requests?: number;
 };
 
-/** 单价表在 knowledge/models.json 里（见 knowledge.ts），这里只负责匹配。 */
+const priceMemoByRules = new WeakMap<ReturnType<typeof priceRules>, Map<string, ModelPrice | null>>();
+const PRICE_MEMO_MAX = 2048;
+
+/** 单价表在 knowledge/models.json 里（见 knowledge.ts），这里只负责匹配并按规则集引用做记忆化。 */
 export function priceOf(modelId: string): ModelPrice | null {
   const id = (modelId || "").trim();
   if (!id) return null;
   const rules = priceRules();
+  let memo = priceMemoByRules.get(rules);
+  if (memo) {
+    const hit = memo.get(id);
+    if (hit !== undefined) return hit;
+  } else {
+    memo = new Map<string, ModelPrice | null>();
+    priceMemoByRules.set(rules, memo);
+  }
+  let found: ModelPrice | null = null;
   const grokBuildBase = /^(?:[\w.-]+\/)?(?:[a-z]{2}\.)?(?:xai\.)?(grok-[\d.]+)-build(?=$|\[)/i.test(id)
     ? id.replace(/(grok-[\d.]+)-build(?=$|\[)/i, "$1")
     : "";
   if (grokBuildBase) {
     for (const row of rules) {
-      if (row.test.test(id) && row.price.match !== "grok.*(code|build)" && row.price.match !== "grok") return row.price;
+      if (row.test.test(id) && row.price.match !== "grok.*(code|build)" && row.price.match !== "grok") { found = row.price; break; }
     }
-    for (const row of rules) if (row.test.test(grokBuildBase)) return row.price;
+    if (!found) {
+      for (const row of rules) if (row.test.test(grokBuildBase)) { found = row.price; break; }
+    }
   }
-  for (const row of rules) if (row.test.test(id)) return row.price;
-  if (/orchestrator/i.test(id)) {
-    for (const row of rules) if (row.test.test("gemini-pro")) return row.price;
+  if (!found) {
+    for (const row of rules) if (row.test.test(id)) { found = row.price; break; }
   }
-  return null;
+  if (!found && /orchestrator/i.test(id)) {
+    for (const row of rules) if (row.test.test("gemini-pro")) { found = row.price; break; }
+  }
+  if (memo.size >= PRICE_MEMO_MAX) memo.clear();
+  memo.set(id, found);
+  return found;
 }
 
 export type TokenCounts = {
@@ -125,32 +143,42 @@ export function estimateCost(modelId: string, tokens: TokenCounts, opts?: Estima
  * - 若实际观测输入已超过基础档位（如未带 `[1m]` 后缀但已运行在 1M 上下文的会话），自动上调到对应长窗口档位，避免出现 >100% 假溢出；
  * - 完全未知的第三方自定义型号返回 null，界面不强行编造百分比。
  */
+const contextBaseMemo = new Map<string, { base: number | null; isClaude: boolean }>();
+const CONTEXT_MEMO_MAX = 2048;
+
 export function contextWindowOf(modelId: string, requestedId?: string, observedInput = 0): number | null {
-  const combined = `${requestedId || ""} ${modelId || ""}`.toLowerCase();
-  const id = (modelId || requestedId || "").trim().toLowerCase();
-  if (!id || id === "未知模型" || id === "unknown") return null;
-
-  let base: number | null = null;
-  if (/\[2m\]|(?:^|[\s\-_:/])2m(?:$|[\s\-_[\]])/.test(combined)) base = 2_000_000;
-  else if (/\[1m\]|(?:^|[\s\-_:/])1m(?:$|[\s\-_[\]])/.test(combined)) base = 1_000_000;
-  else if (/gemini-[234]|orchestrator/.test(id)) base = 1_000_000;
-  else if (/claude-/.test(id)) base = 200_000;
-  else if (/gpt-4\.1/.test(id)) base = 1_000_000;
-  else if (/gpt-[56]|codex/.test(id)) base = 400_000;
-  else if (/(?:^|\/)o[134](?:[-_]|$)/.test(id)) base = 200_000;
-  else if (/gpt-4o|gpt-oss/.test(id)) base = 128_000;
-  else if (/grok-4[\w.-]*fast/.test(id)) base = 2_000_000;
-  else if (/grok-4/.test(id)) base = 256_000;
-  else if (/grok-[23]/.test(id)) base = 131_072;
-  else if (/deepseek/.test(id)) base = 128_000;
-  else if (/kimi-k2/.test(id)) base = 256_000;
-  else if (/minimax/.test(id)) base = 1_000_000;
-  else if (/qwen3|glm-4|glm-5/.test(id)) base = 128_000;
-
+  const memoKey = requestedId ? `${requestedId}\u0000${modelId || ""}` : (modelId || "");
+  let entry = contextBaseMemo.get(memoKey);
+  if (!entry) {
+    const combined = `${requestedId || ""} ${modelId || ""}`.toLowerCase();
+    const id = (modelId || requestedId || "").trim().toLowerCase();
+    let base: number | null = null;
+    if (id && id !== "未知模型" && id !== "unknown") {
+      if (/\[2m\]|(?:^|[\s\-_:/])2m(?:$|[\s\-_[\]])/.test(combined)) base = 2_000_000;
+      else if (/\[1m\]|(?:^|[\s\-_:/])1m(?:$|[\s\-_[\]])/.test(combined)) base = 1_000_000;
+      else if (/gemini-[234]|orchestrator/.test(id)) base = 1_000_000;
+      else if (/claude-/.test(id)) base = 200_000;
+      else if (/gpt-4\.1/.test(id)) base = 1_000_000;
+      else if (/gpt-[56]|codex/.test(id)) base = 400_000;
+      else if (/(?:^|\/)o[134](?:[-_]|$)/.test(id)) base = 200_000;
+      else if (/gpt-4o|gpt-oss/.test(id)) base = 128_000;
+      else if (/grok-4[\w.-]*fast/.test(id)) base = 2_000_000;
+      else if (/grok-4/.test(id)) base = 256_000;
+      else if (/grok-[23]/.test(id)) base = 131_072;
+      else if (/deepseek/.test(id)) base = 128_000;
+      else if (/kimi-k2/.test(id)) base = 256_000;
+      else if (/minimax/.test(id)) base = 1_000_000;
+      else if (/qwen3|glm-4|glm-5/.test(id)) base = 128_000;
+    }
+    entry = { base, isClaude: base !== null && /claude-/.test(id) };
+    if (contextBaseMemo.size >= CONTEXT_MEMO_MAX) contextBaseMemo.clear();
+    contextBaseMemo.set(memoKey, entry);
+  }
+  const base = entry.base;
   if (base == null) return null;
   if (observedInput > base) {
     // Claude 长上下文只有 1M 档（没有 256K / 400K 中间档），超过 200K 直接升到 1M
-    if (/claude-/.test(id) && observedInput <= 1_000_000) return 1_000_000;
+    if (entry.isClaude && observedInput <= 1_000_000) return 1_000_000;
     for (const tier of [200_000, 256_000, 400_000, 1_000_000, 2_000_000]) {
       if (tier >= observedInput) return tier;
     }
