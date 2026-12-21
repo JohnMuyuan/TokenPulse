@@ -453,18 +453,25 @@ function startTimers() {
 function syncActiveBrainWatchers(current: ActivityScanner, state: ActivityState, onChange: () => void) {
   const roots = current.antigravityRoots();
   if (!roots.length) return;
-  const wanted = new Set<string>();
+  const wanted = new Map<string, "sys" | "sub">();
   const agyIds = new Set<string>();
+  const addId = (id?: string) => {
+    if (!id || agyIds.size >= 16) return;
+    agyIds.add(id);
+  };
   for (const task of [...state.running, ...state.recent]) {
-    if (task.kind === "antigravity" && task.id) agyIds.add(task.id);
-    if (agyIds.size >= 8) break;
+    if (task.kind !== "antigravity") continue;
+    addId(task.id);
+    for (const ch of task.children ?? []) addId(ch.id);
+    if (agyIds.size >= 16) break;
   }
   for (const root of roots) {
     for (const id of agyIds) {
       const sysDir = path.join(root, "brain", id, ".system_generated");
+      if (fs.existsSync(sysDir)) wanted.set(sysDir, "sys");
       for (const sub of ["swarm", "subagents"]) {
         const target = path.join(sysDir, sub);
-        if (fs.existsSync(target)) wanted.add(target);
+        if (fs.existsSync(target)) wanted.set(target, "sub");
       }
     }
   }
@@ -474,12 +481,16 @@ function syncActiveBrainWatchers(current: ActivityScanner, state: ActivityState,
       activeBrainWatchers.delete(dir);
     }
   }
-  for (const dir of wanted) {
+  for (const [dir, kind] of wanted) {
     if (activeBrainWatchers.has(dir)) continue;
     try {
       const w = fs.watch(dir, { recursive: false, persistent: false }, (_event, name) => {
         const rel = String(name || "");
-        if (rel && !rel.endsWith(".json")) return;
+        if (kind === "sys") {
+          if (rel && !/^(swarm|subagents)$/i.test(rel)) return;
+        } else if (rel && !rel.endsWith(".json")) {
+          return;
+        }
         invalidateAntigravitySwarmCache();
         onChange();
       });

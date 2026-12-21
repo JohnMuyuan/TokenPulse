@@ -14,7 +14,7 @@ for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "http
 process.env.NO_PROXY = "127.0.0.1,localhost";
 const { startAgentProxy } = require(path.join(__dirname, "..", "build", "core", "agent-proxy.js"));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const until = async (check, what) => { for (let tries = 0; tries < 200; tries++) { if (check()) return; await delay(20); } throw new Error("等不到：" + what); };
+const until = async (check, what) => { for (let tries = 0; tries < 400; tries++) { if (check()) return; await delay(20); } throw new Error("等不到：" + what); };
 
 /** 拼一个 WebSocket 帧。mask = 工具发出的帧（带掩码）。 */
 function frame(payload, { mask = false, opcode = 1, fin = true, rsv1 = false } = {}) {

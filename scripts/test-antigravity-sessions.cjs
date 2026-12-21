@@ -518,6 +518,67 @@ const summary = (id, title, nesting = 0, parentId = '', opts = {}) => summaries.
     assert.equal(s46Detail?.messages.find(m => m.role === 'assistant')?.model, 'claude-opus-4-6');
     pass('antigravity subagent sessions: Opus 4.6 subagent under Opus 5.5 parent is labeled claude-opus-4-6 even when model_enum/label inherits Opus 5.5');
 
+    // 长任务与多级子代理检测回归：
+    // 1. 非 Swarm 长对话曾派过历史子代理，等待后台命令（IDLE + not_fully_idle=1）时不再被当成休眠 Swarm 协调器误判为空闲
+    // 2. 3 层嵌套子代理（root -> mid -> leaf）中孙代理带 not_fully_idle=1 持续运行 25 分钟（>5m 且 >10m STALE_MS），仍归入主任务且不误判为空闲或 waiting
+    // 3. 运行超 15 分钟的长任务新派子代理时，hotIds 绕过 60s 冷缓存立即发现
+    const { ActivityScanner } = require('../build/core/agent-activity');
+    const LONG_BG = '99999999-2222-4000-8000-000000000018';
+    const LONG_OLD_SUB = '99999999-2222-4000-8000-000000000019';
+    const DEEP_ROOT = 'aaaaaaaa-3333-4000-8000-000000000020';
+    const DEEP_MID = 'bbbbbbbb-3333-4000-8000-000000000021';
+    const DEEP_LEAF = 'cccccccc-3333-4000-8000-000000000022';
+    const DEEP_NEW_SUB = 'dddddddd-3333-4000-8000-000000000023';
+    const nowLong = Date.now();
+    const sqlTs = (ms) => new Date(ms).toISOString().replace('T', ' ').replace('Z', '+00:00');
+    const setTime = (fp, ms) => fs.utimesSync(fp, new Date(ms), new Date(ms));
+
+    conversation(LONG_BG, [
+      [14, 3, userStep(nowLong - 20 * 60_000, '跑一个长任务')],
+      [15, 3, replyStep(nowLong - 12 * 60_000, { text: '已启动后台任务' })],
+    ]);
+    setTime(path.join(agy, 'conversations', LONG_BG + '.db'), nowLong - 12 * 60_000);
+    summary(LONG_BG, '长任务后台命令', 0, '', { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, modified: sqlTs(nowLong - 12 * 60_000) });
+    const longSubDir = path.join(agy, 'brain', LONG_BG, '.system_generated', 'subagents');
+    fs.mkdirSync(longSubDir, { recursive: true });
+    const oldSubJson = path.join(longSubDir, `${LONG_OLD_SUB}.json`);
+    fs.writeFileSync(oldSubJson, JSON.stringify({ conversationId: LONG_OLD_SUB, state: 'SUBAGENT_STATE_ALIVE', subagentDescriptor: { role: 'Old Worker' } }));
+    setTime(oldSubJson, nowLong - 48 * 3600_000);
+    setTime(longSubDir, nowLong - 48 * 3600_000);
+
+    conversation(DEEP_ROOT, [[14, 3, userStep(nowLong - 40 * 60_000, '多级子代理长任务')], [15, 3, replyStep(nowLong - 35 * 60_000, { text: '已派发' })]]);
+    setTime(path.join(agy, 'conversations', DEEP_ROOT + '.db'), nowLong - 35 * 60_000);
+    summary(DEEP_ROOT, '3 层子代理长任务', 0, '', { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, modified: sqlTs(nowLong - 35 * 60_000) });
+    conversation(DEEP_MID, [[101, 3, incomingStep(nowLong - 35 * 60_000, 'Lead')], [15, 3, replyStep(nowLong - 34 * 60_000, { text: '委派下层' })]]);
+    setTime(path.join(agy, 'conversations', DEEP_MID + '.db'), nowLong - 34 * 60_000);
+    summary(DEEP_MID, 'Lead', 1, DEEP_ROOT, { agentName: 'Lead', status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, modified: sqlTs(nowLong - 34 * 60_000) });
+    conversation(DEEP_LEAF, [[101, 3, incomingStep(nowLong - 34 * 60_000, 'Worker')], [15, 3, replyStep(nowLong - 25 * 60_000, { text: '后台计算中' })]]);
+    setTime(path.join(agy, 'conversations', DEEP_LEAF + '.db'), nowLong - 25 * 60_000);
+    summary(DEEP_LEAF, 'Worker', 2, DEEP_MID, { agentName: 'Worker', status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, modified: sqlTs(nowLong - 25 * 60_000) });
+
+    const longScanner = new ActivityScanner({
+      claude: path.join(root, 'none-c'),
+      codex: path.join(root, 'none-x'),
+      codexIndex: path.join(root, 'none.jsonl'),
+      antigravity: agy,
+    }, () => nowLong);
+    const longState1 = await longScanner.scan();
+    const bgTask = longState1.running.find(t => t.id === LONG_BG);
+    assert.ok(bgTask, '带历史子代理的非 Swarm 长任务在 IDLE + not_fully_idle=1 且静默 12 分钟时仍保持运行');
+    const deepTask = longState1.running.find(t => t.id === DEEP_ROOT);
+    assert.ok(deepTask, '3 层嵌套子代理运行 25 分钟仍能唤醒顶层主任务');
+    assert.equal(deepTask.status, 'tool', 'Antigravity 明确 summaryActive 的长子代理不被 90s WAITING_MS 误翻为 waiting');
+    assert.ok(deepTask.children?.some(c => c.id === DEEP_LEAF && c.status === 'working'), '孙代理挂入根任务 children');
+
+    // 先把 LONG_BG 刷入缓存，再立即给这个运行超 15 分钟的长任务新增子代理描述文件 -> 应立即可见，不被 60s 冷缓存屏蔽
+    const newSubJson = path.join(longSubDir, `${DEEP_NEW_SUB}.json`);
+    fs.writeFileSync(newSubJson, JSON.stringify({ conversationId: DEEP_NEW_SUB, state: 'SUBAGENT_STATE_ALIVE', subagentDescriptor: { typeName: 'research', role: 'Fresh Sub' } }));
+    conversation(DEEP_NEW_SUB, [[101, 3, incomingStep(nowLong - 1000, 'Fresh')], [132, 2, null, Buffer.concat([time(1, nowLong - 500), msg(4, str(1, 'c_new'), str(2, 'grep_search'), str(3, '{}'))])]]);
+    const longState2 = await longScanner.scan();
+    const bgTask2 = longState2.running.find(t => t.id === LONG_BG);
+    assert.ok(bgTask2?.children?.some(c => c.id === DEEP_NEW_SUB && c.status === 'working'), '热长任务新派子代理立即绕过冷缓存生效');
+    pass('antigravity long tasks & nested subagents: non-swarm not_fully_idle, 25m 3-level subagent chain, and hot brain cache bypass all work');
+
     console.log(`${checks}/${checks} antigravity session checks passed`);
   } finally {
     summaries.close();

@@ -130,6 +130,53 @@ check('watchSpecs avoids recursive Antigravity watching including brain/',()=>{
   assert.equal(find(path.join(agyCli,'brain'))?.recursive,false);
   assert.deepEqual(scanner.antigravityRoots(),[agy,agyCli]);
 });
+check('Claude active subagent keeps a parent older than 2h visible as running',async()=>{
+  const roots=rootsFor('claude-old-parent'), parent='old-parent', child='active-sub';
+  write(fileFor(roots,'claude',parent),'claude',events('claude',parent,old,{done:true}),old);
+  write(fileFor(roots,'claude',child,new Date(T),parent),'claude',events('claude',child,T,{parent}),T);
+  const res=await new ActivityScanner(roots,()=>T).scan();
+  assert.equal(res.running.length,1);
+  assert.equal(res.running[0].id,parent);
+  assert.equal(res.running[0].subagents,1);
+});
+check('Codex and DeepSeek 3-level nested subagents (root -> mid -> leaf) attribute to root',async()=>{
+  for(const kind of ['codex','deepseek']){
+    const roots=rootsFor('deep-'+kind), p='root-'+kind, mid='mid-'+kind, leaf='leaf-'+kind;
+    write(fileFor(roots,kind,p),kind,events(kind,p,T-2000,{done:true}),T-2000);
+    write(fileFor(roots,kind,mid),kind,events(kind,mid,T-1000,{done:true,parent:p}),T-1000);
+    write(fileFor(roots,kind,leaf),kind,events(kind,leaf,T,{parent:mid}),T);
+    const res=await new ActivityScanner(roots,()=>T).scan();
+    assert.equal(res.running.length,1,kind+' root should be running');
+    assert.equal(res.running[0].id,p,kind+' grandchild should bubble up to root');
+    assert.equal(res.running[0].subagents,1);
+    assert.equal(res.running[0].children?.[0]?.id,leaf);
+  }
+});
+check('Codex active subagent whose parent is older than 2h still shows as running via orphan fallback',async()=>{
+  const roots=rootsFor('codex-old-parent'), parent='ancient-parent', child='live-child';
+  write(fileFor(roots,'codex',parent),'codex',events('codex',parent,old,{done:true}),old);
+  write(fileFor(roots,'codex',child),'codex',events('codex',child,T,{parent}),T);
+  const res=await new ActivityScanner(roots,()=>T).scan();
+  assert.equal(res.running.length,1);
+  assert.equal(res.running[0].id,parent);
+  assert.equal(res.running[0].subagents,1);
+  assert.equal(res.running[0].children?.[0]?.id,child);
+});
+check('long-running Claude subagent revives immediately on new write after >10m silence without poke',async()=>{
+  const roots=rootsFor('claude-revive'), parent='p-rev', child='c-rev';
+  write(fileFor(roots,'claude',parent),'claude',events('claude',parent,T-1000,{done:true}),T-1000);
+  const subFile=fileFor(roots,'claude',child,new Date(T),parent);
+  write(subFile,'claude',events('claude',child,T,{parent}),T);
+  let now=T;
+  const scanner=new ActivityScanner(roots,()=>now);
+  assert.equal((await scanner.scan()).running.length,1);
+  now += STALE_MS + 60_000;
+  assert.equal((await scanner.scan()).running.length,0,'silent subagent expires after STALE_MS');
+  write(subFile,'claude',events('claude',child,now,{parent}),now);
+  const revived=await scanner.scan();
+  assert.equal(revived.running.length,1,'new subagent write revives immediately without poke');
+  assert.equal(revived.running[0].subagents,1);
+});
 (async()=>{
   let failed=0;
   try{for(const [name,run] of checks){try{await run();console.log('PASS '+name);}catch(e){failed++;console.error('FAIL '+name+': '+e.message);}}}

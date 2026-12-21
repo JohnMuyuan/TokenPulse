@@ -845,7 +845,8 @@ const brainEntryCache = new Map<string, BrainEntryCache>();
 const COLD_BRAIN_AGE_MS = 15 * 60_000;
 const COLD_BRAIN_TTL_MS = 60_000;
 const SUBDIR_RESCAN_MS = 15_000;
-const SETTLED_SUBAGENT_RE = /^(?:COMPLETED|DONE|FAILED|ERROR|CANCELED|CANCELLED|KILLED|STOPPED)$/i;
+const AGY_LONG_SUB_MS = 60 * 60_000;
+const SETTLED_SUBAGENT_RE = /^(?:SUBAGENT_STATE_)?(?:COMPLETED|DONE|FAILED|ERROR|CANCELED|CANCELLED|KILLED|STOPPED)$/i;
 
 /** 缓存各 conversations 目录的文件名集合与陈旧历史 DB 的上次检查时间，避免每次扫描对上百个历史子库反复 existsSync/statSync。 */
 const convFilesCache = new Map<string, { mtimeMs: number; scannedAt: number; files: Set<string> }>();
@@ -925,7 +926,7 @@ function activeBrainIds(brainDir: string, now: number): string[] {
  * 读取 Antigravity 的 Swarm 成员清单（`brain/<coord>/.system_generated/swarm/members.json`）
  * 与子代理描述（`brain/<parent>/.system_generated/subagents/<id>.json`）。按目录 mtime + 文件 size/mtime 多级缓存。
  */
-export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(), filterRoots?: Set<string>): AgySwarmMeta {
+export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(), filterRoots?: Set<string>, hotIds?: Set<string>): AgySwarmMeta {
   const dirs = Array.isArray(dir) ? dir : [dir];
   const now = Date.now();
   const swarmsByCoordinator = new Map<string, { id: string; title: string; members: AgySwarmMember[]; updatedAt: number }>();
@@ -933,6 +934,7 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
   const descriptorsById = new Map<string, AgySubagentDescriptor>();
 
   const filterLower = filterRoots ? new Set([...filterRoots].map((s) => s.toLowerCase())) : undefined;
+  const hotLower = hotIds ? new Set([...hotIds].map((s) => s.toLowerCase())) : undefined;
   const mergeSwarm = (bidLower: string, swarm: { id: string; title: string; members: AgySwarmMember[]; updatedAt: number }) => {
     for (const member of swarm.members) {
       const cidLower = member.conversationId.toLowerCase();
@@ -951,13 +953,26 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
 
   for (const root of dirs) {
     const brainDir = path.join(root, "brain");
-    const entries = filterRoots ? [...filterRoots] : activeBrainIds(brainDir, now);
+    const baseEntries = filterRoots ? [...filterRoots] : activeBrainIds(brainDir, now);
+    const entries = [...baseEntries];
+    if (!filterRoots && hotIds?.size) {
+      const seen = new Set(entries.map((s) => s.toLowerCase()));
+      for (const hid of hotIds) {
+        const hl = hid.toLowerCase();
+        if (!seen.has(hl)) {
+          seen.add(hl);
+          entries.push(hid);
+        }
+      }
+    }
     for (const bid of entries) {
       const bidLower = bid.toLowerCase();
       if (filterLower && !filterLower.has(bidLower)) continue;
+      const isHot = Boolean(hotLower?.has(bidLower));
       const cacheKey = `${brainDir.toLowerCase()}\u0000${bidLower}`;
       const cached = lruGet(brainEntryCache, cacheKey);
       if (
+        !isHot &&
         cached &&
         !cached.hasActive &&
         cached.latestMtimeMs > 0 &&
@@ -1034,6 +1049,7 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
         subDirMtimeMs = subDirStat.mtimeMs;
         latestMtimeMs = Math.max(latestMtimeMs, subDirMtimeMs);
         const reuseDirList = Boolean(
+          !isHot &&
           cached &&
           cached.subDirExists &&
           cached.subDirMtimeMs === subDirMtimeMs &&
@@ -1052,9 +1068,11 @@ export function antigravitySwarmMeta(dir: string | string[] = antigravityDirs(),
         }
         for (const name of subNames) {
           const prevSub = cached?.subFiles.get(name);
+          const explicitlySettled = Boolean(prevSub?.desc?.state && SETTLED_SUBAGENT_RE.test(prevSub.desc.state));
           if (
             prevSub &&
             prevSub.settled &&
+            (!isHot || explicitlySettled) &&
             prevSub.mtimeMs > 0 &&
             now - prevSub.mtimeMs >= COLD_BRAIN_AGE_MS &&
             now >= prevSub.checkedAt &&
@@ -1561,6 +1579,8 @@ export type AgyActivity = {
   running: boolean; nested: boolean;
   /** 顶层会话自身是否在运行（区别于仅靠子代理 / Swarm worker 拉起）。 */
   ownRunning?: boolean;
+  /** 摘要库明确标着 RUNNING 或（非 Swarm 休眠）not_fully_idle=1，长任务跨 10 分钟不误过期。 */
+  summaryActive?: boolean;
   /** 这个主对话下正在跑的子代理个数。 */
   subagents?: number;
   agentName?: string;
@@ -1714,7 +1734,34 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     }
   }
 
-  const swarmMeta = sharedSwarmMeta ?? antigravitySwarmMeta(allDirs);
+  const hotIds = new Set<string>();
+  const hotLower = new Set<string>();
+  const addHot = (rawId: unknown) => {
+    const s = typeof rawId === "string" ? rawId.trim() : "";
+    if (!s) return;
+    const low = s.toLowerCase();
+    if (hotLower.has(low)) return;
+    hotLower.add(low);
+    hotIds.add(s);
+  };
+  for (const row of rows) {
+    if (Number(row.killed || 0) !== 0) continue;
+    const statusStr = String(row.status ?? "");
+    const isRowActive = /RUNNING|BUSY|CANCELING/.test(statusStr) || Number(row.not_fully_idle || 0) !== 0 || sqliteTime(row.last_modified_time) >= now - 30 * 60_000;
+    if (isRowActive) {
+      addHot(row.conversation_id);
+      addHot(row.parent_conversation_id);
+    }
+  }
+  for (const pRow of parentRows) {
+    const cid = typeof pRow.conversation_id === "string" ? pRow.conversation_id.trim() : "";
+    const pid = typeof pRow.parent_id === "string" ? pRow.parent_id.trim() : "";
+    if (cid && pid && (hotLower.has(cid.toLowerCase()) || hotLower.has(pid.toLowerCase()))) {
+      addHot(cid);
+      addHot(pid);
+    }
+  }
+  const swarmMeta = sharedSwarmMeta ?? antigravitySwarmMeta(allDirs, undefined, hotIds);
   const parentOf = new Map<string, string>();
   const canonicalId = new Map<string, string>();
   const rawById = new Map<string, Record<string, unknown>>();
@@ -1830,15 +1877,6 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     allRows.push(synthetic);
   }
 
-  // Count known children per root so IDLE coordinators with not_fully_idle=1 only stay running when children are actually active.
-  const knownChildrenByRoot = new Map<string, number>();
-  for (const [lower] of parentOf) {
-    const rootId = rootOf(canonicalId.get(lower) ?? lower).toLowerCase();
-    if (rootId && rootId !== lower) {
-      knownChildrenByRoot.set(rootId, (knownChildrenByRoot.get(rootId) ?? 0) + 1);
-    }
-  }
-
   const byId = new Map<string, AgyActivity>();
   const ownActiveById = new Map<string, boolean>();
   const activeSubs = new Map<string, { items: AgyActivity[]; at: number }>();
@@ -1915,9 +1953,8 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     let ownActive = false;
     if (!nested) {
       ownActive = statusRunning || dbOpen || (!killed && notFullyIdle && Boolean(info.open));
-      const hasManagedChildren = Boolean(swarmCoord) || (knownChildrenByRoot.get(lower) ?? 0) > 0;
-      if (!statusRunning && !killed && notFullyIdle && !info.open && hasManagedChildren) {
-        // IDLE coordinator with not_fully_idle=1: stays idle unless an active child/worker wakes it below.
+      if (!statusRunning && !killed && notFullyIdle && !info.open && Boolean(swarmCoord)) {
+        // IDLE Swarm coordinator with not_fully_idle=1: stays idle unless an active worker wakes it below.
         running = false;
       } else {
         running = sumRunning || dbOpen;
@@ -1928,6 +1965,7 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
       running = statusRunning || dbOpen || swarmActive || (!swarmParked && sumRunning);
       ownActive = running;
     }
+    const summaryActive = running && sumRunning;
 
     const baseAt = running
       ? Math.max(sumAt, stamp?.mtimeMs ?? 0, swarmWorker && swarmWorking ? (swarmWorker.member.updatedAt ?? 0) : 0)
@@ -1958,6 +1996,7 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
       since: sqliteTime(row.last_user_input_time) || sumAt || at,
       running,
       ...(!nested ? { ownRunning: ownActive } : {}),
+      ...(summaryActive ? { summaryActive: true } : {}),
       title: typeof row.title === "string" ? row.title : "",
       workspace: workspacePath(typeof row.workspace_uris === "string" ? row.workspace_uris : null),
       nested,
@@ -1980,7 +2019,8 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
     const item = buildItem(row);
     if (!item) continue;
     byId.set(item.id.toLowerCase(), item);
-    if (item.nested && item.running && now - item.at <= 5 * 60_000) {
+    const nestedWindowMs = item.summaryActive ? AGY_LONG_SUB_MS : 5 * 60_000;
+    if (item.nested && item.running && now - item.at <= nestedWindowMs) {
       // Swarm 内置 monitor 每 ~3 分钟按定时器/板消息醒来巡检：不单独唤醒空闲协调器、不触发假完成音（仅明确提问时保留）
       if (isSwarmMonitor(item.id.toLowerCase()) && !item.ask && item.phase !== "waiting") continue;
       const rootId = rootOf(item.id);
@@ -2035,6 +2075,7 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
 
       if (!rootOwnActive) {
         root.running = true;
+        if (sub.items.some((c) => c.summaryActive)) root.summaryActive = true;
         root.ended = undefined;
         if (waitingChild) {
           root.phase = "waiting";
@@ -2066,16 +2107,15 @@ function readSingleDirActivity(since: number, dir: string, allDirs: string[], no
 /** 最近 since 之后动过的对话（支持同时扫描 Antigravity IDE 与 Antigravity CLI 目录并按会话合并）。读不到返回空的。 */
 export function readAntigravityActivity(since: number, dir: string | string[] = antigravityDirs(), now = Date.now()): AgyActivity[] {
   const dirs = Array.isArray(dir) ? dir : [dir];
-  const sharedSwarm = antigravitySwarmMeta(dirs);
   if (dirs.length === 1) {
-    const res = readSingleDirActivity(since, dirs[0], dirs, now, sharedSwarm);
+    const res = readSingleDirActivity(since, dirs[0], dirs, now);
     if (res.readFailed) partialActivityReads.add(res.items);
     return res.items;
   }
   const merged = new Map<string, AgyActivity>();
   let anyReadFailed = false;
   for (const d of dirs) {
-    const res = readSingleDirActivity(since, d, dirs, now, sharedSwarm);
+    const res = readSingleDirActivity(since, d, dirs, now);
     if (res.readFailed) anyReadFailed = true;
     for (const item of res.items) {
       const prev = merged.get(item.id);
@@ -2108,6 +2148,7 @@ export function readAntigravityActivity(since: number, dir: string | string[] = 
         ...priRest,
         running: prev.running || item.running,
         ...(ownRunning !== undefined ? { ownRunning } : {}),
+        ...(prev.summaryActive || item.summaryActive ? { summaryActive: true } : {}),
         nested: prev.nested || item.nested,
         at: Math.max(prev.at, item.at),
         since: Math.max(prev.since, item.since),
@@ -2388,11 +2429,10 @@ export function readAntigravityLiveConcurrency(now = Date.now()): {
   const ideDir = antigravityDir();
   const cliDir = antigravityCliDir();
   const allDirs = antigravityDirs();
-  const sharedSwarm = antigravitySwarmMeta(allDirs);
-  const ide = countDirLiveConcurrency(ideDir, allDirs, now, sharedSwarm);
+  const ide = countDirLiveConcurrency(ideDir, allDirs, now);
   const cli = path.resolve(cliDir).toLowerCase() === path.resolve(ideDir).toLowerCase()
     ? { requests: 0, clients: 0, upstream: 0 }
-    : countDirLiveConcurrency(cliDir, allDirs, now, sharedSwarm);
+    : countDirLiveConcurrency(cliDir, allDirs, now);
   return { ide, cli };
 }
 

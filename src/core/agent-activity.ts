@@ -74,7 +74,9 @@ export const ASK_STALE_MS = 60 * 60_000;
 /** 任务列表里「刚完成」保留多久。 */
 export const RECENT_MS = 10 * 60_000;
 /** 子代理没结束、文件却这么久没动：多半是被停掉了（停掉的子代理不写结束行），不再算在跑。 */
-export const SUB_STALE_MS = 5 * 60_000;
+export const SUB_STALE_MS = STALE_MS;
+/** Antigravity 摘要库明确标着 RUNNING / not_fully_idle=1 时的长任务过期上限（避免 10 分钟以上长命令/长子代理被误判空闲）。 */
+export const AGY_LONG_STALE_MS = 60 * 60_000;
 /** Antigravity Swarm 阶段交接稳定期：worker 或协调器刚停时等这段时间确认没有下一阶段被唤醒，才算整个 Swarm 目标完成。 */
 export const SWARM_SETTLE_MS = 8_000;
 /** 非 Swarm Antigravity 子代理交接稳定期：子代理刚完成、父会话尚未唤醒时短暂等待，避免提前弹完成提示音。 */
@@ -421,12 +423,18 @@ function lastActivityAt(inferred: Inferred | null, fileAt: number, now: number) 
 }
 
 /** 推出来的状态再看多久没动：太久没动的不算在跑；工具调用卡太久写成「可能在等你」；在问你的马上就是在等你。 */
-export function liveStatus(inferred: Inferred, mtimeMs: number, now: number): TaskStatus | null {
+export function liveStatus(
+  inferred: Inferred,
+  mtimeMs: number,
+  now: number,
+  opts?: { staleMs?: number; trustPhase?: boolean },
+): TaskStatus | null {
   mtimeMs = lastActivityAt(inferred, mtimeMs, now);
   if (inferred.status === "done") return "done";
   if (inferred.ask || inferred.status === "waiting") return now - mtimeMs > ASK_STALE_MS ? null : "waiting";
-  if (now - mtimeMs > STALE_MS) return null;
-  if (inferred.status === "tool" && now - mtimeMs > WAITING_MS) return "waiting";
+  const staleLimit = opts?.staleMs ?? STALE_MS;
+  if (now - mtimeMs > staleLimit) return null;
+  if (!opts?.trustPhase && inferred.status === "tool" && now - mtimeMs > WAITING_MS) return "waiting";
   return inferred.status;
 }
 
@@ -542,7 +550,7 @@ type AgyChildLike = {
 };
 type AgyActivityLike = Omit<ReturnType<typeof readAntigravityActivity>[number], "children"> & {
   agentName?: string; parentId?: string; swarm?: boolean; swarmTitle?: string;
-  ownRunning?: boolean; swarmWaiting?: boolean; pendingContinuation?: boolean; swarmAliveWorkers?: number;
+  ownRunning?: boolean; summaryActive?: boolean; swarmWaiting?: boolean; pendingContinuation?: boolean; swarmAliveWorkers?: number;
   children?: AgyChildLike[];
 };
 type AgySettle = {
@@ -637,6 +645,8 @@ export class ActivityScanner {
   private titles = { mtimeMs: -1, map: new Map<string, string>() };
   /** Antigravity 的对话：上一次的状态（和上面 entries 的 last / lastAsk 一个意思，另记 Swarm 阶段交接状态）。 */
   private agy = new Map<string, AgyHolder>();
+  /** 超过 KEEP_MS 的旧父会话下仍有活跃子代理（Codex / Grok / DeepSeek）时的兜底跟踪槽。 */
+  private orphanSubs = new Map<string, { last?: TaskStatus | null; lastAsk?: string }>();
   constructor(private roots: ActivityRoots = defaultRoots(), private now: () => number = Date.now) {}
 
   /** 两小时内变化的会话文件。日期目录是创建时间，Codex 恢复旧会话时必须检查旧日期；ctime 只用于发现，不作为活跃证据。 */
@@ -686,21 +696,40 @@ export class ActivityScanner {
         if (now - changed <= KEEP_MS) this.entries.set(file, { file, kind, size: -1, mtimeMs: stat.mtimeMs, task: null, inferred: null, read: false });
       } catch { /* 刚好被删了 */ }
     }
-    // 子代理：Claude 主会话旁边的 <会话 id>/subagents/，只收最近还在动的
+    // 子代理：Claude 主会话旁边的 <会话 id>/subagents/（即使主文件已超过 KEEP_MS 未写，只要子代理仍在动也要发现并拉起主会话）
+    const claudeSubDirs = new Map<string, string>();
     for (const entry of this.entries.values()) {
-      if (entry.kind !== "claude") continue;
-      const dir = path.join(entry.file.slice(0, -".jsonl".length), "subagents");
+      if (entry.kind === "claude") claudeSubDirs.set(path.join(entry.file.slice(0, -".jsonl".length), "subagents"), entry.file);
+    }
+    for (const project of await list(this.roots.claude)) {
+      if (!project.isDirectory()) continue;
+      const pDir = path.join(this.roots.claude, project.name);
+      for (const item of await list(pDir)) {
+        if (!item.isDirectory()) continue;
+        const subDir = path.join(pDir, item.name, "subagents");
+        if (!claudeSubDirs.has(subDir)) claudeSubDirs.set(subDir, path.join(pDir, item.name + ".jsonl"));
+      }
+    }
+    for (const [dir, parentFile] of claudeSubDirs) {
+      let hasActiveSub = false;
       for (const item of await list(dir)) {
         if (!item.isFile() || !item.name.endsWith(".jsonl")) continue;
         const file = path.join(dir, item.name);
-        if (this.subs.has(file)) continue;
+        if (this.subs.has(file)) { hasActiveSub = true; continue; }
         try {
           const stat = await fs.stat(file);
           if (now - Math.max(stat.mtimeMs, stat.ctimeMs) <= KEEP_MS) {
             const id = path.basename(file, ".jsonl");
-            this.subs.set(file, { file, kind: "claude", id, key: `claude:${id}`, parent: entry.file, name: "", size: -1, mtimeMs: stat.mtimeMs, inferred: null, read: false });
+            this.subs.set(file, { file, kind: "claude", id, key: `claude:${id}`, parent: parentFile, name: "", size: -1, mtimeMs: stat.mtimeMs, inferred: null, read: false });
+            hasActiveSub = true;
           }
         } catch { /* 刚好被删了 */ }
+      }
+      if (hasActiveSub && !this.entries.has(parentFile)) {
+        try {
+          const pStat = await fs.stat(parentFile);
+          this.entries.set(parentFile, { file: parentFile, kind: "claude", size: -1, mtimeMs: pStat.mtimeMs, task: null, inferred: null, read: false });
+        } catch { /* 主文件不存在时跳过 */ }
       }
     }
   }
@@ -766,6 +795,10 @@ export class ActivityScanner {
       if (ask && (!hit.ask || ask.at >= hit.ask.at)) hit.ask = ask;
       map.set(k, hit);
     };
+    const subParentByKey = new Map<string, { parent?: string; parentKey?: string }>();
+    for (const cand of this.subs.values()) {
+      if (cand.parent || cand.parentKey) subParentByKey.set(cand.key, { parent: cand.parent, parentKey: cand.parentKey });
+    }
     for (const sub of [...this.subs.values()]) {
       let stat;
       try { stat = await fs.stat(sub.file); } catch (err) {
@@ -834,8 +867,9 @@ export class ActivityScanner {
         } catch { sub.read = false; }
       }
       const seenAt = lastActivityAt(sub.inferred, Math.max(sub.mtimeMs, sub.changedAt ?? 0), now);
+      if (now - seenAt > KEEP_MS) { this.subs.delete(sub.file); continue; }
       const staleLimit = sub.inferred?.ask ? ASK_STALE_MS : SUB_STALE_MS;
-      if (now - seenAt > staleLimit) { this.subs.delete(sub.file); continue; }
+      if (now - seenAt > staleLimit) continue;
       const subLive = sub.inferred ? liveStatus(sub.inferred, seenAt, now) : null;
       if (!subLive || subLive === "done") continue;
       const displayName = clip(sub.name || sub.id.slice(0, 12), 36);
@@ -851,8 +885,23 @@ export class ActivityScanner {
         updatedAt: seenAt,
         ...(askText ? { ask: askText } : {}),
       };
-      if (sub.parent) pushBucket(byFile, sub.parent, brief, subAsk);
-      if (sub.parentKey) pushBucket(byKey, sub.parentKey, brief, subAsk);
+      // 多级嵌套子代理（A → B → C）：沿 parentKey 向上归集到顶层主会话，避免孙代理找不到父任务而被丢弃
+      let rootParent = sub.parent;
+      let rootParentKey = sub.parentKey;
+      if (rootParentKey) {
+        const seenKeys = new Set<string>([sub.key]);
+        for (let depth = 0; depth < 8 && rootParentKey; depth++) {
+          if (seenKeys.has(rootParentKey)) break;
+          seenKeys.add(rootParentKey);
+          const upper = subParentByKey.get(rootParentKey);
+          if (!upper || (!upper.parent && !upper.parentKey)) break;
+          if (upper.parent) rootParent = upper.parent;
+          if (upper.parentKey) rootParentKey = upper.parentKey;
+          else break;
+        }
+      }
+      if (rootParent) pushBucket(byFile, rootParent, brief, subAsk);
+      if (rootParentKey) pushBucket(byKey, rootParentKey, brief, subAsk);
     }
     return { byFile, byKey };
   }
@@ -1001,8 +1050,16 @@ export class ActivityScanner {
     if (now - this.lastFull >= FULL_SCAN_MS) { this.lastFull = now; await this.discover(now); }
     const running: AgentTask[] = [], recent: AgentTask[] = [], finished: string[] = [], failed: string[] = [], needsYou: string[] = [], asked: string[] = [];
     /** 一个会话这一次的状态：放进在跑 / 刚完成，和上一次比出做完了、出错了、问了你、在等你（holder 记着上一次）。 */
-    const consider = (holder: { last?: TaskStatus | null; lastAsk?: string }, base: AgentTask | null, inferred: Inferred | null, seen: number, sub?: { count: number; children?: SubagentBrief[] }, suppressFinish = false) => {
-      const status = inferred ? liveStatus(inferred, seen, now) : null;
+    const consider = (
+      holder: { last?: TaskStatus | null; lastAsk?: string },
+      base: AgentTask | null,
+      inferred: Inferred | null,
+      seen: number,
+      sub?: { count: number; children?: SubagentBrief[] },
+      suppressFinish = false,
+      liveOpts?: { staleMs?: number; trustPhase?: boolean },
+    ) => {
+      const status = inferred ? liveStatus(inferred, seen, now, liveOpts) : null;
       if (base && inferred && status) {
         const ask = status === "done" ? undefined : inferred.ask;
         const kids = status !== "done" && sub?.children?.length ? sortChildren(sub.children) : undefined;
@@ -1063,7 +1120,9 @@ export class ActivityScanner {
       const ask = a.ask && b.ask ? (a.ask.at >= b.ask.at ? a.ask : b.ask) : (a.ask ?? b.ask);
       return { count: children.filter((c) => c.status !== "idle").length, at: Math.max(a.at, b.at), children, ...(ask ? { ask } : {}) };
     };
+    const matchedParentKeys = new Set<string>();
     for (const entry of [...this.entries.values()]) {
+      if (entry.task) matchedParentKeys.add(entry.task.key);
       const sub = entry.task ? mergeSub(byFile.get(entry.file), byKey.get(entry.task.key)) : undefined;
       const seen = Math.max(lastActivityAt(entry.inferred, Math.max(entry.mtimeMs, entry.changedAt ?? 0), now), sub?.at ?? 0);
       let inferred = entry.inferred;
@@ -1077,6 +1136,41 @@ export class ActivityScanner {
       consider(entry, entry.task, inferred, seen, sub);
       if (now - seen > KEEP_MS) this.entries.delete(entry.file);
     }
+    // 兜底：若长任务的父会话文件超过 KEEP_MS 未更新、不在 entries 中，但仍有活跃子代理在跑，则按父 key 合成活跃任务避免漏检
+    const activeOrphanKeys = new Set<string>();
+    for (const [parentKey, sub] of byKey) {
+      if (matchedParentKeys.has(parentKey) || sub.count <= 0) continue;
+      const sep = parentKey.indexOf(":");
+      const rawKind = sep > 0 ? parentKey.slice(0, sep) : "";
+      const parentId = sep > 0 ? parentKey.slice(sep + 1) : "";
+      if (!parentId || !(rawKind in AGENT)) continue;
+      const kind = rawKind as TaskKind;
+      activeOrphanKeys.add(parentKey);
+      const holder = this.orphanSubs.get(parentKey) ?? {};
+      this.orphanSubs.set(parentKey, holder);
+      const toolName = sub.children.find((c) => c.tool)?.tool || "Agent";
+      const firstChild = sub.children[0];
+      const baseTask: AgentTask = {
+        key: parentKey,
+        kind,
+        agent: AGENT[kind],
+        id: parentId,
+        title: clip(firstChild?.name || parentId.slice(0, 12)),
+        project: "",
+        status: "tool",
+        since: firstChild?.since || sub.at,
+        updatedAt: sub.at,
+      };
+      const synthInferred: Inferred = {
+        status: sub.ask ? "waiting" : "tool",
+        since: firstChild?.since || sub.at,
+        at: sub.at,
+        tool: toolName,
+        ...(sub.ask ? { ask: sub.ask } : {}),
+      };
+      consider(holder, baseTask, synthInferred, sub.at, sub);
+    }
+    for (const k of [...this.orphanSubs.keys()]) if (!activeOrphanKeys.has(k)) this.orphanSubs.delete(k);
     // Antigravity：对话状态在它自己的对话列表库里（见 antigravity.ts 的 readAntigravityActivity），子代理 / Swarm worker 归入主对话的 subagents 与 children
     const agyDirs = [this.roots.antigravity, this.roots.antigravityCli].filter((dir): dir is string => !!dir);
     if (agyDirs.length) {
@@ -1204,7 +1298,8 @@ export class ActivityScanner {
           holder.hadActiveSubs = hasActiveSubs;
           holder.hadToolPhase = phase === "tool";
           holder.wasSwarm = isSwarm;
-          consider(holder, task, inferred, seenAt, subCount || children.length ? { count: subCount, children } : undefined);
+          const agyLiveOpts = item.summaryActive ? { staleMs: AGY_LONG_STALE_MS, trustPhase: true } : undefined;
+          consider(holder, task, inferred, seenAt, subCount || children.length ? { count: subCount, children } : undefined, false, agyLiveOpts);
         } else {
           const treatAsSwarm = isSwarm || Boolean(holder.wasSwarm);
           const pendingContinuation = Boolean(item.pendingContinuation);
