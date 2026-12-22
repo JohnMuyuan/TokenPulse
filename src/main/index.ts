@@ -9,7 +9,7 @@ import { accountSpeed, speedSeries } from "../core/pass-speed";
 import { copyShareCard, renderShareCard, saveShareCard, shareMilestones, shareMonth, shareWeek } from "./share";
 import { maybeWeeklySummary } from "../core/weekly-summary";
 import { destroyTrayPanel, hideTrayPanel, pushTrayPanel, resizeTrayPanel, setupTrayPanel, toggleTrayPanel, trayPanelData, type TrayPanelAgent } from "./tray-panel";
-import { deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, notifyDeskPetPack, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
+import { deskPetAdminInput, deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, notifyDeskPetPack, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
 import { importPetSound, listPetSounds, petSoundData, removePetSound } from "../core/pet-sound-file";
 import { accountKey, DESK_PET_OUTFITS_ENABLED, normalizeDeskPet, parseGrip } from "../core/desk-pet-model";
 import { importLive2dCore, importPetOutfit, importPetPack, listPetOutfits, listPetPacks, live2dCoreStatus, petLive2dClip, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetOutfit, removePetPack } from "../core/pet-pack";
@@ -1337,6 +1337,7 @@ if (!app.requestSingleInstanceLock()) {
       savePos: (pos) => { writePrefs({ deskPetPos: pos }); },
       saveMini: (on, edge) => { writePrefs(edge ? { deskPetMini: on, deskPetEdge: edge } : { deskPetMini: on }); sendToWin("desk-pet-changed"); },
       savePrefs: (patch) => { applyPrefs(patch); sendToWin("desk-pet-changed"); },
+      inputChanged: () => sendToWin("desk-pet-changed"),
       hide: () => applyPrefs({ deskPet: false }),
       snapshot: () => lastSnapshot,
       extraAccounts: () => antigravityQuota.lightPetAccounts(),
@@ -1607,7 +1608,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("desk-pet:bubble-data", () => deskPetBubbleData());
     ipcMain.on("desk-pet:bubble-size", (_event, width: unknown, height: unknown) => resizeDeskPetBubble(Number(width), Number(height)));
     ipcMain.on("desk-pet:bubble-action", (_event, action: unknown, value: unknown) => deskPetBubbleAction(action, value));
-    ipcMain.handle("desk-pet:status", () => ({ on: readPrefs().deskPet, view: deskPetView(), shown: !!deskPetWindows().pet, outfitsEnabled: DESK_PET_OUTFITS_ENABLED }));
+    ipcMain.handle("desk-pet:status", () => ({ on: readPrefs().deskPet, view: deskPetView(), shown: !!deskPetWindows().pet, adminInput: deskPetAdminInput(), outfitsEnabled: DESK_PET_OUTFITS_ENABLED }));
     ipcMain.handle("desk-pet:accounts", () => {
       return [...(lastSnapshot?.accounts ?? []), ...antigravityQuota.lightPetAccounts()].filter((account) => account.five || account.week).map((account) => ({ id: accountKey(account), name: accountTitle(account) }));
     });

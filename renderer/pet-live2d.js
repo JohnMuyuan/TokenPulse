@@ -572,6 +572,22 @@
     const t = clamp(Number(u) || 0, 0, 1);
     return t < 0.5 ? (t / 0.5) * 0.35 : 0.65 + ((t - 0.5) / 0.5) * 0.35;
   }
+  /**
+   * 捂眼抬手（桌上的手臂和捂眼的手臂是两组图层）。u 是 0..1 的进度，松开时倒着走。
+   * 桌上的手先淡出，捂眼手臂以手肘为轴从桌沿抬到眼前；原来的手臂垫在后面，等它抬到位再撤，中间不露空。
+   */
+  const COVER_MS = 320;
+  const UNCOVER_MS = 240;
+  function coverLift(u) {
+    const t = clamp(Number(u) || 0, 0, 1);
+    const rise = smoothstep(0.1, 1, t);
+    return {
+      hands: 1 - smoothstep(0.12, 0.44, t),
+      under: 1 - smoothstep(0.7, 0.95, t),
+      cover: smoothstep(0.08, 0.36, t),
+      scaleY: lerp(0.28, 1, rise),
+    };
+  }
   /** 打字倾身：伸出距离死区 / 满幅距离（舞台像素），按键后保持与淡出时间，越界补偿最多放大到 shiftX 的倍数。 */
   const LEAN_DEAD_PX = 6;
   const LEAN_FULL_PX = 46;
@@ -645,6 +661,11 @@
   const ART_FINGER_ORDER = ['thumb', 'index', 'middle', 'ring', 'pinky'];
   // 30 Hz 下留出两帧供手腕到达远键，第三帧抬指。高帧率下缩短短击驻留。
   const ART_TAP_MS = 58;
+  /** 十指手握鼠标时，手和鼠标向外侧斜多少。pet-desk.js 画鼠标用同一个值。 */
+  const MOUSE_GRIP_RAD = 0.28;
+  /** 单指按下时最多比待命长多少；敲完一键后手掌停留多久再回待命区。 */
+  const ART_PRESS_REACH = 1.15;
+  const ART_LINGER_MS = 720;
   // 跨区换键时手腕也要赶上短击。只加速远距离的水平移动，近键沿用原有阻尼。
   function wristTravelTau(delta, projected) {
     if (!projected) return HAND_TRAVEL_TAU;
@@ -732,7 +753,7 @@
         key: '',
       };
     }
-    return { mode: 'kb', active: false, gameMode: false, mousePt: null, fingers };
+    return { mode: 'kb', active: false, gameMode: false, mousePt: null, grip: 0, gripPt: null, fingers };
   }
 
   /* ---------- 桌前“小生活”：按键小表情、视线跟手、待机小动作、打字节奏 ---------- */
@@ -6558,17 +6579,21 @@
           this.privacy = this.r4PrivStage / 3;
         } else {
           // R3 兼容：捂眼进入/退出采用约 80ms 干脆进度 + privacyParamOf 跳过 [0.35..0.65] 重影带
-          const privStep = dt / 0.08;
-          if (targetPriv > this.privacy) this.privacy = Math.min(targetPriv, this.privacy + privStep);
+          const privStep = dt / (this.coverArms ? (covering ? COVER_MS : UNCOVER_MS) / 1000 : 0.08);
+          // 还没坐到桌前就要捂眼：直接以捂眼的样子入座
+          if (this.coverArms && covering && (this.deskPose || 0) < 0.5) this.privacy = 1;
+          else if (targetPriv > this.privacy) this.privacy = Math.min(targetPriv, this.privacy + privStep);
           else if (targetPriv < this.privacy) this.privacy = Math.max(targetPriv, this.privacy - privStep);
         }
-        this.privPulse = isR5Artic ? 0 : damp(this.privPulse || 0, 0, dt, 0.055);
+        // 有抬手过程的，身体随手起落平滑下压；直接换图的在切换那一刻压一下
+        const pulse = this.coverArms ? (covering ? 0.8 : -0.5) * Math.sin(Math.PI * this.privacy) : 0;
+        this.privPulse = isR5Artic ? 0 : damp(this.privPulse || 0, pulse, dt, 0.055);
       }
       const privParam = hasPrivStage ? this.privacy : privacyParamOf(this.privacy);
       const privActiveL = hasPrivStage ? (this.r4PrivStage >= 0.50) : (privParam >= 0.5);
       const privActiveR = hasPrivStage ? (this.r4PrivStage >= (isR5Artic ? 1.05 : 0.50)) : (privParam >= 0.5);
       const privActive = privActiveL;
-      if (!isR5Artic && !reducedMotion && onDesk && privActive !== prevPrivActive) {
+      if (!this.coverArms && !isR5Artic && !reducedMotion && onDesk && privActive !== prevPrivActive) {
         this.privPulse = privActive ? 1 : -0.7;
       }
       if (!onDesk) this.privPulse = 0;
@@ -7071,6 +7096,9 @@
         const tapDropL = reducedMotion ? (1.2 * bounceL) : ((hasRollL ? 0.9 : 1.3) * bounceL);
         const tapDropR = reducedMotion ? (1.2 * bounceR) : ((hasRollR ? 0.9 : 1.3) * bounceR);
 
+        // 十指手打字：敲完先回一半等下一键，停手了才回到待命区，不每敲一下就来回缩
+        const lingerL = Boolean(this._handMap?.left && !gameModeR && !wantMouseActive);
+        const lingerR = Boolean(this._handMap?.right && !gameModeR && !wantMouseActive);
         const restTau = isR5Artic && !onDesk && this.deskPose >= 0.50 ? 0.22 : 0.068;
         let tgtL = restL, wExL = 0, tauL = restTau, effArmL = armL, activeKeyL = false, activeMouseL = false, fingL_ = null, pressL = false, poseL = 'hover', phaseL = 'rest';
         if (armL) {
@@ -7081,7 +7109,8 @@
           } else if (covering && !privActive && fingL) {
             const liftW = hasPrivStage ? smoothstep(0, 0.48, this.r4PrivStage) : 1;
             tgtL = { x: restL.x, y: restL.y - 6 * liftW };
-            tauL = hasPrivStage ? 0.055 : 0.025;
+            // 有抬手过程时手就地离开键鼠，不先横着滑回中间
+            tauL = hasPrivStage ? 0.055 : (this.coverArms ? 0.11 : 0.025);
           } else if (covering) {
             tgtL = { x: (eCx - eSpan * 1.18) * 4, y: eCy * 4 + 9 };
             wExL = -12;
@@ -7118,7 +7147,7 @@
             wExL = 5;
             tauL = isR5Artic ? 0.030 : 0.020;
             activeKeyL = true;
-          } else if (!reducedMotion && !justReleasedLongL && dtTapL < 340 && lastLeft) {
+          } else if (!reducedMotion && lastLeft && (lingerL ? dtTapL < ART_LINGER_MS : !justReleasedLongL && dtTapL < 340)) {
             const kp = mapKb(lastLeft.x, lastLeft.y);
             const postLift = hasRollL ? (1.4 * bounceL * Math.min(1.15, liftK)) : (3.2 * bounceL * liftK);
             tgtL = { x: kp.x, y: kp.y - postLift };
@@ -7147,7 +7176,7 @@
           } else if (covering && !privActive && fingR) {
             const liftW = hasPrivStage ? smoothstep(0, 0.48, this.r4PrivStage) : 1;
             tgtR = { x: restR.x, y: restR.y - 6 * liftW };
-            tauR = hasPrivStage ? 0.055 : 0.025;
+            tauR = hasPrivStage ? 0.055 : (this.coverArms ? 0.11 : 0.025);
           } else if (covering) {
             tgtR = { x: (eCx + eSpan * 1.18) * 4, y: eCy * 4 + 9 };
             wExR = 12;
@@ -7184,7 +7213,7 @@
             wExR = -5;
             tauR = isR5Artic ? 0.030 : 0.020;
             activeKeyR = true;
-          } else if (!reducedMotion && !justReleasedLongR && !gameModeR && dtTapR < 320 && lastRight) {
+          } else if (!reducedMotion && !gameModeR && lastRight && (lingerR ? dtTapR < ART_LINGER_MS : !justReleasedLongR && dtTapR < 320)) {
             const kp = mapKb(lastRight.x, lastRight.y);
             const postLift = hasRollR ? (1.4 * bounceR * Math.min(1.15, liftK)) : (3.2 * bounceR * liftK);
             tgtR = { x: kp.x, y: kp.y - postLift };
@@ -7384,8 +7413,8 @@
             sumCx += cx; sumCy += cy; cnt++;
             minX = Math.max(minX, cx - comfortLat);
             maxX = Math.min(maxX, cx + comfortLat);
-            minY = Math.max(minY, wPt.y - kOffY - boneY * 1.02);
-            const minReach = f === 'thumb' ? 1.5 * hsArt : boneY * 0.62;
+            minY = Math.max(minY, wPt.y - kOffY - boneY * (items.length > 1 ? 1.02 : 0.88));
+            const minReach = f === 'thumb' ? 1.5 * hsArt : boneY * (items.length > 1 ? 0.62 : 0.78);
             maxY = Math.min(maxY, brace ? cy : wPt.y - kOffY - minReach);
           }
           if (!cnt) return null;
@@ -7393,7 +7422,7 @@
           // 多排跨度超过舒适区时，让最长的伸指至少能压到远排的近沿。
           const nearEdge = minY - 2.5 * kbScale;
           const wy = minY <= maxY ? clamp(homeW.y, minY, maxY) : Math.max(nearEdge, sumCy / cnt);
-          const settle = phase === 'post' ? smoothstep(90, 255, elapsed) : 0;
+          const settle = phase === 'post' ? (isGame ? smoothstep(90, 255, elapsed) : 0.5 * smoothstep(110, 300, elapsed) + 0.5 * smoothstep(320, ART_LINGER_MS, elapsed)) : 0;
           return toHandParam(side, { x: lerp(wx, homeW.x, settle), y: lerp(wy, homeW.y, settle) });
         };
         const stabilizePalm = (rawPt, anchorPt, isGame, allowCross = false) => {
@@ -8156,7 +8185,9 @@
         hand.active = Boolean(enabled && !privActive);
         hand.mode = isMouse ? 'mouse' : 'kb';
         hand.gameMode = Boolean(isGame);
-        if (!hand.active) return;
+        if (!hand.active) { hand.grip = 0; return; }
+        // 握上、离开鼠标时，手的倾斜平滑过渡
+        hand.grip = reducedMotion ? Number(isMouse) : damp(hand.grip || 0, Number(isMouse), dt, 0.06);
 
         // 收集当前物理按住的每根手指（同一只手可同时按 2/3/4/5 根手指，精确绑定到目标键帽）
         const heldMap = new Map();
@@ -8179,6 +8210,7 @@
           const mp = desk.mousePos();
           const mc = mapKb(mp.x, mp.y);
           hand.mousePt = mc;
+          hand.gripPt = mc;
           const bs = side === 'left' ? -1 : 1;
           restTargets.index = { x: mc.x - 4.4 * bs * kbScale, y: mc.y + 4.8 * kbScale };
           restTargets.middle = { x: mc.x + 4.4 * bs * kbScale, y: mc.y + 5.2 * kbScale };
@@ -8440,6 +8472,10 @@
       this._absorbedWakeSerial = -1;
       this._absorbedFlopSerial = -1;
       this._clipDirty = false;
+      this._fade = null;
+      this._fadeTex = null;
+      this._stepNow = 0;
+      this._renderedAt = -1;
       this._onClipFrame = null;
       this._onStatus = null;
       this._pageHidden = false;
@@ -8484,6 +8520,9 @@
           this._clipPending = null;
           this.workLaptopTex = null;
           this._workLaptopActive = false;
+          this._fade = null;
+          this._fadeTex = null;
+          this._renderedAt = -1;
           this._absorbedWakeSerial = -1;
           this._absorbedFlopSerial = -1;
           for (const c of this.actionClips.values()) {
@@ -8578,6 +8617,15 @@
 
     allowsBottomActionClip(action) {
       return Boolean(action && BOTTOM_ACTION_CLIPS.has(action) && this.hasActionClip(action));
+    }
+
+    /** 贴着这条边时，这个动作放的是片段还是模型自己的原生动作。和 step() 里挑片段的条件一致。 */
+    playsActionClip(action, edge, working) {
+      if (!this.hasActionClip(action)) return false;
+      if (!edge) return true;
+      if (edge === 'bottom') return BOTTOM_ACTION_CLIPS.has(action);
+      if (edge === 'top') return false;
+      return WORK_CHAIN_CLIPS.has(action) || Boolean((working || this._workLaptopActive) && this.hasWorkStateClip());
     }
 
     hasWorkStateClip() {
@@ -8731,7 +8779,16 @@
     }
 
     isClipPending() {
-      return Boolean((this._clipPending && this._clipPending.active) || this._bridgeQueue.length > 0 || this._windDown || this._peakCatchup);
+      const p = this._clipPlay;
+      const loading = Boolean(p?.active && p.readyAt < 0 && !this._pageHidden && (p.elapsedMs || 0) < CLIP_WAIT_MS);
+      return Boolean(loading || (this._clipPending && this._clipPending.active) || this._bridgeQueue.length > 0 || this._windDown || this._peakCatchup);
+    }
+
+    /** 正在叠化或收尾：这几百毫秒要按设置的帧率画，不能用待机的低帧率。 */
+    isBlending() {
+      const p = this._clipPlay;
+      const cover = this.ctrl?.privacy || 0;
+      return Boolean(this._fade || this._windDown || (p?.active && p.mix > 0.001 && p.mix < 0.998) || (cover > 0 && cover < 1));
     }
 
     setPageHidden(hidden, now = Date.now()) {
@@ -8763,6 +8820,7 @@
         if (this._peakCatchup && pausedMs > 0) {
           this._peakCatchup.startNow += pausedMs;
         }
+        this._fade = null;
       }
     }
 
@@ -8864,8 +8922,10 @@
       this._absorbedWakeSerial = -1;
       this._absorbedFlopSerial = -1;
       this._clipDirty = false;
-      this._lastFullClipSig = '';
       this._baseClipsIntact = false;
+      this._lastFullClipSig = '';
+      this._fade = null;
+      this._renderedAt = -1;
     }
 
     _releaseModelResources(opts = {}) {
@@ -8942,10 +9002,12 @@
         if (this.quadIdxBuf) gl.deleteBuffer(this.quadIdxBuf);
         if (this.maskTex) gl.deleteTexture(this.maskTex);
         if (this.maskFbo) gl.deleteFramebuffer(this.maskFbo);
+        if (this._fadeTex) gl.deleteTexture(this._fadeTex);
         if (this.mainProg) gl.deleteProgram(this.mainProg);
         if (this.maskProg) gl.deleteProgram(this.maskProg);
       }
       this.posBuf = this.quadUvBuf = this.quadIdxBuf = this.maskTex = this.maskFbo = this.mainProg = this.maskProg = null;
+      this._fade = this._fadeTex = null;
       this.gl = null;
       if (this.canvas && this.canvas.removeEventListener) {
         if (this._onLost) this.canvas.removeEventListener('webglcontextlost', this._onLost);
@@ -9697,6 +9759,95 @@
       return true;
     }
 
+    /**
+     * 画面即将突变（硬切到底层模型、旧片段没有纹理可垫、贴边姿势互换）时，把切换前的画面拷成纹理盖在最上面，再淡出。
+     * hold：新片段还没解出首帧，先定格，就绪后由 step() 开始淡出（最多等 CLIP_WAIT_MS）。
+     * shown：step() 开头记下的播放状态。走到这里时它可能已经被清掉，重画旧画面要用它。
+     */
+    _captureFade(now, shown, hold = false) {
+      const gl = this.gl;
+      const w = this.canvas?.width, h = this.canvas?.height;
+      if (!gl || typeof gl.copyTexImage2D !== 'function' || gl.isContextLost?.() || this._pageHidden || !w || !h) return false;
+      if (this._renderedAt < 0 || now - this._renderedAt > 500) return false;
+      const play = this._clipPlay, laptop = this._workLaptopActive;
+      this._clipPlay = shown.play;
+      this._workLaptopActive = shown.laptop;
+      this._lastFullClipSig = '';
+      let drew = false;
+      try { drew = this.render('all'); } finally {
+        this._clipPlay = play;
+        this._workLaptopActive = laptop;
+        this._lastFullClipSig = '';
+      }
+      if (!drew) return false;
+      gl.activeTexture(gl.TEXTURE0);
+      if (!this._fadeTex) {
+        this._fadeTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, this._fadeTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, this._fadeTex);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, w, h, 0);
+      this._fade = { at: hold ? -1 : now, since: now };
+      return true;
+    }
+
+    /** 预乘线性叠化：out = a * 旧画面 + (1 - a) * 新画面，重叠处不透底。 */
+    _drawFade() {
+      const gl = this.gl, loc = this.mainLoc, f = this._fade;
+      const a = f.at < 0 ? 1 : 1 - smoothstep(0, FADE_MS, this._stepNow - f.at);
+      if (a <= 0.002) return;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.BLEND);
+      gl.useProgram(this.mainProg);
+      gl.uniform4f(loc.mat, 1, 1, 0, 0);
+      gl.uniform4f(loc.lean, 0, 0, 1, 0);
+      gl.uniform2f(loc.pivot, LW * 0.5, 236);
+      gl.uniform2f(loc.scale, 1, 1);
+      gl.uniform2f(loc.viewport, this.canvas.width, this.canvas.height);
+      gl.uniform1f(loc.opacity, 1);
+      gl.uniform4f(loc.mult, 1, 1, 1, 1);
+      gl.uniform4f(loc.screen, 0, 0, 0, 1);
+      gl.uniform1f(loc.useMask, 0);
+      gl.uniform1f(loc.invMask, 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this._fadeTex);
+      gl.uniform1i(loc.tex, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadUvBuf);
+      gl.enableVertexAttribArray(loc.uv);
+      gl.vertexAttribPointer(loc.uv, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIdxBuf);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
+      // 从画布拷出来的纹理上下和图片相反，顶点顺序也反过来
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, 1, 1, 1, 1, -1, -1, -1]), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(loc.pos);
+      gl.vertexAttribPointer(loc.pos, 2, gl.FLOAT, false, 0, 0);
+      gl.blendColor(0, 0, 0, a);
+      gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+      gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+
+    /** 提前读入接下来会用到的片段，轮到它时不用现等。 */
+    _prefetchNext(wantKey, anchor, working) {
+      const next = this._bridgeQueue.slice(1).map((b) => b.key);
+      if (wantKey) next.push(wantKey);
+      if (working && !this._bridgeQueue.length) {
+        next.push(...(anchor === '08' ? ['thinkToWork', 'thinkOut'] : ['workToThink', 'workOut']));
+      }
+      for (const key of next) {
+        const c = this._getClip(key);
+        if (c?.lazy && !c.video && !c.img && !c.loading && !c.failed) this._hydrateClipEntry(c);
+      }
+    }
+
     /** 在画布最前景叠加与动作片段同舞台坐标对齐的透明贴图（如工作态常驻悬空笔记本），不清屏、零偏色。 */
     _drawStageOverlay(texInfo, alpha = 1) {
       const gl = this.gl;
@@ -9780,6 +9931,10 @@
       if (opts?.desk && this.usesArticulatedDesk()) {
         opts = { ...opts, petDesk: root.PulsePetDesk.fitArticulatedDesk(opts.petDesk) };
       }
+      const shown = { play: this._clipPlay, laptop: this._workLaptopActive };
+      const shownMix = shown.play?.active ? (shown.play.mix || 0) : 0;
+      this._stepNow = now;
+      if (this._fade && (opts?.reducedMotion || (this._fade.at >= 0 && now - this._fade.at >= FADE_MS))) this._fade = null;
       const rawReqAction = opts?.action || '';
       const rawActionSerial = opts?.actionSerial ?? 0;
       const miniEdge = opts?.miniEdge || '';
@@ -9810,6 +9965,7 @@
       const deskBlend = Number(this.ctrl?.deskBlend) || 0;
       const deskPose = Number(this.ctrl?.deskPose) || 0;
       const isSideMini = miniEdge === 'left' || miniEdge === 'right';
+      const shownSidePose = this.ctrl?.miniEdge === 'left' || this.ctrl?.miniEdge === 'right';
       const sideWorkEnabled = isSideMini && this.hasWorkStateClip();
       const allowBottomAction = miniEdge === 'bottom' && BOTTOM_ACTION_CLIPS.has(reqAction);
       const allowSideWorkReaction = Boolean(
@@ -10196,9 +10352,20 @@
           const prevLive = Boolean(prevClip && prevClip.ready && !prevClip.failed && !(prevClip.video && prevClip.video.ended));
           const directNonHub = Boolean(curActive.directSwap && prevAnchorInfo?.start !== '01');
           const minWindDownEl = directNonHub ? 0 : 160;
-          if (prevLive && dur > 300 && el >= minWindDownEl && rem > 140) {
+          if (prevLive && dur > 300 && el >= minWindDownEl && dur - prevProjMs > 8) {
             const progress = el / dur;
-            if (progress >= 0.45 && rem <= 1344) {
+            if (rem <= 140) {
+              // 已经在淡出：原速放完，不在半透明处切断
+              this._windDown = {
+                action: prevKey,
+                serial: curActive.serial,
+                mode: 'accel',
+                startNow: now,
+                durMs: Math.ceil(rem),
+                speed: 1,
+                startMix: curActive.mix || 1,
+              };
+            } else if (progress >= 0.45 && rem <= 1344) {
               const accelSpeed = clamp(rem / 240, 1.8, 3.2);
               this._windDown = {
                 action: prevKey,
@@ -10279,6 +10446,8 @@
       const breathAnchor = this._clipBreathAnchor();
 
       if (!canClip) {
+        if (!rm && !onDesk && (shownMix > 0.02 || shownSidePose !== isSideMini)) this._captureFade(now, shown);
+        else if (this._fade && this._fade.at < 0) this._fade.at = now;
         this._pauseActiveClip();
         if (effWantClip) {
           if (!this._clipPending || this._clipPending.action !== reqKey || this._clipPending.serial !== serial) {
@@ -10345,7 +10514,14 @@
         );
         const prevHoldKey = directEntry?.fromBridgeKey || prevAction;
         const prevHold = sameChain && prevHoldKey && prevHoldKey !== reqKey ? this._getClip(prevHoldKey) : null;
-        const holdAction = (prevHold && !prevHold.failed && prevHold.tex && prevHold.hasFrame) ? prevHoldKey : '';
+        let holdAction = (prevHold && !prevHold.failed && prevHold.tex && prevHold.hasFrame) ? prevHoldKey : '';
+        // 旧片段的纹理垫不住（没解出过首帧、不同组、画面里还叠着常驻电脑）就定格整张画面
+        const snapped = Boolean(
+          !rm && (!holdAction || enteringWorkFromOverlay)
+          && (shownMix > 0.02 || sameChain || shownSidePose)
+          && this._captureFade(now, shown, true)
+        );
+        if (snapped) holdAction = '';
         let seekStartMs = 0;
         if (directEntry && !isLoop) {
           const rawStill = clip.stillMs >= 0 ? clip.stillMs : Math.round(durMs * 0.45);
@@ -10360,7 +10536,7 @@
           ? 0
           : (directEntry?.softExit
             ? 120
-            : ((isDirectBridge || directEntry || isBridge || prevPlay?.isBridge) ? 85 : 0));
+            : ((isDirectBridge || directEntry || isBridge || prevPlay?.isBridge || startingOverlayReaction) ? 85 : 0));
         const startTargetSec = isLoop ? 0 : (seekStartMs / 1000);
         const curVidTime = clip.video && Number.isFinite(clip.video.currentTime) ? clip.video.currentTime : 0;
         const needsInitialSeek = Boolean(
@@ -10394,6 +10570,7 @@
           keepsWorkLaptop,
           softBlendMs,
           directSwap: sameChain,
+          snapped,
           holdAction,
         };
         clip.uploaded = false;
@@ -10524,6 +10701,9 @@
       st.isLoop = isLoop;
       st.isBridge = isBridge;
 
+      if (this._fade && this._fade.at < 0 && (clip.ready || clip.failed || now - this._fade.since >= CLIP_WAIT_MS)) this._fade.at = now;
+      if (st.readyAt >= 0) this._prefetchNext(wantKey, this._poseAnchor, opts?.state === 'work');
+
       const curAnchorInfo = this.clipAnchorOf(reqKey);
       if (!st.isDirectTransition && (isLoop || (st.mediaMs || 0) >= durMs * 0.45)) {
         this._poseAnchor = curAnchorInfo.end;
@@ -10531,6 +10711,8 @@
 
       const holdClip = st.holdAction ? this._getClip(st.holdAction) : null;
       const hasHold = Boolean(holdClip && !holdClip.failed && holdClip.tex && holdClip.hasFrame);
+      // 淡入从首帧就绪算起。按请求时刻算，片段加载稍慢就会从 0 直接跳到 1
+      const shownMs = st.readyAt >= 0 ? Math.max(0, now - st.readyAt) : 0;
       const keepFullAtEnd = Boolean(
         (this._bridgeQueue.length > 1)
         || (isBridge && wantClip && (!activeBridgeHead?.isDirectTransition || activeBridgeHead.endsAt !== 'idle'))
@@ -10539,17 +10721,16 @@
       if (!clip.ready && !hasHold) {
         st.mix = 0;
       } else if (this._windDown?.mode === 'fade') {
-        const u = clamp((now - this._windDown.startNow) / Math.max(1, this._windDown.durMs), 0, 1);
-        const ease = 1 - Math.pow(1 - u, 3);
+        const ease = smoothstep(0, Math.max(1, this._windDown.durMs), now - this._windDown.startNow);
         st.mix = clamp((this._windDown.startMix || 1) * (1 - ease), 0, 1);
-      } else if (rm || (st.directSwap && isLoop)) {
+      } else if (rm || ((st.directSwap || st.snapped) && isLoop)) {
         st.mix = 1;
       } else if (isLoop) {
-        st.mix = clamp(smoothstep(0, 100, elapsedMs), 0, 1);
+        st.mix = clamp(smoothstep(0, 100, shownMs), 0, 1);
       } else {
-        const enterMix = st.directSwap ? 1 : smoothstep(0, 80, elapsedMs);
+        const enterMix = (st.directSwap || st.snapped) ? 1 : smoothstep(0, 80, shownMs);
         const mediaPos = st.mediaMs ?? elapsedMs;
-        const exitSpan = this._windDown?.mode === 'accel'
+        const exitSpan = this._windDown?.mode === 'accel' && this._windDown.speed > 1
           ? Math.min(180, Math.max(70, 75 * (this._windDown.speed || 1)))
           : 120;
         const exitMix = (!keepFullAtEnd && durMs > 300) ? (1 - smoothstep(durMs - exitSpan, durMs, mediaPos)) : 1;
@@ -10573,7 +10754,7 @@
       this.ctrl.step(now, underSleep
         ? { ...opts, miniEdge: '', action: '', state: 'sleep', look: null }
         : (clipExited
-          ? { ...opts, action: '', state: 'idle', look: null }
+          ? { ...opts, miniEdge: isSideMini ? '' : miniEdge, action: '', state: 'idle', look: null }
           : {
             ...opts,
             miniEdge: '',
@@ -10601,7 +10782,9 @@
       this._leftHoverIdx = -1;
       this._rightHoverIdx = -1;
       this._articulatedHandsReady = false;
+      this._coverArms = null;
       const ctrl = this.ctrl;
+      if (ctrl) ctrl.coverArms = false;
       const m = this.model;
       if (!ctrl || !m || !ctrl.frontMask || (!ctrl.slots.fingerL && !ctrl.slots.fingerR)) return;
       const d = m.drawables;
@@ -10657,6 +10840,7 @@
           this._rightHoverIdx = rightHover;
           this._articulatedHandsReady = true;
           this._handCalibKey = '';
+          this._detectCoverArms();
         }
       } catch {
         this._articulatedHandsReady = false;
@@ -10672,6 +10856,48 @@
         }
       }
       if (this._articulatedHandsReady) this._ensureHandProjectionCalib();
+    }
+
+    /** 找出捂眼时互换的两组手臂图层：1 捂眼的手臂，2 桌上的手臂。凑不齐就沿用模型自己的直接切换。 */
+    _detectCoverArms() {
+      const ctrl = this.ctrl, m = this.model, d = m.drawables, mask = ctrl.frontMask;
+      if (!ctrl.slots.privacy || ctrl.slots.privacyStage) return;
+      // 和平时打字一样用悬停手势，模型自带的拳头贴图不算手臂
+      ctrl._setRaw('fingerL', 1);
+      ctrl._setRaw('fingerR', 1);
+      m.update();
+      const deskOp = Float32Array.from(d.opacities);
+      ctrl._setRaw('privacy', 1);
+      m.update();
+      const kind = new Uint8Array(d.count);
+      let elbow = -1e9, covers = 0, arms = 0;
+      for (let i = 0; i < d.count; i++) {
+        if (!mask[i] || this._fingerStickerMask[i]) continue;
+        if (deskOp[i] > 0.5 && d.opacities[i] <= 0.01) { kind[i] = 2; arms++; }
+        if (deskOp[i] > 0.01 || d.opacities[i] <= 0.5) continue;
+        kind[i] = 1;
+        covers++;
+        // 模型坐标 y 向上。两只手臂里较高的底边是手肘，另一只的贴图可能连着衣摆，会更低
+        const vp = d.vertexPositions[i];
+        let low = 1e9;
+        for (let k = 1; k < vp.length; k += 2) low = Math.min(low, vp[k]);
+        elbow = Math.max(elbow, low);
+      }
+      if (covers < 2 || arms < 2) return;
+      this._coverArms = { kind, elbow };
+      ctrl.coverArms = true;
+    }
+
+    /** 捂眼进度对应的图层状态；没在捂眼、或模型没有可互换的手臂时返回 null。 */
+    _coverState() {
+      const arms = this._coverArms, u = Number(this.ctrl?.privacy) || 0;
+      if (!arms || u <= 0.001 || (this.ctrl.deskPose || 0) < 0.5) return null;
+      return { ...arms, ...coverLift(u) };
+    }
+
+    /** 捂眼的手臂画在键盘后面：先于键盘画，返回画没画。 */
+    renderCoverArms() {
+      return Boolean(this._coverState()) && this.render('cover');
     }
 
     /** 标定模型 ParamHandLX/LY/RX/RY 到 288×224 屏幕腕口坐标的线性映射（随 deskScale / deskOffsetX / deskOffsetY 自动更新）。 */
@@ -10909,6 +11135,12 @@
         const palmH = (isMouse ? 8.6 : 8.0) * hs;
         const wristHalfW = clamp(anc.cuffW * 0.48, 7.2 * hs, 10.2 * hs);
         const mousePt = hand.mousePt && { x: hand.mousePt.x, y: hand.mousePt.y + (opts.mouse?.travel || 0) * kbScale };
+        // 前臂从肩膀斜着伸向鼠标，手和鼠标一起顺着它转，不在手腕处拐直。绕鼠标中心整体转，指尖和按键的相对位置不变。
+        // 离鼠标远时不转，避免带偏正在打字的手。
+        const pivot = mousePt || hand.gripPt;
+        const gripAngle = pivot && hand.grip > 0.001
+          ? -sideSign * MOUSE_GRIP_RAD * hand.grip * (1 - smoothstep(6, 22, Math.hypot(wx - pivot.x, wy + 9 - pivot.y)))
+          : 0;
         const palmCx = isMouse && mousePt ? wx + clamp((mousePt.x - wx) * 0.4, -3, 3) : wx;
         const palmBaseY = wy;
         const palmCy = palmBaseY + palmH * 0.52;
@@ -10935,8 +11167,14 @@
           pinky:  { bw: 4.0 * hs, tw: 3.25 * hs, maxR: 9.4 * hs,  minR: 5.4 * hs, maxLat: 4.6 * hs, arch: 1.6 * hs, restLen: 7.2 * hs, restDx:  0.75, phase: 3.9 },
         };
 
-        const curl = { thumb: 0.66, index: 0.72, middle: 0.76, ring: 0.66, pinky: 0.55 };
-        const fan = { thumb: -3.4, index: -1.35, middle: -0.45, ring: 0.15, pinky: 0.65 };
+        // 待命时五指半伸着搭在键上。够键靠手掌带过去，单指按下只多伸 ART_PRESS_REACH，否则看着像手指被拉长。
+        // 带修饰键的组合和游戏多键要同时够几排，放宽到 maxR。
+        const hover = { thumb: 0.92, index: 1.02, middle: 1.03, ring: 1.02, pinky: 0.98 };
+        const fan = { thumb: -3.8, index: -2.0, middle: -0.6, ring: 0.7, pinky: 1.9 };
+        const modHeld = fingers.pinky.key === '⇧' || fingers.pinky.key === 'Ctrl' ? fingers.pinky.press : 0;
+        const presses = ART_FINGER_ORDER.map((n) => fingers[n].press).sort((a, b) => b - a);
+        const chord = typing ? modHeld : presses[1];
+        const handPress = isMouse ? 0 : presses[0];
         const joints = {};
         for (const f of ART_FINGER_ORDER) {
           const fs = hand.fingers[f];
@@ -10955,7 +11193,9 @@
             const hintLimit = (typing ? 0.55 : 1.2) * hs;
             const softHintX = clamp((tx - natRestX) * 0.14, -hintLimit, hintLimit);
             const restX = natRestX + softHintX;
-            const restY = k.y + sp.restLen * curl[f] + idleBob - sym * 5 * hs;
+            // 一指按下，其余手指略抬
+            const lift = (1.1 * handPress * (1 - rawP) + sym * 2.5) * hs;
+            const restY = k.y + sp.restLen * hover[f] + idleBob - (f === 'thumb' ? 0 : lift);
             const reachU = smoothstep(0.06, 0.85, rawP);
             tx = lerp(restX, tx, reachU);
             // 触键时跟随键盘整体浮动和键帽下陷，待命指维持悬空。
@@ -10994,7 +11234,8 @@
           const minVy = pressing ? (f === 'thumb' ? 0.5 * hs : 3.2 * hs) : (f === 'thumb' ? 2.0 * hs : sp.minR * 0.72);
           if (!isMouse && vy < minVy) vy = minVy;
           const dist = Math.hypot(vx, vy) || 1;
-          const maxLen = isMouse ? (sp.restLen * 1.18) : sp.maxR + extension * 0.4;
+          const maxLen = isMouse ? (sp.restLen * 1.18)
+            : lerp(Math.min(sp.maxR, sp.restLen * hover[f] * ART_PRESS_REACH), sp.maxR + extension * 0.4, chord);
           const minLen = isMouse ? sp.minR : sp.minR * 0.65;
           const clampedDist = clamp(dist, minLen, maxLen);
           const ux = vx / dist;
@@ -11003,12 +11244,12 @@
           const fy = k.y + uy * clampedDist;
 
           // 第二指节略向外拱，指腹收回掌心。下压时连同指节向前展开。
-          const bend = f === 'thumb' ? -1.45 : fan[f] * (1.55 - rawP);
+          const bend = f === 'thumb' ? -1.45 : fan[f] * (0.62 - 0.4 * rawP);
           const pipX = lerp(k.x, fx, 0.50) + bend * sideSign * hs;
           const pipY = lerp(k.y, fy, 0.55) - sp.arch * lerp(0.55, 0.16, rawP);
           // 远端指节随指腹回勾，松手时曲率更大。拇指只有一处转折。
           const tuck = f === 'thumb' ? 0 : (1 - rawP) * hs;
-          const dipX = lerp(pipX, fx, 0.72) + (fx - k.x) * 0.16 + fan[f] * sideSign * tuck;
+          const dipX = lerp(pipX, fx, 0.72) + (fx - k.x) * 0.16 + fan[f] * 0.2 * sideSign * tuck;
           const dipY = lerp(pipY, fy, 0.65) + tuck * 0.35;
           joints[f] = {
             kx: k.x, ky: k.y, pipX, pipY, dipX, dipY, tipX: fx, tipY: fy,
@@ -11018,7 +11259,7 @@
         }
 
         return {
-          side, sideSign, isMouse, mousePt, anc, wx, wy, palmW, palmH, wristHalfW,
+          side, sideSign, isMouse, mousePt, gripAngle, pivot, anc, wx, wy, palmW, palmH, wristHalfW,
           palmCx, palmBaseY, palmCy, tiltRad, mcp, joints,
         };
       };
@@ -11033,6 +11274,10 @@
      * 仅当某根手指真实绘制指尖 (tipX, tipY) 已触及对应键帽外框且按压深度达标时，才点亮该键帽或鼠标按键。
      */
     resolveKeyContacts(petDesk, desk, opts = {}) {
+      // 手还捂着眼、没放回来：不亮键
+      if (this.ready && this._coverState()) {
+        if (!this.hasArticulatedHands() || this._coverState().hands < 0.5) return { keys: new Map(), hasMouseHand: false, mouseLeft: 0, mouseRight: 0 };
+      }
       if (!this.hasArticulatedHands()) return null;
       if (this.usesArticulatedDesk()) petDesk = root.PulsePetDesk.fitArticulatedDesk(petDesk);
       const layout = this._computeArtHandLayout({ ...opts, petDesk, desk });
@@ -11045,7 +11290,7 @@
         : { x, y };
 
       const keys = new Map();
-      const pad = 2.8 * layout.hs;
+      const pad = 1.7 * layout.hs;
       let mouseLeft = 0;
       let mouseRight = 0;
       let hasMouseHand = false;
@@ -11056,7 +11301,9 @@
         if (h.isMouse) {
           hasMouseHand = true;
           if (!h.mousePt) continue;
-          const { angle = 0, rx = 15.2, ry = 20.5 } = opts.mouse || {};
+          const { rx = 15.2, ry = 20.5 } = opts.mouse || {};
+          // 关节坐标还没有加上手的倾斜，鼠标的角度也换到同一坐标系里比较
+          const angle = (opts.mouse?.angle || 0) - (h.gripAngle || 0);
           const buttonContact = (j, direction) => {
             const dx = (j.tipX - h.mousePt.x) / kbScale;
             const dy = (j.tipY - h.mousePt.y) / kbScale;
@@ -11259,11 +11506,17 @@
         }
       };
 
+      const coverHands = this._coverState()?.hands ?? 1;
       const drawOneHand = (h) => {
-        if (!h) return;
+        if (!h || coverHands <= 0.001) return;
         const { sideSign, isMouse, anc, wx, wy, palmW, palmH, wristHalfW, palmCx, palmBaseY, palmCy, tiltRad, mcp, joints } = h;
         ctx.save();
-        ctx.globalAlpha *= anc.alpha;
+        ctx.globalAlpha *= anc.alpha * coverHands;
+        if (h.gripAngle) {
+          ctx.translate(h.pivot.x, h.pivot.y);
+          ctx.rotate(h.gripAngle);
+          ctx.translate(-h.pivot.x, -h.pivot.y);
+        }
 
         // 1) 手掌柔和环境落影
         ctx.fillStyle = isMouse ? 'rgba(10, 14, 24, 0.14)' : 'rgba(10, 14, 24, 0.15)';
@@ -11397,8 +11650,22 @@
       return true;
     }
 
-    /** 渲染指定通道：'all' | 'back' | 'front'。 */
+    /** 渲染指定通道：'all' | 'back' | 'cover'（捂眼手臂）| 'front'。 */
     render(pass = 'all') {
+      const ok = this._renderPass(pass);
+      if (pass !== 'all') this._renderedAt = -1;
+      else if (ok) {
+        this._renderedAt = this._stepNow;
+        if (this._fade) {
+          this._drawFade();
+          // 画面里叠着旧帧，下一次不能当成「没变」跳过
+          this._lastFullClipSig = '';
+        }
+      }
+      return ok;
+    }
+
+    _renderPass(pass) {
       if (!this.ready || !this.canvas.width || !this.canvas.height) return false;
       const gl = this.gl;
       if (gl.isContextLost?.()) return false;
@@ -11430,7 +11697,7 @@
         const fullSig = !softBlending
           ? `${activeClip.key}|${this.canvas.width}x${this.canvas.height}|${needLaptopOverlay ? 1 : 0}|${activeClip.uploadedFrame ?? 0}|${Math.round((activeClip.lastFrameTime || 0) * 1000)}`
           : '';
-        if (fullSig && this._lastFullClipSig === fullSig && !this._clipDirty && activeClip.hasFrame && !this._clipNeedsTexUpload(activeClip)) {
+        if (fullSig && !this._fade && this._lastFullClipSig === fullSig && !this._clipDirty && activeClip.hasFrame && !this._clipNeedsTexUpload(activeClip)) {
           return true;
         }
         let drew = false;
@@ -11459,6 +11726,7 @@
       const ground = this.ctrl.groundMask;
       const hideGround = Boolean(this.ctrl.shouldHideGroundParts?.() || this.ctrl.miniEdge);
       const hideFingerStickers = pass === 'front' && this.hasArticulatedHands() ? this._fingerStickerMask : null;
+      const cover = pass === 'front' || pass === 'cover' ? this._coverState() : null;
 
       // 按 renderOrders 升序排列（兼容 Cubism Core 3/4/5 的 drawables.renderOrders 与 Core 6 的 model.renderOrders）
       const ro = d.renderOrders
@@ -11474,7 +11742,7 @@
       gl.enable(gl.BLEND);
 
       // BongoCat 背景层（resources/background.png，含桌板与键盘底图，与模型同坐标系）
-      if (pass !== 'front' && this.bgTex) {
+      if (pass !== 'front' && pass !== 'cover' && this.bgTex) {
         this._drawQuad(mat, bounds, this.bgTex);
       }
 
@@ -11487,10 +11755,14 @@
         const i = this.order[oi];
         if (pass === 'back' && mask && mask[i]) continue;
         if (pass === 'front' && (!mask || !mask[i])) continue;
+        const coverKind = cover ? cover.kind[i] : 0;
+        if (pass === 'cover' ? !coverKind : coverKind === 1) continue;
         if (hideFingerStickers && hideFingerStickers[i]) continue;
         if (hideGround && ground && ground[i]) continue;
-        if (!f.visible(d.dynamicFlags[i])) continue;
-        const opacity = d.opacities[i];
+        if (!coverKind && !f.visible(d.dynamicFlags[i])) continue;
+        // 桌上的手臂画两份：键盘前面的随手淡出，后面那份垫着，等捂眼手臂抬到位再撤
+        const opacity = !coverKind ? d.opacities[i]
+          : (coverKind === 1 ? cover.cover : (pass === 'cover' ? cover.under : cover.hands));
         if (opacity <= 0.001) continue;
         const idxCount = d.indexCounts[i];
         if (!idxCount) continue;
@@ -11535,10 +11807,19 @@
         gl.useProgram(this.mainProg);
         gl.uniform4f(this.mainLoc.mat, mat[0], mat[1], mat[2], mat[3]);
         const onGround = Boolean(ground && ground[i]);
-        const lv = onGround ? groundVec : leanVec;
+        // 捂眼手臂绕手肘那条线抬起
+        const lift = coverKind === 1 ? cover.scaleY : 1;
+        let lv = onGround ? groundVec : leanVec;
+        let pivotY = onGround ? groundPivotY : leanPivotY;
+        if (lift < 1) {
+          const elbowY = (1 - cover.elbow * mat[1] - mat[3]) * 112;
+          const dy = (elbowY - leanPivotY) * scaleVec[1];
+          lv = [leanVec[0] - dy * leanVec[3], leanPivotY + leanVec[1] + dy * leanVec[2] - elbowY, leanVec[2], leanVec[3]];
+          pivotY = elbowY;
+        }
         gl.uniform4f(this.mainLoc.lean, lv[0], lv[1], lv[2], lv[3]);
-        gl.uniform2f(this.mainLoc.pivot, onGround ? LW * 0.5 : leanPivotX, onGround ? groundPivotY : leanPivotY);
-        gl.uniform2f(this.mainLoc.scale, onGround ? 1 : scaleVec[0], onGround ? 1 : scaleVec[1]);
+        gl.uniform2f(this.mainLoc.pivot, onGround ? LW * 0.5 : leanPivotX, pivotY);
+        gl.uniform2f(this.mainLoc.scale, onGround ? 1 : scaleVec[0], onGround ? 1 : scaleVec[1] * lift);
         gl.uniform2f(this.mainLoc.viewport, this.canvas.width, this.canvas.height);
         gl.uniform1f(this.mainLoc.opacity, opacity);
         if (multColors && multColors.length >= (i + 1) * 4) {
@@ -11579,7 +11860,7 @@
       }
 
       // BongoCat 按键叠图最顶层（resources/{left,right}-keys/*.png，含高亮键帽与落爪）
-      if (pass !== 'back') {
+      if (pass !== 'back' && pass !== 'cover') {
         if (this.ctrl.activeLeftKey) {
           const lt = this.leftKeyTex.get(this.ctrl.activeLeftKey);
           if (lt) this._drawQuad(mat, legacyKeyOverlayBounds(bounds, lt.w, lt.h), lt);
@@ -11644,7 +11925,11 @@
 
   /** 默认 01 站姿锚点对应的 Live2D 精确呼吸相位（经真实 Electron WebGL 逐像素标定，earIoU=0.9983 / IoU=0.9996）。 */
   const DEFAULT_CLIP_BREATH = 0.30;
-  const MAX_LAZY_CLIP_VIDEOS = 6;
+  /** 当前段、垫底段、目标段，加上两段提前读入的收尾，再留几段给刚放过的。 */
+  const MAX_LAZY_CLIP_VIDEOS = 8;
+  /** 画面突变时新旧画面叠化多久；新片段最多等多久。 */
+  const FADE_MS = 140;
+  const CLIP_WAIT_MS = 1500;
   const DIRECT_TRANSITION_KEY_RE = /^(?:tr_([A-Za-z0-9_-]{1,40})_to_([A-Za-z0-9_-]{1,40})|([A-Za-z0-9_-]{1,40})(?:->|__to__)([A-Za-z0-9_-]{1,40}))$/;
   function parseDirectTransitionKey(key) {
     if (typeof key !== 'string' || !key) return null;
@@ -11745,6 +12030,8 @@
     CLIP_BRIDGES,
     parseDirectTransitionKey,
     ACT_POSE,
+    MOUSE_GRIP_RAD,
+    coverLift,
     FIX10_CEL_KEYS,
     FIX10_RST_KEYS,
     evalHermite,

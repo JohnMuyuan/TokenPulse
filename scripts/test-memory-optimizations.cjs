@@ -57,6 +57,92 @@ test('desk-pet-input compiles and runs lightweight native C# COM helper on Windo
   }
 });
 
+test('elevated input helper: verified install, pipe handshake, takeover and fallback', async () => {
+  if (process.platform !== 'win32') return;
+  const { execFile } = require('node:child_process');
+  const crypto = require('node:crypto');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tokenpulse-admin-input'-"));
+  const prev = process.env.TOKENPULSE_DATA_DIR;
+  process.env.TOKENPULSE_DATA_DIR = dir;
+  const mod = require('../build/main/desk-pet-input.js');
+  const until = async (probe, label, ms = 15000) => { const end = Date.now() + ms; while (!probe()) { if (Date.now() > end) throw new Error('等不到：' + label); await new Promise(r => setTimeout(r, 30)); } };
+  const monitors = [];
+  const make = (launch, events = []) => { const states = []; const m = new mod.DeskPetInputMonitor(e => events.push(e), s => states.push(s), launch); monitors.push(m); return { m, states }; };
+  const runScript = script => new Promise(resolve => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true }, err => resolve(err ? err.code : 0)));
+  try {
+    const source = mod.buildNativeHelperSource(), sha256 = crypto.createHash('sha256').update(source).digest('hex');
+    const sourceFile = path.join(dir, 'src.cs'), safe = path.join(dir, 'safe'), exeName = 'tp-pet-input-abc.exe';
+    fs.writeFileSync(sourceFile, source);
+
+    // 源码被换过：哈希对不上，不安装
+    assert.equal(await runScript(mod.buildElevatedInstallScript({ sourceFile, sha256: '0'.repeat(64), exeName, args: ['1'], dir: safe })), 3);
+    assert.equal(fs.existsSync(path.join(safe, exeName)), false);
+
+    // 除了授权弹窗，整条链路照真的走：安装、启动、连管道、接替普通监听
+    const { m, states } = make(async args => (await runScript(mod.buildElevatedInstallScript({ sourceFile, sha256, exeName, args, dir: safe }))) === 0 ? 'ok' : 'failed');
+    m.start();
+    await until(() => m.ready, '普通监听就绪');
+    m.setTopmostHwnds(['12345']);
+    m.setElevated(true);
+    assert.equal(m.elevatedState, 'starting');
+    assert.ok(m.child, '等授权期间普通监听照常');
+    await until(() => m.elevatedState === 'on', '管理员监听接替');
+    assert.deepEqual(states, ['starting', 'on']);
+    assert.equal(m.child, null, '同一时间只有一个监听进程，按键不会重复');
+    assert.ok(m.ready && m.rawInput && m.active);
+    assert.deepEqual(fs.readdirSync(safe), [exeName], '安装目录里不留源码');
+
+    // 中途断开：退回普通监听
+    m.socket.destroy();
+    await until(() => m.child && m.ready, '退回普通监听');
+    assert.equal(m.elevatedState, 'failed');
+    m.setElevated(false); m.setElevated(true);
+    await until(() => m.elevatedState === 'on', '关掉再开能重试');
+    m.setElevated(false);
+    assert.equal(m.elevatedState, 'off');
+    await until(() => m.child && m.ready, '关掉开关回到普通监听');
+    m.stop();
+
+    // 拒绝授权
+    const denied = make(async () => 'denied');
+    denied.m.start(); denied.m.setElevated(true);
+    await until(() => denied.m.elevatedState === 'denied', '拒绝授权');
+    await until(() => denied.m.ready, '拒绝后普通监听照常');
+    denied.m.setElevated(false);
+    assert.equal(denied.m.elevatedState, 'denied', '结果留给设置页显示');
+    denied.m.stop();
+
+    // 口令不对的连接进不来
+    const events = [];
+    const bad = make(async args => {
+      const s = require('node:net').connect('\\\\.\\pipe\\' + args[2]);
+      s.on('error', () => undefined);
+      s.write('wrong\n{"t":"ready","raw":1}\n{"t":"k","vk":65}\n');
+      await new Promise(r => s.on('close', r));
+      return 'failed';
+    }, events);
+    bad.m.setInputEnabled(false);
+    bad.m.start(); bad.m.setElevated(true);
+    await until(() => bad.m.elevatedState === 'failed', '假连接被拒');
+    assert.equal(events.some(e => e.type === 'key'), false);
+    bad.m.stop();
+
+    // 监听程序也核对管道是不是主程序开的：进程号不符就退出
+    const net = require('node:net'), name = 'tokenpulse-test-' + crypto.randomBytes(8).toString('hex');
+    let got = '';
+    const fake = net.createServer(c => { c.on('data', d => { got += d; }); c.on('error', () => undefined); });
+    await new Promise(r => fake.listen('\\\\.\\pipe\\' + name, r));
+    await new Promise(r => execFile(path.join(safe, exeName), [String(process.ppid), '65', name, 'tok'], { windowsHide: true, timeout: 10000 }, r));
+    fake.close();
+    assert.equal(got, '', '管道主人不对时不报口令');
+  } finally {
+    for (const m of monitors) m.stop();
+    if (prev === undefined) delete process.env.TOKENPULSE_DATA_DIR; else process.env.TOKENPULSE_DATA_DIR = prev;
+    await new Promise(r => setTimeout(r, 1200));
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* 临时目录 */ }
+  }
+});
+
 test('request-log pre-filtering, skipSessionMeta and clearRequestLogCaches preserve exact query results', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-mem-req-'));
   const prev = process.env.TOKENPULSE_DATA_DIR;

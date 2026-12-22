@@ -382,6 +382,14 @@
     ]);
   }
 
+  const ADMIN_INPUT_HINT = {
+    off: '玩原神等以管理员身份运行的游戏时，桌宠也能跟着键鼠动',
+    starting: '正在等待系统授权…',
+    on: '已生效',
+    denied: '没有获得管理员授权，已关闭。可以重新开启再试',
+    failed: '管理员监听没有运行，现在按普通权限监听。可以关闭后重新开启',
+  };
+
   function options() {
     const p = S.prefs;
     const accounts = [{ value: '', label: '跟着正在用的账号', hint: '默认。有任务在跑的工具当前登录的账号；没有任务时用最近用过的' }, ...S.accounts.map(item => ({ value: item.id, label: item.name }))];
@@ -400,6 +408,8 @@
       p.deskPetDesk !== false ? deskStylePicker() : null,
       p.deskPetDesk !== false ? row('dps-privacy', '隐私捂眼', '输入密码时自动捂住眼睛并停止飘字，也可手动始终捂眼', p.deskPetPrivacy === true, [
         { value: false, label: '自动检测密码框', hint: '默认，进入密码框自动捂眼' }, { value: true, label: '始终捂眼', hint: '终端等场景手动兜底，不飘字母' }], value => save({ deskPetPrivacy: value }), '系统自动识别浏览器、Electron 及原生密码框；终端 sudo/SSH 等未标为密码框的场景，可在此或右键菜单随时切换「隐私捂眼」。') : null,
+      p.deskPetDesk !== false && S.adminInput ? row('dps-admin-input', '管理员程序里也响应键鼠', ADMIN_INPUT_HINT[S.adminInput], p.deskPetAdminInput === true, [
+        { value: false, label: '关闭', hint: '默认' }, { value: true, label: '开启', hint: '需要管理员授权' }], value => save({ deskPetAdminInput: value }), '原神等游戏以管理员身份运行，Windows 不会把这时的键鼠交给普通程序。开启后只有监听键鼠的小程序以管理员身份运行，TokenPulse 本身不变；每次启动桌宠时系统可能弹出授权窗口。小程序装在 Program Files\\TokenPulse Input，只读取系统键鼠，不接触游戏进程，按键同样不记录、不上传。游戏的反作弊规则由游戏方决定，请自行判断是否使用。') : null,
       row('dps-fps', '动画帧率', '主题宠物动画的最高帧率', p.deskPetFps ?? 30, [
         { value: 30, label: '30 帧', hint: '默认，省电，像素风看不出区别' }, { value: 60, label: '60 帧', hint: '更顺' }, { value: 120, label: '120 帧', hint: '最顺，开销约为 30 帧的 3 倍' }], value => save({ deskPetFps: value }), '帧率越高越流畅但也越耗 CPU/GPU；高刷屏过高帧率可能导致轻微卡顿。'),
       row('dps-ask', '问题卡片', 'AI 等待选择或确认时在右下角弹窗提醒', p.deskPetAsk, [
@@ -409,7 +419,7 @@
       p.deskPetSound ? row('dps-volume', '音量', '所有提示音的播放音量', p.deskPetVolume, [
         { value: 100, label: '100%' }, { value: 70, label: '70%', hint: '默认' }, { value: 50, label: '50%' }, { value: 30, label: '30%' }], value => { play('done', value); save({ deskPetVolume: value }); }) : null,
       p.deskPetSound ? soundList() : null,
-      row('dps-badge', '自定义宠物的额度标签', '在自定义宠物头顶上方显示剩余额度与任务数', p.deskPetBadge, [
+      row('dps-badge', '自定义宠物的额度标签', '在自定义宠物头顶上方显示剩余额度与任务数。Live2D 宠物放得够大时，5 小时和周额度分开显示', p.deskPetBadge, [
         { value: true, label: '显示', hint: '默认' }, { value: false, label: '不显示' }], value => save({ deskPetBadge: value })),
       live2dCoreRow(),
     ].filter(Boolean));
@@ -824,6 +834,7 @@
       if (seq === loadSeq) {
         S.prefs = nextPrefs;
         S.view = nextStatus?.view || S.view;
+        S.adminInput = nextStatus?.adminInput || null;
         if (nextStatus && ('outfitsEnabled' in nextStatus || nextStatus.view)) {
           S.outfitsEnabled = Boolean(nextStatus.outfitsEnabled ?? nextStatus.view?.outfitsEnabled);
         }
@@ -856,7 +867,7 @@
       pet.live2dCoreStatus ? pet.live2dCoreStatus() : Promise.resolve({ installed: false }),
     ]);
     if (seq !== loadSeq) return;
-    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.outfits = {}; S.outfitsEnabled = Boolean(status?.outfitsEnabled ?? status?.view?.outfitsEnabled); S.accounts = accounts || []; S.view = status?.view || null; S.sounds = sounds || {}; S.live2dCore = live2dCore || { installed: false };
+    S.prefs = prefs; S.packs = packs || []; S.deskPacks = deskPacks || []; S.outfits = {}; S.outfitsEnabled = Boolean(status?.outfitsEnabled ?? status?.view?.outfitsEnabled); S.accounts = accounts || []; S.view = status?.view || null; S.adminInput = status?.adminInput || null; S.sounds = sounds || {}; S.live2dCore = live2dCore || { installed: false };
     lastDeskTheme = currentTheme();
     loadSounds();
     render();

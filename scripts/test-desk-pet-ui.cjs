@@ -239,7 +239,9 @@ app.whenReady().then(async () => {
       recent: [],
     };
     send({ view: 'quota', theme: 'light', opened: 1004, quota: 75, mood: 'ok', tasks: swarmTasks, account: { kind: 'antigravity', name: 'Antigravity · QA', plan: 'Pro', checkedAt: Date.now(), five: { used: 25, resetAt: 0, high: false }, week: null } });
-    await until(() => bjs("document.querySelector('.bb-line')?.textContent === '2 个任务在跑 · 5 个子代理 · 1 个可能在等你›'"), '额度气泡显示子代理数');
+    await until(() => bjs("document.querySelector('.bb-line')?.textContent === '2 个任务在跑 · 5 个子代理 · 1 个在问你›'"), '额度气泡显示子代理数');
+    assert.deepEqual(await bjs("[document.querySelector('.bb-ask').dataset.key, document.querySelector('.bb-ask b').textContent, [...document.querySelectorAll('.bb-run')].map(r => r.dataset.key), document.querySelector('.bb-fresh').textContent]"),
+      ['antigravity:sw-root', 'Antigravity 在问你', ['claude:c-solo'], '额度刚刚更新'], '最上面写着谁在问你，其余任务各一行');
     send({ view: 'tasks', theme: 'dark', opened: 1005, tasks: swarmTasks });
     await until(() => bjs("document.documentElement.dataset.theme === 'dark' && document.querySelectorAll('.bb-subtask').length === 4"), '深色任务列表与 4 条子代理行');
     assert.equal(await bjs("document.querySelector('.bb-say').textContent"), '2 个任务在跑（含 5 个子代理）～');
@@ -374,12 +376,12 @@ app.whenReady().then(async () => {
     const ajs = code => askWin.webContents.executeJavaScript(code);
     assert.equal(askWin.isFocusable(), false, '卡片不抢焦点');
     await until(() => ajs("document.querySelectorAll('.ak-card').length === 1"), '卡片画出来');
-    assert.deepEqual(await ajs("[document.querySelector('.ak-head b').textContent, document.querySelector('.ak-head span').textContent, document.querySelector('.ak-say').textContent, document.querySelector('.ak-question').textContent, [...document.querySelectorAll('.ak-opts li')].map(li => li.textContent), document.querySelector('.ak-multi').textContent, document.querySelector('.ak-foot small').textContent]"),
-      ['Claude Code', 'demo-app · 额度卡片分级提示', '有个问题想问你', '方案额度紧张时用哪种提示？', ['1分级颜色按剩余额度变色', '2弹通知'], '可以多选', '回到终端里回答']);
+    assert.deepEqual(await ajs("[document.querySelector('.ak-head b').textContent, document.querySelector('.ak-where').textContent, document.querySelector('.ak-say').textContent, document.querySelector('.ak-question').textContent, [...document.querySelectorAll('.ak-opts li')].map(li => li.textContent), document.querySelector('.ak-multi').textContent, document.querySelector('.ak-foot small').textContent]"),
+      ['Claude Code', 'demo-app · 额度卡片分级提示', '有个问题想问你', '额度紧张时用哪种提示？', ['1分级颜色按剩余额度变色', '2弹通知'], '可以多选', '回到终端里回答']);
     await until(() => { const b = askWin.getBounds(); return b.width === 332 && b.height > 100; }, '窗口大小 = 卡片 + 描边投影');
     assert.deepEqual(await ajs(`(() => {
-      document.querySelector('.ak-head span').textContent = 'Claude · Minecraft Fabric 随机附魔怪物组队生存模组完整重构方案';
-      document.querySelector('.ak-question span').textContent = '1.0.2 在屏幕左上角加了一行「保护 X 点 减伤 Y%」。你在游戏里看到的是哪种情况？';
+      document.querySelector('.ak-where').textContent = 'Claude · Minecraft Fabric 随机附魔怪物组队生存模组完整重构方案';
+      document.querySelector('.ak-question').textContent = '1.0.2 在屏幕左上角加了一行「保护 X 点 减伤 Y%」。你在游戏里看到的是哪种情况？';
       document.querySelector('.ak-opts small').textContent = '只显示了普通保护，想把火焰保护、爆炸保护、弹射物保护、摔落缓冲、荆棘这些防御附魔也全部列出来，每种写清楚减伤多少。';
       const card = document.querySelector('.ak-card'), x = document.querySelector('.ak-x').getBoundingClientRect(), ok = document.querySelector('.ak-btn').getBoundingClientRect();
       return [card.offsetWidth, Math.round(card.getBoundingClientRect().right) <= 326, Math.round(x.right) <= 320, Math.round(ok.right) <= 320];
@@ -396,7 +398,7 @@ app.whenReady().then(async () => {
     const planWin = await until(() => { const w = askOf(); return w && w.isVisible() ? w : null; }, '计划卡片', 15000);
     const pjs = code => planWin.webContents.executeJavaScript(code);
     await until(() => pjs("document.querySelector('.ak-card')?.dataset.tool === 'ExitPlanMode'"), '计划卡片画出来');
-    assert.deepEqual(await pjs("[document.querySelector('.ak-say').textContent, document.querySelector('.ak-plan').textContent, document.querySelector('.ak-foot small').textContent]"), ['计划写好了，等你批准', '# 计划\n1. 改额度卡片\n2. 补测试', '回到终端里批准或修改']);
+    assert.deepEqual(await pjs("[document.querySelector('.ak-say').textContent, document.querySelector('.ak-plan').textContent, document.querySelector('.ak-foot small').textContent]"), ['计划写好了，等你批准', '计划1. 改额度卡片2. 补测试', '回到终端里批准或修改']);
     // Antigravity Swarm 子代理提问卡片（深色模式、品牌色、超长 worker 名不撑破 320px）
     planWin.webContents.send('desk-pet-ask', {
       now: Date.now(), theme: 'dark', more: 0,
@@ -415,6 +417,21 @@ app.whenReady().then(async () => {
         Math.round(x.right) <= 320,
       ];
     })()`), ['rgb(122, 174, 255)', 'Swarm · audit-pet-very-long-worker-name-check', 320, true]);
+    // 几个 Agent 一起问、问题又多又长：窗口不出滚动条、不裁边；最新的展开，更早的收成一行，「知道了」一直看得见
+    const longOptions = Array.from({ length: 4 }, (_, i) => ({ label: '选项 ' + i, description: '说明文字'.repeat(20) }));
+    const askCard = (id, count) => ({ key: 'claude:' + id, kind: 'claude', agent: 'Claude Code', title: '标题', project: 'demo', ask: { id, tool: 'AskUserQuestion', at: Date.now(), questions: Array.from({ length: count }, (_, i) => ({ header: '题' + i, question: '**问题** ' + i, multi: false, options: longOptions })) } });
+    planWin.webContents.send('desk-pet-ask', { now: Date.now(), theme: 'light', more: 1, maxHeight: 500, cards: [askCard('new', 4), askCard('old-1', 1), askCard('old-2', 1)] });
+    await until(() => pjs("document.querySelectorAll('.ak-card').length === 3"), '三张卡片');
+    await until(() => Math.abs(planWin.getBounds().height - 500) <= 1, '窗口停在最大高度（屏幕缩放时差 1 像素）');
+    await until(() => pjs("innerHeight >= 499 && document.getAnimations().every(a => a.playState === 'finished')"), '弹出动画播完');
+    const fold = () => pjs(`(() => {
+      const body = document.querySelector('.ak-content'), ok = document.querySelector('.ak-foot .ak-btn').getBoundingClientRect(), card = document.querySelector('.ak-card:not(.folded)');
+      return [[...document.querySelectorAll('.ak-card.folded')].length, card.dataset.key, document.querySelector('.ak-question').textContent, document.querySelector('.ak-more span').textContent,
+        document.body.scrollWidth <= innerWidth && document.body.scrollHeight <= innerHeight, ok.bottom <= innerHeight - 6 && ok.right <= 320, body.scrollHeight > body.clientHeight && body.classList.contains('more')];
+    })()`);
+    assert.deepEqual(await fold(), [2, 'claude:new|new', '问题 0', '4 个提问在等你', true, true, true]);
+    await pjs("document.querySelector('.ak-card[data-key=\"claude:old-1|old-1\"] .ak-open').click()");
+    assert.equal((await fold())[1], 'claude:old-1|old-1', '点收起的那行换它展开');
     // 在终端里批准了（有了结果）：卡片自己收起
     fs.appendFileSync(c1, line({ type: 'user', timestamp: ago(0), message: { content: [{ type: 'tool_result', tool_use_id: 'plan-1', content: 'approved' }] } }) + '\n');
     await until(() => !askOf(), '回答了：卡片自己收起', 15000);
@@ -602,6 +619,13 @@ app.whenReady().then(async () => {
     await until(() => prefsFile().deskPetAsk === false, '不弹问题卡片存下来');
     await pickOption('dps-ask', '弹出卡片');
     await until(() => prefsFile().deskPetAsk === true, '弹问题卡片存下来');
+    // 管理员监听：默认关，能开能关（屏幕外测试不启动监听进程，不会弹授权）
+    assert.match(await mjs("document.getElementById('dps-admin-input').textContent"), /^关闭/);
+    await pickOption('dps-admin-input', '开启');
+    await until(() => prefsFile().deskPetAdminInput === true, '管理员监听存下来');
+    await pickOption('dps-admin-input', '关闭');
+    await until(() => prefsFile().deskPetAdminInput === false, '关掉管理员监听');
+    assert.equal(await mjs("(() => { const r = document.getElementById('dps-admin-input').closest('.setting-block'); return r.scrollWidth <= r.clientWidth + 1; })()"), true, '这一行不溢出');
     // 动画帧率：默认 30，选 120 存下来并送到宠物窗口，再改回 30
     assert.match(await mjs("document.getElementById('dps-fps').textContent"), /^30 帧/);
     await pickOption('dps-fps', '120 帧');
@@ -1556,7 +1580,7 @@ app.whenReady().then(async () => {
     pet.webContents.send('desk-pet-state', { pet: 'squirrel', scale: 2, theme: 'light', fidget: false, badge: false, sound: false, quota: 75, mood: 'ok', account: 'Antigravity', mode: 'work', tasks: 1, waiting: 0, subagents: 2, mini: null });
     await until(() => js("document.getElementById('dp-hint').textContent === '1 task running (+2 subagents) · Antigravity 75% left'"), '英文模式桌宠提示');
     send({ view: 'quota', theme: 'light', opened: 2001, quota: 75, mood: 'ok', tasks: swarmTasks, account: { kind: 'antigravity', name: 'Antigravity · QA', plan: 'Pro', checkedAt: Date.now(), five: { used: 25, resetAt: 0, high: false }, week: null } });
-    await until(() => bjs("document.querySelector('.bb-line')?.textContent === '2 tasks running · 5 subagents · 1 may need you›'"), '英文模式额度气泡任务摘要');
+    await until(() => bjs("document.querySelector('.bb-line')?.textContent === '2 tasks running · 5 subagents · 1 asking you›'"), '英文模式额度气泡任务摘要');
     send({ view: 'tasks', theme: 'dark', opened: 2002, tasks: { running: [{ key: 'antigravity:sw-root', kind: 'antigravity', agent: 'Antigravity', title: 'Swarm Upgrade', project: 'TokenPulse', status: 'waiting', since: Date.now() - 120_000, asking: true, subagents: 5, swarm: true, children: swarmChildren }, { key: 'claude:c-sub', kind: 'claude', agent: 'Claude Code', title: 'Audit', project: 'demo', status: 'tool', since: Date.now() - 60_000, subagents: 1, children: [{ key: 'claude:agent-1', name: 'Explore', status: 'working' }] }], recent: [] } });
     await until(() => bjs("document.querySelector('.bb-say')?.textContent === '2 tasks running (+6 subagents)~'"), '英文模式任务气泡标题');
     const enBubbleText = await bjs("document.getElementById('bb').textContent");

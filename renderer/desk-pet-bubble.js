@@ -1,7 +1,8 @@
 'use strict';
 /*
  * 桌宠的对话气泡（0.3.61）。数据由主进程送来（src/main/desk-pet.ts 的 DeskPetBubbleData）：
- * view = quota 是点宠物出来的那页——宠物说一句话、正在用的账号、5 小时和周额度各 10 格（剩多少亮多少）、什么时候重置、一行任务摘要；
+ * view = quota 是点宠物出来的那页——有 Agent 在问你就先说是谁、问什么；然后宠物说一句话、正在用的账号、5 小时和周额度各 10 格（剩多少亮多少）、
+ * 什么时候重置、一行任务摘要、正在跑的前几个任务、额度是什么时候查的；
  * view = tasks 是右键「查看任务」出来的任务列表。点任务打开会话管理。
  * 尾巴朝哪边、在哪由主进程按宠物的位置算好（place）；气泡本身的大小量好告诉主进程。鼠标不在上面 8 秒自己收起，Esc 也收起。
  */
@@ -68,9 +69,12 @@
         return L(`${best.label} 还剩 ${best.quota}%，${emptyNames} 已用完`, `${best.label} ${best.quota}% left, ${emptyNames} used up`);
       }
     }
-    if (data.mood === 'tight') return pick([L('额度有点紧了，省着点用～', 'Running low, go easy~'), L(`只剩 ${q}% 了，悠着点哦`, `Only ${q}% left, take it slow`)]);
+    // 两个窗口都有：说清楚是哪个剩得少
+    const { five, week } = data.account, both = !pools && five && week;
+    const zh = both ? (week.used >= five.used ? '周额度' : '5 小时额度') : '额度', en = both ? (week.used >= five.used ? 'Weekly quota' : '5-hour quota') : 'Quota';
+    if (data.mood === 'tight') return pick([L(`${zh}有点紧了，省着点用～`, `${en} is running low, go easy~`), L(`${zh}只剩 ${q}% 了，悠着点哦`, `${en}: only ${q}% left`)]);
     if (q >= 60) return pick([L('额度还很充足～', 'Plenty of quota left~'), L(`还剩 ${q}%，放心用！`, `${q}% left, go for it!`)]);
-    return pick([L(`还剩 ${q}% 哦`, `${q}% left`), L(`额度还剩 ${q}%～`, `Still ${q}% to go~`)]);
+    return pick([L(`${zh}还剩 ${q}% 哦`, `${en}: ${q}% left`), L(`${zh}还剩 ${q}%～`, `${en}: still ${q}% to go~`)]);
   }
 
   function meter(name, label, window, now) {
@@ -90,21 +94,52 @@
   }
 
   function taskLine(data) {
-    const running = data.tasks.running, waiting = running.filter(task => task.status === 'waiting').length;
+    const running = data.tasks.running, asking = running.filter(task => task.asking).length, waiting = running.filter(task => task.status === 'waiting' && !task.asking).length;
     const subCount = running.reduce((sum, task) => sum + (task.subagents || 0), 0);
     if (!data.scanned) return el('p', { class: 'bb-line none' }, [el('span', { text: L('正在看本机的会话…', 'Reading local sessions…') })]);
     if (!running.length) return el('p', { class: 'bb-line none' }, [el('i', { class: 'bb-dot done' }), el('span', { text: L('没有任务在跑', 'No tasks running') })]);
     const line = el('button', { type: 'button', class: 'bb-line', title: L('打开会话管理', 'Open Sessions') }, [
-      el('i', { class: 'bb-dot' + (waiting ? ' waiting' : '') }),
+      el('i', { class: 'bb-dot' + (waiting || asking ? ' waiting' : '') }),
       el('span', {
         text: L(`${running.length} 个任务在跑`, `${running.length} task${running.length === 1 ? '' : 's'} running`)
           + (subCount ? L(` · ${subCount} 个子代理`, ` · ${subCount} subagent${subCount === 1 ? '' : 's'}`) : '')
+          + (asking ? L(` · ${asking} 个在问你`, ` · ${asking} asking you`) : '')
           + (waiting ? L(` · ${waiting} 个可能在等你`, ` · ${waiting} may need you`) : ''),
       }),
       el('em', { text: '›', 'aria-hidden': 'true' }),
     ]);
     line.addEventListener('click', () => api.bubbleAction('sessions'));
     return line;
+  }
+
+  const plain = text => String(text || '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+  const askText = task => task.question ? plain(task.question) : L('计划写好了，等你批准', 'A plan is waiting for your approval');
+
+  /** 有 Agent 在问你：放在最上面，写着是谁、问什么；点一下打开那个会话。 */
+  function askLine(data) {
+    const asking = data.tasks.running.filter(task => task.asking);
+    if (!asking.length) return null;
+    const task = asking[0], extra = asking.length - 1;
+    const line = el('button', { type: 'button', class: 'bb-ask', 'data-key': task.key, title: L('打开这个会话', 'Open this session') }, [
+      el('b', { text: L(`${task.agent} 在问你`, `${task.agent} is asking you`) + (extra ? L(`（另有 ${extra} 个）`, ` (+${extra} more)`) : '') }),
+      el('span', { text: askText(task) }),
+    ]);
+    line.addEventListener('click', () => api.bubbleAction('sessions', task.key));
+    return line;
+  }
+
+  /** 正在跑的前几个任务，一行一个（在问你的已经写在最上面）。 */
+  const RUN_LIMIT = 3;
+  function runningRows(data) {
+    const [first] = data.tasks.running.filter(task => task.asking);
+    return data.tasks.running.filter(task => task !== first).slice(0, RUN_LIMIT).map(task => {
+      const row = el('button', { type: 'button', class: 'bb-run' + (task.status === 'waiting' ? ' waiting' : ''), 'data-key': task.key, title: `${task.agent} · ${task.title}` }, [
+        el('span', { text: task.title }),
+        el('i', { text: task.asking ? L('在问你', 'Asking') : statusLabel(task.status) }),
+      ]);
+      row.addEventListener('click', () => api.bubbleAction('sessions', task.key));
+      return row;
+    });
   }
 
   function poolSection(pool, now) {
@@ -136,12 +171,16 @@
       : pools
         ? [el('div', { class: 'bb-pools' }, pools.map(pool => poolSection(pool, now)))]
         : [...meter('five', L('5 小时', '5-hour'), account.five, now), ...meter('week', L('周', 'Weekly'), account.week, now)];
+    const checked = account?.checkedAt && !stale ? minutesSince(account.checkedAt, now) : -1;
     return [
+      askLine(data),
       el('p', { class: 'bb-say' + (data.mood === 'ok' || !account ? '' : ' ' + data.mood), text: say(data) }),
       account ? el('div', { class: 'bb-acc' }, [el('i', { class: 'bb-kind ' + account.kind }), el('b', { text: account.name, title: account.name }), account.plan ? el('span', { class: 'bb-plan', text: account.plan }) : null]) : null,
       ...meters,
       stale ? el('p', { class: 'bb-note', text: L(`额度超过 ${limit} 分钟没有更新`, `Quota not updated for over ${limit} minutes`) }) : null,
       taskLine(data),
+      ...runningRows(data),
+      checked >= 0 ? el('p', { class: 'bb-fresh', text: checked ? L(`额度 ${checked} 分钟前更新`, `Quota updated ${checked} min ago`) : L('额度刚刚更新', 'Quota updated just now') }) : null,
     ];
   }
 
@@ -179,7 +218,9 @@
       el('i', { class: 'bb-dot' + (done ? ' done' : task.status === 'waiting' ? ' waiting' : '') }),
       el('span', { class: 'bb-task-main' }, [
         subBadge ? el('span', { class: 'bb-task-title' }, [el('b', { text: task.title }), subBadge]) : el('b', { text: task.title }),
-        el('small', { text: [task.agent, task.project, when].filter(Boolean).join(' · ') }),
+        task.asking && !done ? el('span', { class: 'bb-task-ask', text: askText(task), title: askText(task) }) : null,
+        // 时长放在后面单独一段：项目名长时只截前面
+        el('small', {}, [el('span', { text: [task.agent, task.project].filter(Boolean).join(' · ') }), when ? el('span', { class: 'when', text: ' · ' + when }) : null]),
       ]),
       el('i', { class: 'bb-chip', text: task.asking ? L('在问你', 'Asking you') : statusLabel(task.status) }),
     ]);
@@ -198,7 +239,7 @@
   function tasksView(data) {
     const { running, recent } = data.tasks;
     const subCount = running.reduce((sum, task) => sum + (task.subagents || 0), 0);
-    const rows = [...running, ...recent].flatMap(task => taskGroup(task, data.now));
+    const rows = [...running.filter(task => task.asking), ...running.filter(task => !task.asking), ...recent].flatMap(task => taskGroup(task, data.now));
     const head = !data.scanned ? L('正在看本机的会话…', 'Reading local sessions…')
       : running.length
         ? L(`${running.length} 个任务在跑`, `${running.length} task${running.length === 1 ? '' : 's'} running`) + (subCount ? L(`（含 ${subCount} 个子代理）`, ` (+${subCount} subagent${subCount === 1 ? '' : 's'})`) : '') + L('～', '~')

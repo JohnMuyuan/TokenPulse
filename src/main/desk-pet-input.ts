@@ -11,11 +11,14 @@
  *    在全屏/无边框游戏覆盖桌宠时立即以 SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE) 无焦点拉回最顶层。
  * 4. 隐私优先：检测到焦点在密码框（IsPassword=true）时，子进程内立即停止输出任何按键（但仍排空 GetAsyncKeyState 的锁存位，
  *    确保切出密码框后绝不会补发密码期间的按键）；按键仅在内存中瞬间触发动画，绝不记录、不落盘、不上传。
- * 5. 零残留：子进程监听 stdin 关闭与父进程 PID 存活，主进程停止/退出或关闭桌宠时立刻 PostQuitMessage 退出。
+ * 5. 前台是管理员权限的窗口（原神等）时，Windows 不把输入交给普通权限进程。用户打开开关后，只把这个监听进程提权：
+ *    程序装在 Program Files 下（普通权限改不了），经命名管道和主程序通信；拒绝授权或中途断开就退回普通监听。
+ * 6. 零残留：子进程监听 stdin 关闭与父进程 PID 存活，主进程停止/退出或关闭桌宠时立刻 PostQuitMessage 退出。
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { dataDir } from "../core/paths";
 
@@ -221,7 +224,10 @@ export function buildNativeHelperSource(): string {
     "using System;",
     "using System.Collections.Generic;",
     "using System.Diagnostics;",
+    "using System.IO;",
+    "using System.IO.Pipes;",
     "using System.Runtime.InteropServices;",
+    "using System.Security.Principal;",
     "using System.Text;",
     "using System.Threading;",
     "",
@@ -348,6 +354,7 @@ export function buildNativeHelperSource(): string {
     "  [DllImport(\"user32.dll\")] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);",
     "  [DllImport(\"user32.dll\")] private static extern bool PostThreadMessageW(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);",
     "  [DllImport(\"kernel32.dll\")] private static extern uint GetCurrentThreadId();",
+    "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint pid);",
     "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string lpModuleName);",
     "  [DllImport(\"kernel32.dll\")] private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr min, IntPtr max, uint flags);",
     "  [DllImport(\"dwmapi.dll\")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);",
@@ -383,7 +390,24 @@ export function buildNativeHelperSource(): string {
     "  private static WndProc _wndProcDel;",
     "  private static WinEventDelegate _winEventDel;",
     "",
-    "  private static void Emit(string s) { lock (_lk) { try { Console.WriteLine(s); Console.Out.Flush(); } catch { _stop = true; } } }",
+    "  private static TextReader _in = null;",
+    "  private static TextWriter _out = null;",
+    "  private static bool _pipeMode = false;",
+    "  private static void Emit(string s) { lock (_lk) { try { _out.WriteLine(s); _out.Flush(); } catch { _stop = true; } } }",
+    "  // 提权运行时标准输入输出接不过来，改连主程序的命名管道。先核对管道属于主程序，再报口令；匿名级别，不让对方借用这边的身份。",
+    "  private static bool ConnectPipe(string name, string token) {",
+    "    try {",
+    "      var pipe = new NamedPipeClientStream(\".\", name, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);",
+    "      pipe.Connect(15000);",
+    "      uint owner;",
+    "      if (_ppid <= 0 || !GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out owner) || owner != (uint)_ppid) { pipe.Dispose(); return false; }",
+    "      _in = new StreamReader(pipe, new UTF8Encoding(false));",
+    "      _out = new StreamWriter(pipe, new UTF8Encoding(false));",
+    "      _pipeMode = true;",
+    "      Emit(token);",
+    "      return !_stop;",
+    "    } catch { return false; }",
+    "  }",
     "  private static void TrimWorkingSet() {",
     "    try { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); SetProcessWorkingSetSizeEx(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1), 0); } catch {}",
     "  }",
@@ -690,7 +714,9 @@ export function buildNativeHelperSource(): string {
     "        string[] parts = line.Substring(4).Split(' ');",
     "        for (int i = 0; i < parts.Length; i++) {",
     "          long val;",
-    "          if (long.TryParse(parts[i], out val) && val != 0) next.Add(new IntPtr(val));",
+    "          if (!long.TryParse(parts[i], out val) || val == 0) continue;",
+    "          if (_pipeMode) { uint own; GetWindowThreadProcessId(new IntPtr(val), out own); if (own != (uint)_ppid) continue; }",
+    "          next.Add(new IntPtr(val));",
     "        }",
     "      }",
     "      lock (_topLock) { _topHwnds = next.ToArray(); }",
@@ -698,10 +724,11 @@ export function buildNativeHelperSource(): string {
     "    }",
     "  }",
     "  public static void Main(string[] args) {",
-    "    Console.OutputEncoding = new UTF8Encoding(false);",
     "    try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch {}",
     "    try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch {}",
     "    if (args.Length > 0) int.TryParse(args[0], out _ppid);",
+    "    if (args.Length > 3) { if (!ConnectPipe(args[2], args[3])) return; }",
+    "    else { Console.OutputEncoding = new UTF8Encoding(false); _in = Console.In; _out = Console.Out; }",
     "    if (args.Length > 1 && !string.IsNullOrEmpty(args[1])) {",
     "      string[] parts = args[1].Split(',');",
     "      _vks = new int[parts.Length];",
@@ -719,7 +746,7 @@ export function buildNativeHelperSource(): string {
     "    var tIn = new Thread(() => {",
     "      try {",
     "        while (!_stop) {",
-    "          string line = Console.In.ReadLine();",
+    "          string line = _in.ReadLine();",
     "          if (line == null) break;",
     "          ParseStdinCommand(line.Trim());",
     "        }",
@@ -786,6 +813,74 @@ export function buildNativeHelperSource(): string {
   ].join("\n");
 }
 
+const helperHash = (source: string) => crypto.createHash("sha256").update(source, "utf8").digest("hex");
+
+/** 提权监听程序放的目录：普通权限不可写，避免程序被替换后以管理员身份运行。 */
+const ELEVATED_DIR = "TokenPulse Input";
+const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+const psEncode = (script: string) => Buffer.from(script, "utf16le").toString("base64");
+
+/**
+ * 在管理员 PowerShell 里跑的安装脚本：源码先整份读进内存核对哈希，再写进受保护目录里编译，中途被换掉也不会生效。
+ * dir 只给测试用；平时由系统接口取 Program Files，不信环境变量。
+ */
+export function buildElevatedInstallScript(opts: { sourceFile: string; sha256: string; exeName: string; args: string[]; dir?: string }): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$bytes = [IO.File]::ReadAllBytes(${psQuote(opts.sourceFile)})`,
+    "$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '').ToLower()",
+    `if ($sha -ne ${psQuote(opts.sha256)}) { exit 3 }`,
+    opts.dir ? `$dir = ${psQuote(opts.dir)}` : `$dir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ${psQuote(ELEVATED_DIR)}`,
+    "$null = [IO.Directory]::CreateDirectory($dir)",
+    "$env:TEMP = $dir; $env:TMP = $dir",
+    `$exe = Join-Path $dir ${psQuote(opts.exeName)}`,
+    "$cs = Join-Path $dir 'helper.cs'",
+    "[IO.File]::WriteAllBytes($cs, $bytes)",
+    "$csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'",
+    "try { & $csc /nologo /optimize+ /target:winexe \"/out:$exe\" $cs | Out-Null; if ($LASTEXITCODE -ne 0) { exit 4 } } finally { Remove-Item -LiteralPath $cs -Force -ErrorAction SilentlyContinue }",
+    "Get-ChildItem -LiteralPath $dir -Filter 'tp-pet-input-*.exe' | Where-Object { $_.FullName -ne $exe } | Remove-Item -Force -ErrorAction SilentlyContinue",
+    `Start-Process -FilePath $exe -ArgumentList ${psQuote(opts.args.join(" "))}`,
+  ].join("\n");
+}
+
+/** 请求管理员权限启动一个程序。用户点了「否」返回 denied。 */
+function runAsAdmin(file: string, args: string): Promise<"ok" | "denied" | "failed"> {
+  const script = [
+    "$p = New-Object Diagnostics.ProcessStartInfo",
+    `$p.FileName = ${psQuote(file)}`,
+    `$p.Arguments = ${psQuote(args)}`,
+    "$p.Verb = 'runas'; $p.UseShellExecute = $true; $p.WindowStyle = 'Hidden'",
+    "try { $null = [Diagnostics.Process]::Start($p); exit 0 } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; if ($e.NativeErrorCode -eq 1223) { exit 5 }; exit 6 }",
+  ].join("\n");
+  return new Promise((resolve) => {
+    execFile(resolvePowerShellExe(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", psEncode(script)], { windowsHide: true, timeout: ELEVATE_WAIT_MS }, (err) => {
+      resolve(!err ? "ok" : (err as { code?: unknown }).code === 5 ? "denied" : "failed");
+    });
+  });
+}
+
+/** 等用户在授权窗口里做决定的时间。 */
+const ELEVATE_WAIT_MS = 120_000;
+
+/** 以管理员身份启动监听程序。第一次（或程序更新后）先安装再启动，只弹一次授权。 */
+async function launchElevatedHelper(args: string[]): Promise<"ok" | "denied" | "failed"> {
+  if (process.platform !== "win32") return "failed";
+  const source = buildNativeHelperSource();
+  const sha256 = helperHash(source);
+  const exeName = `tp-pet-input-${sha256.slice(0, 12)}.exe`;
+  const installed = path.join(process.env.ProgramW6432 || process.env.ProgramFiles || "C:\\Program Files", ELEVATED_DIR, exeName);
+  if (fs.existsSync(installed)) return runAsAdmin(installed, args.join(" "));
+  const sourceFile = path.join(dataDir(), "bin", `tp-pet-input-${process.pid}-admin.cs`);
+  try {
+    fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+    fs.writeFileSync(sourceFile, source, "utf8");
+  } catch { return "failed"; }
+  setTimeout(() => { try { fs.rmSync(sourceFile, { force: true }); } catch { /* ignore */ } }, ELEVATE_WAIT_MS + 30_000).unref();
+  return runAsAdmin(resolvePowerShellExe(), `-NoProfile -NonInteractive -EncodedCommand ${psEncode(buildElevatedInstallScript({ sourceFile, sha256, exeName, args }))}`);
+}
+
+export type ElevatedInputState = "off" | "starting" | "on" | "denied" | "failed";
+
 let compilePromise: Promise<string | null> | null = null;
 let compiledExeCache: { dir: string; exe: string } | null = null;
 
@@ -794,7 +889,7 @@ export async function ensureNativeHelperExe(): Promise<string | null> {
   if (process.platform !== "win32" || process.env.TOKENPULSE_DESK_PET_PS_FALLBACK === "1") return null;
   const binDir = path.join(dataDir(), "bin");
   const source = buildNativeHelperSource();
-  const hash = crypto.createHash("sha256").update(source).digest("hex").slice(0, 12);
+  const hash = helperHash(source).slice(0, 12);
   const exeName = `tp-pet-input-${hash}.exe`;
   const exePath = path.join(binDir, exeName);
 
@@ -1044,8 +1139,137 @@ export class DeskPetInputMonitor {
   private restartTimer: NodeJS.Timeout | null = null;
   private readyAt = 0;
   private crashCount = 0;
+  private elevatedWanted = false;
+  private elevatedSeq = 0;
+  private elevated: ElevatedInputState = "off";
+  private pipeServer: net.Server | null = null;
+  /** 提权监听进程的连接。有它时普通监听进程不运行。 */
+  private socket: net.Socket | null = null;
 
-  constructor(private readonly onEvent: (event: DeskPetInputEvent) => void) {}
+  constructor(
+    private readonly onEvent: (event: DeskPetInputEvent) => void,
+    private readonly onElevated: (state: ElevatedInputState) => void = () => undefined,
+    private readonly launchElevated: (args: string[]) => Promise<"ok" | "denied" | "failed"> = launchElevatedHelper,
+  ) {}
+
+  get elevatedState(): ElevatedInputState {
+    return this.elevated;
+  }
+
+  private setElevatedState(state: ElevatedInputState): void {
+    if (this.elevated === state) return;
+    this.elevated = state;
+    this.onElevated(state);
+  }
+
+  /** 前台是管理员程序时也要响应键鼠：另起一个提权的监听进程接替普通的。打开时系统会弹授权窗口。 */
+  setElevated(wanted: boolean): void {
+    if (this.elevatedWanted === wanted) return;
+    this.elevatedWanted = wanted;
+    if (wanted) {
+      if (this.running) this.beginElevated();
+      return;
+    }
+    const had = this.socket;
+    this.closeElevated();
+    // 刚被拒绝或没启动成功：留着这个结果给设置页显示
+    if (this.elevated === "on" || this.elevated === "starting") this.setElevatedState("off");
+    if (had && this.running) this.startNormal();
+  }
+
+  private closeElevated(): void {
+    this.elevatedSeq++;
+    this.pipeServer?.close();
+    this.pipeServer = null;
+    const socket = this.socket;
+    this.socket = null;
+    socket?.destroy();
+  }
+
+  private beginElevated(): void {
+    this.closeElevated();
+    const seq = this.elevatedSeq;
+    const live = () => this.running && this.elevatedWanted && this.elevatedSeq === seq;
+    const pipeName = `tokenpulse-input-${crypto.randomBytes(16).toString("hex")}`;
+    const token = crypto.randomBytes(24).toString("hex");
+    const fail = (state: "denied" | "failed") => {
+      if (!live() || this.socket) return;
+      this.closeElevated();
+      this.setElevatedState(state);
+    };
+    const server = net.createServer((conn) => {
+      let buffer = "", trusted = false;
+      conn.setEncoding("utf8");
+      conn.on("error", () => undefined);
+      conn.on("data", (chunk: string) => {
+        if (!live() || (this.socket && this.socket !== conn)) { conn.destroy(); return; }
+        buffer += chunk;
+        for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!trusted) {
+            if (line !== token) { conn.destroy(); return; }
+            trusted = true;
+            continue;
+          }
+          if (!this.socket) {
+            if (!line.startsWith('{"t":"ready"')) continue;
+            this.socket = conn;
+            this.pipeServer = null;
+            server.close();
+            this.dropChild();
+          }
+          this.handleLine(line);
+          if (this.elevated !== "on") this.setElevatedState("on");
+        }
+        if (buffer.length > 8192) { buffer = ""; if (!trusted) conn.destroy(); }
+      });
+      conn.on("close", () => {
+        if (this.socket !== conn) return;
+        this.socket = null;
+        this.releasePassword();
+        this.readyFlag = this.rawInputFlag = false;
+        if (!live()) return;
+        // 中途断开：退回普通监听，不反复弹授权
+        this.setElevatedState("failed");
+        this.startNormal();
+      });
+    });
+    server.on("error", () => fail("failed"));
+    this.pipeServer = server;
+    this.setElevatedState("starting");
+    server.listen(`\\\\.\\pipe\\${pipeName}`, () => {
+      if (!live()) return;
+      void this.launchElevated([String(process.pid), TRACKED_VKS.join(","), pipeName, token]).then((result) => {
+        if (result !== "ok") { fail(result); return; }
+        setTimeout(() => fail("failed"), 40_000).unref();
+      });
+    });
+  }
+
+  private releasePassword(): void {
+    if (!this.lastPassword) return;
+    this.lastPassword = false;
+    this.onEvent({ type: "password", active: false });
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('{"t":"ready"')) {
+      this.readyFlag = true;
+      this.readyAt = Date.now();
+      try {
+        const meta = JSON.parse(trimmed) as { raw?: unknown };
+        this.rawInputFlag = meta.raw === 1 || meta.raw === true;
+      } catch { this.rawInputFlag = false; }
+      this.syncHelperConfig();
+      return;
+    }
+    const ev = parseHelperLine(line);
+    if (!ev) return;
+    if (ev.type === "password") this.lastPassword = ev.active;
+    this.onEvent(ev);
+  }
 
   get active(): boolean {
     return this.running;
@@ -1064,6 +1288,10 @@ export class DeskPetInputMonitor {
   }
 
   private sendCommand(cmd: string): void {
+    if (this.socket) {
+      if (this.socket.writable) this.socket.write(cmd + "\n");
+      return;
+    }
     const proc = this.child;
     if (!proc || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
     try { proc.stdin.write(cmd + "\n"); } catch { /* ignore */ }
@@ -1109,6 +1337,11 @@ export class DeskPetInputMonitor {
     this.lastPassword = false;
     this.crashCount = 0;
     this.readyAt = 0;
+    this.startNormal();
+    if (this.elevatedWanted) this.beginElevated();
+  }
+
+  private startNormal(): void {
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     const seq = ++this.startSeq;
 
@@ -1148,22 +1381,7 @@ export class DeskPetInputMonitor {
       while (nl >= 0) {
         const line = this.buffer.slice(0, nl);
         this.buffer = this.buffer.slice(nl + 1);
-        const trimmed = line.trim();
-        if (trimmed.startsWith('{"t":"ready"')) {
-          this.readyFlag = true;
-          this.readyAt = Date.now();
-          try {
-            const meta = JSON.parse(trimmed) as { raw?: unknown };
-            this.rawInputFlag = meta.raw === 1 || meta.raw === true;
-          } catch { this.rawInputFlag = false; }
-          this.syncHelperConfig();
-        } else {
-          const ev = parseHelperLine(line);
-          if (ev) {
-            if (ev.type === "password") this.lastPassword = ev.active;
-            this.onEvent(ev);
-          }
-        }
+        this.handleLine(line);
         nl = this.buffer.indexOf("\n");
       }
       if (this.buffer.length > 8192) this.buffer = "";
@@ -1204,8 +1422,15 @@ export class DeskPetInputMonitor {
   }
 
   stop(): void {
-    this.startSeq++;
     this.running = false;
+    this.closeElevated();
+    if (this.elevated === "on" || this.elevated === "starting") this.setElevatedState("off");
+    this.dropChild();
+  }
+
+  /** 关掉普通监听进程（停止监听，或由提权的进程接替）。 */
+  private dropChild(): void {
+    this.startSeq++;
     this.readyFlag = false;
     this.rawInputFlag = false;
     this.readyAt = 0;
@@ -1214,10 +1439,7 @@ export class DeskPetInputMonitor {
     const proc = this.child;
     this.child = null;
     this.buffer = "";
-    if (this.lastPassword) {
-      this.lastPassword = false;
-      this.onEvent({ type: "password", active: false });
-    }
+    this.releasePassword();
     if (!proc) return;
     try {
       proc.stdin?.end();

@@ -25,19 +25,19 @@ import { invalidateAntigravitySwarmCache, noteAntigravityFileChanged } from "../
 import { listPetSounds } from "../core/pet-sound-file";
 import { accountIdOf } from "../core/accounts";
 import { authFile, claudeProfileFile, readCliAccounts } from "../core/credentials";
-import { anchorOf, askBounds, bubbleBounds, DESK_PACK_ID, DESK_PET_OUTFITS_ENABLED, DESK_STYLES, edgeReached, flingPath, GRID, gripOffset, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetGrip, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
+import { anchorOf, askBounds, askMaxHeight, bubbleBounds, DESK_PACK_ID, DESK_PET_OUTFITS_ENABLED, DESK_STYLES, edgeReached, flingPath, GRID, gripOffset, jumpPoint, miniBounds, miniPose, miniSpriteBox, PACK_ID, petBounds, petMode, petPhase, petQuota, petWindowSize, pickPetAccount, releaseVelocity, type BubblePlace, type DeskPetPrefs, type DeskStyle, type DragSample, type PetAccount, type PetAccountKind, type PetEdge, type PetGrip, type PetMood, type PetQuotaPoolSummary, type PetUsing } from "../core/desk-pet-model";
 import { deskPackData, listDeskPacks } from "../core/desk-pack";
 import { listPetOutfits, live2dCoreStatus, petPackImages } from "../core/pet-pack";
-import { DeskPetInputMonitor, type DeskPetInputEvent } from "./desk-pet-input";
+import { DeskPetInputMonitor, type DeskPetInputEvent, type ElevatedInputState } from "./desk-pet-input";
 import { tr } from "./i18n";
 
 type Account = PetAccount;
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 
 type TaskChildBrief = { key: string; name: string; status: string; tool?: string; asking?: boolean; swarm?: boolean };
-type TaskBrief = Pick<AgentTask, "key" | "kind" | "agent" | "title" | "project" | "status" | "tool" | "since" | "doneAt" | "subagents" | "swarm" | "swarmTitle"> & { asking: boolean; children?: TaskChildBrief[] };
+type TaskBrief = Pick<AgentTask, "key" | "kind" | "agent" | "title" | "project" | "status" | "tool" | "since" | "doneAt" | "subagents" | "swarm" | "swarmTitle"> & { asking: boolean; question?: string; children?: TaskChildBrief[] };
 export type AskCard = Pick<AgentTask, "key" | "kind" | "agent" | "title" | "project"> & { ask: AgentAsk };
-export type DeskPetAskData = { now: number; theme: "light" | "dark"; cards: AskCard[]; more: number };
+export type DeskPetAskData = { now: number; theme: "light" | "dark"; cards: AskCard[]; more: number; maxHeight: number };
 type BubbleWindow = { used: number; resetAt: number; high: boolean };
 type BubblePool = { id: string; label: string; quota: number; mood: PetMood; five: BubbleWindow | null; week: BubbleWindow | null };
 export type BubbleView = "quota" | "tasks";
@@ -59,6 +59,8 @@ type Options = {
   saveMini: (on: boolean, edge?: PetEdge) => void;
   /** 保存其他桌宠偏好（右键快捷开关键鼠桌面 / 隐私捂眼）。 */
   savePrefs?: (patch: Partial<DeskPetPrefs>) => void;
+  /** 管理员监听的状态变了（设置页要刷新）。 */
+  inputChanged?: () => void;
   hide: () => void;
   snapshot: () => Snapshot | null;
   extraAccounts?: () => PetAccount[];
@@ -87,7 +89,7 @@ let pet: BrowserWindow | null = null;
 let bubble: BrowserWindow | null = null;
 let askWin: BrowserWindow | null = null;
 /** 问题卡片的大小（页面量好告诉主进程）；点了「知道了」的提问（任务 key|调用 id），回答了就从这里清掉。 */
-let askBox = { width: 340, height: 180 }, lastAsk = "";
+let askBox = { width: 340, height: 180 }, lastAsk = "", askPainted = false, askSized = false;
 const dismissed = new Set<string>();
 /** 卡片里最多同时摆几个提问，多的写「还有 N 个」。 */
 const ASK_CARDS = 3;
@@ -112,6 +114,7 @@ let drag: { dx: number; dy: number; to: { dx: number; dy: number } | null; t0: n
 let lastIdle = -1;
 /** 独立的键鼠与置顶守卫监听（Windows 上开启键鼠桌面或置顶时共用单个轻量原生子进程）。 */
 let inputMonitor: DeskPetInputMonitor | null = null;
+let adminInputState: ElevatedInputState = "off";
 let autoPasswordActive = false;
 /** 上次从系统读到的绝对光标位置（用于区分普通桌面移动与 FPS/3D 游戏锁光标中心）。 */
 let lastScreenCursor = { x: Number.NaN, y: Number.NaN, at: 0 };
@@ -177,6 +180,16 @@ function handleInputEvent(event: DeskPetInputEvent) {
   pet.webContents.send("desk-pet-input", event);
 }
 
+/** 没拿到授权或没启动成功：把开关拨回去，下次启动不再弹授权窗口。中途断开的保留开关。 */
+function handleAdminInput(state: ElevatedInputState) {
+  const wasOn = adminInputState === "on";
+  adminInputState = state;
+  if (state === "denied" || (state === "failed" && !wasOn)) options?.savePrefs?.({ deskPetAdminInput: false });
+  options?.inputChanged?.();
+}
+/** 设置页显示的管理员监听状态；不支持的系统返回 null。 */
+export function deskPetAdminInput(): ElevatedInputState | null { return process.platform === "win32" ? adminInputState : null; }
+
 /** 根据当前设置启停独立键鼠与置顶守卫进程（关闭桌宠时立刻停掉、零后台残留）。 */
 function syncInputMonitor() {
   const prefs = options?.prefs();
@@ -184,8 +197,10 @@ function syncInputMonitor() {
   const wantInput = alive && Boolean(prefs?.deskPetDesk && !prefs.deskPetMini);
   const wantTopmost = alive && Boolean(prefs?.deskPetOnTop);
   if (wantInput || wantTopmost) {
-    if (!inputMonitor) inputMonitor = new DeskPetInputMonitor(handleInputEvent);
+    if (!inputMonitor) inputMonitor = new DeskPetInputMonitor(handleInputEvent, handleAdminInput);
     inputMonitor.setInputEnabled(wantInput);
+    if (!prefs?.deskPetAdminInput) inputMonitor.setElevated(false);
+    else if (wantInput) inputMonitor.setElevated(true);
     if (!inputMonitor.active) inputMonitor.start();
     syncTopmostHelper(false);
     if (!wantInput && autoPasswordActive && pet && !pet.isDestroyed()) {
@@ -574,7 +589,7 @@ export function deskPetView() {
     // 换成自己音频的提示音：种类 → 导入时间（变了宠物窗口重新要一次数据）
     sounds: Object.fromEntries(Object.entries(listPetSounds()).map(([kind, item]) => [kind, item!.at])),
     mini: prefs.deskPetMini ? miniPose(prefs.deskPetEdge) : null,
-    quota: quota.quota, mood: quota.mood, account: quota.account, ...(quota.pools ? { pools: quota.pools } : {}),
+    quota: quota.quota, mood: quota.mood, account: quota.account, ...(quota.windows ? { windows: quota.windows } : {}), ...(quota.pools ? { pools: quota.pools } : {}),
     mode: petMode(activity, effectiveIdleSeconds()), phase: petPhase(activity), tasks: running.length, waiting: running.filter((task) => task.status === "waiting").length, asking: running.filter((task) => task.ask).length,
     // 在跑的子代理一共几个（主题包宠物按它换「同时忙好几件」的姿势）
     subagents: running.reduce((sum, task) => sum + (task.subagents ?? 0), 0),
@@ -899,6 +914,7 @@ function brief(task: AgentTask): TaskBrief {
   return {
     key: task.key, kind: task.kind, agent: task.agent, title: task.title, project: task.project,
     status: task.status, tool: task.tool, since: task.since, doneAt: task.doneAt, asking: !!task.ask,
+    ...(task.ask?.questions[0]?.question ? { question: task.ask.questions[0].question } : {}),
     ...(task.subagents ? { subagents: task.subagents } : {}),
     ...(task.swarm ? { swarm: true } : {}),
     ...(task.swarmTitle ? { swarmTitle: task.swarmTitle } : {}),
@@ -1047,11 +1063,13 @@ export function deskPetSnapshotChanged() {
 const askKey = (task: AgentTask) => `${task.key}|${task.ask?.id ?? ""}`;
 function asking() { return (activity?.running ?? []).filter((task) => task.ask).sort((a, b) => b.ask!.at - a.ask!.at); }
 
+const askWork = () => (pet && !pet.isDestroyed() ? screen.getDisplayMatching(pet.getBounds()) : screen.getPrimaryDisplay()).workArea;
+
 export function deskPetAskData(): DeskPetAskData | null {
   if (!options) return null;
   const list = asking().filter((task) => !dismissed.has(askKey(task)));
   return {
-    now: Date.now(), theme: options.prefs().theme, more: Math.max(0, list.length - ASK_CARDS),
+    now: Date.now(), theme: options.prefs().theme, more: Math.max(0, list.length - ASK_CARDS), maxHeight: askMaxHeight(askWork()),
     cards: list.slice(0, ASK_CARDS).map((task) => ({ key: task.key, kind: task.kind, agent: task.agent, title: task.title, project: task.project, ask: task.ask! })),
   };
 }
@@ -1061,7 +1079,9 @@ function placeAsk() {
   if (!askWin || askWin.isDestroyed() || !pet || pet.isDestroyed()) return;
   if (OFFSCREEN()) { askWin.setBounds({ x: -20000, y: -22000, ...askBox }); return; }
   const real = pet.getBounds(), work = screen.getDisplayMatching(real).workArea, sprite = spriteSize(), prefs = options?.prefs();
-  const avoid = prefs?.deskPetMini ? miniSpriteBox(prefs.deskPetEdge, real, work, sprite) : { x: Math.round(real.x + (real.width - sprite.width) / 2), y: real.y + real.height - sprite.height, ...sprite };
+  // 从窗口顶边算起：头顶的额度标签也让开
+  const avoid = prefs?.deskPetMini ? miniSpriteBox(prefs.deskPetEdge, real, work, sprite)
+    : { x: Math.round(real.x + (real.width - sprite.width) / 2), y: real.y, width: sprite.width, height: real.height };
   askWin.setBounds(askBounds(askBox, work, avoid));
 }
 
@@ -1085,13 +1105,19 @@ function syncAsk(force = false) {
     skipTaskbar: true, focusable: false, alwaysOnTop: true, title: "TokenPulse",
     webPreferences: { preload: options.preload, contextIsolation: true, nodeIntegration: false, spellcheck: false },
   });
-  askWin = next;
+  askWin = next; askPainted = askSized = false;
   next.setMenuBarVisibility(false);
   next.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   next.loadFile(path.join(__dirname, "..", "..", "renderer", "desk-pet-ask.html"), { query: { theme: options.prefs().theme } });
-  next.once("ready-to-show", () => { if (next.isDestroyed()) return; placeAsk(); next.setAlwaysOnTop(true, TOP_LEVEL, 2); next.showInactive(); syncTopmostHelper(true); });
+  next.once("ready-to-show", () => { if (askWin !== next) return; askPainted = true; showAsk(); });
   next.on("closed", () => { if (askWin === next) { askWin = null; lastAsk = ""; syncTopmostHelper(false); } });
   placeAsk();
+}
+
+/** 页面画好、量好大小以后才显示：先显示再改大小会闪一下没画全的卡片。 */
+function showAsk() {
+  if (!askWin || askWin.isDestroyed() || askWin.isVisible() || !askPainted || !askSized) return;
+  placeAsk(); askWin.setAlwaysOnTop(true, TOP_LEVEL, 2); askWin.showInactive(); syncTopmostHelper(true);
 }
 
 function closeAsk() {
@@ -1102,10 +1128,10 @@ function closeAsk() {
 /** 页面量好的卡片大小（含投影）。 */
 export function resizeDeskPetAsk(width: number, height: number) {
   if (!Number.isFinite(width) || !Number.isFinite(height)) return;
-  const next = { width: clamp(Math.round(width), 200, 420), height: clamp(Math.round(height), 60, 720) };
-  if (next.width === askBox.width && next.height === askBox.height) return;
-  askBox = next;
-  placeAsk();
+  const next = { width: clamp(Math.round(width), 200, 420), height: clamp(Math.round(height), 40, askMaxHeight(askWork())) };
+  askSized = true;
+  if (next.width !== askBox.width || next.height !== askBox.height) { askBox = next; placeAsk(); }
+  showAsk();
 }
 
 /** 卡片上的按钮：dismiss 收起一个提问（value = 任务 key|调用 id），dismiss-all 全部收起，sessions 打开会话管理。 */

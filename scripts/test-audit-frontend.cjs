@@ -327,7 +327,8 @@ async function main() {
     assert.ok(egressCss.includes('.egress-loading::before'), 'egress.css reduced motion must disable spinner animation');
 
     const askCss = readRenderer('desk-pet-ask.css');
-    assert.ok(/body\.ak-body\s*\{[^}]*overflow-y:\s*auto/.test(askCss), 'desk-pet-ask.css must allow vertical scroll on tall prompts');
+    assert.ok(/\.ak-content\s*\{[^}]*overflow-y:\s*auto/.test(askCss), 'desk-pet-ask.css must allow vertical scroll on tall prompts');
+    assert.ok(/body\.ak-body\s*\{\s*overflow:\s*hidden/.test(askCss), 'the card window itself must not scroll (its scrollbar clips the right border)');
 
     const trayCss = readRenderer('tray-panel.css');
     assert.ok(/\.tp-options\s*\{[^}]*max-height:\s*168px/.test(trayCss), 'tray-panel.css .tp-options must have bounded scroll height');

@@ -90,6 +90,21 @@ body:not(.mini).talking .dp-badge { opacity: 0; }
 .dp-pool-row.empty { color: var(--dp-danger); }
 .dp-pool-name { max-width: 44px; overflow: hidden; color: var(--dp-muted); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .dp-pool-pct { flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+/* Live2D 宠物放得够大：5 小时、周分开写 */
+.dp-win-group { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.dp-win-group + .dp-win-group { padding-left: 7px; border-left: 1px solid var(--dp-line); }
+.dp-badge.windows { gap: 7px; padding: 2px 9px; overflow: hidden; }
+.dp-badge.windows .dp-pool-list { flex: none; gap: 7px; }
+.dp-win { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--dp-accent); font-size: 10.5px; font-weight: 700; }
+.dp-win.tight { color: var(--dp-warn); }
+.dp-win.empty { color: var(--dp-danger); }
+.dp-win-name { color: var(--dp-muted); font-weight: 600; }
+.dp-badge.windows .dp-bar { width: 26px; }
+.dp-win.tight .dp-bar { --progress-bar-fill: var(--dp-warn); }
+.dp-win.empty .dp-bar { --progress-bar-fill: var(--dp-danger); }
+.dp-badge.windows.pools .dp-win-group { gap: 5px; }
+.dp-badge.windows.pools .dp-win { gap: 2px; font-size: 9.5px; }
+.dp-badge.windows.pools .dp-pool-name { font-size: 9.5px; }
 .dp-pool-tasks {
   flex: none; padding-left: 5px; border-left: 1px solid var(--dp-line); color: var(--dp-muted);
   font-size: 9.5px; font-weight: 650; line-height: 13px; font-variant-numeric: tabular-nums;
@@ -128,6 +143,12 @@ body.mini .dp-pool-row { display: grid; grid-template-columns: 32px 24px; gap: 2
 body.mini .dp-pool-row + .dp-pool-row { padding-left: 0; border-left: 0; }
 body.mini .dp-badge.multi .dp-bar { display: none; }
 body.mini .dp-pool-tasks { padding-left: 4px; font-size: 9px; }
+/* 贴边时标签在宠物旁边，地方窄：一行一个窗口 */
+body.mini .dp-badge.windows { padding: 3px 7px; gap: 6px; }
+body.mini .dp-badge.windows .dp-win-group { display: grid; justify-items: stretch; gap: 1px; }
+body.mini .dp-badge.windows .dp-pool-list { gap: 3px; }
+body.mini .dp-badge.windows .dp-win-group + .dp-win-group { padding-left: 0; padding-top: 3px; border-left: 0; border-top: 1px solid var(--dp-line); }
+body.mini .dp-badge.windows .dp-win { justify-content: space-between; gap: 6px; font-size: 10px; line-height: 13px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dp-hint, .dp-badge, body.mini .dp-badge, body.mini .dp-stage, body.mini[data-edge="top"] .dp-stage { transition: none; animation: none; }

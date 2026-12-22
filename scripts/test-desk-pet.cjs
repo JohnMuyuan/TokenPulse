@@ -481,6 +481,7 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
 
   check('desk pet: the question card sits in the bottom-right corner and steps around the pet', () => {
     const work = { x: 0, y: 0, width: 1920, height: 1040 }, box = { width: 332, height: 200 };
+    assert.deepEqual([1032, 720, 200].map(height => model.askMaxHeight({ x: 0, y: 0, width: 1200, height })), [640, 504, 200], '卡片最高占屏幕可用高度七成、不超过 640');
     assert.deepEqual(model.askBounds(box, work, null), { x: 1576, y: 828, width: 332, height: 200 }, '右下角，留 12 像素');
     assert.deepEqual(model.askBounds(box, work, { x: 100, y: 900, width: 144, height: 112 }), { x: 1576, y: 828, width: 332, height: 200 }, '宠物在别处：不动');
     // 宠物就在右下角：挪到它头顶
@@ -667,10 +668,11 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
       { kind: 'grok', key: 'acc-c', five: null, week: { used: 140 } },
       { kind: 'claude', key: 'acc-d', five: null, week: null },
     ] };
-    assert.deepEqual(model.petQuota(snapshot, '', title), { quota: 38, mood: 'ok', account: 'T-claude', accountId: 'acc-a' }, '默认第一个账号；剩余按用得多的那个窗口');
-    assert.deepEqual(model.petQuota(snapshot, 'acc-b', title), { quota: 80, mood: 'tight', account: 'T-chatgpt', accountId: 'acc-b' }, '压力高就紧张，哪怕还剩很多');
+    assert.deepEqual(model.petQuota(snapshot, '', title), { quota: 38, mood: 'ok', account: 'T-claude', accountId: 'acc-a', windows: [{ id: 'five', left: 70, mood: 'ok' }, { id: 'week', left: 38, mood: 'ok' }] }, '默认第一个账号；剩余按用得多的那个窗口');
+    assert.deepEqual(model.petQuota(snapshot, 'acc-b', title), { quota: 80, mood: 'tight', account: 'T-chatgpt', accountId: 'acc-b', windows: [{ id: 'five', left: 95, mood: 'tight' }, { id: 'week', left: 80, mood: 'ok' }] }, '压力高就紧张，哪怕还剩很多');
     assert.equal(model.petQuota(snapshot, 'acc-c', title).mood, 'empty');
     assert.equal(model.petQuota(snapshot, 'acc-c', title).quota, 0, '超过 100% 按 100 算');
+    assert.deepEqual(model.petQuota(snapshot, 'acc-c', title).windows, [{ id: 'week', left: 0, mood: 'empty' }], '没有 5 小时窗口的账号只给周额度');
     assert.equal(model.petQuota(snapshot, 'acc-d', title).accountId, 'acc-a', '指定的账号没有额度数据：回到第一个');
     assert.deepEqual(model.petQuota({ accounts: [{ kind: 'claude', week: { used: 88, pressure: 'none' } }] }, '', title).mood, 'tight', '剩不到 15% 也算紧张');
     assert.deepEqual(model.petQuota(null, '', title), { quota: null, mood: 'ok', account: '', accountId: '' });
@@ -1232,7 +1234,7 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     const mixed = { accounts: [{ kind: 'claude', key: 'claude:one', accountId: 'claude:one', five: { used: 10 }, week: null }, ...agyList] };
     assert.equal(model.pickPetAccount(mixed.accounts, '', { kinds: ['antigravity', 'claude'], current: { antigravity: 'antigravity:a2' } })?.accountId, 'antigravity:a2', '在跑 Antigravity 任务时优先跟本机当前登录的 Antigravity 账号');
     const pq = model.petQuota(mixed, '', a => a.displayName ? `Antigravity · ${a.displayName}` : a.kind, { kinds: ['antigravity'], current: { antigravity: 'antigravity:a2' } });
-    assert.deepEqual(pq, { quota: 12, mood: 'tight', account: 'Antigravity · Bob', accountId: 'antigravity:a2' });
+    assert.deepEqual(pq, { quota: 12, mood: 'tight', account: 'Antigravity · Bob', accountId: 'antigravity:a2', windows: [{ id: 'five', left: 35, mood: 'ok' }, { id: 'week', left: 12, mood: 'tight' }] });
     // 零配置单账号兼容：不暴露邮箱，title 为空 displayName
     const single = agyQuotaAccounts({
       installed: true, running: true, loading: false, history: [], registeredCount: 0, multiAccount: false, accounts: [],
@@ -1268,8 +1270,8 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
       account: 'Antigravity · Ultra号',
       accountId: 'antigravity:dual',
       pools: [
-        { id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok' },
-        { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty' },
+        { id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok', windows: [{ id: 'five', left: 90, mood: 'ok' }, { id: 'week', left: 85, mood: 'ok' }] },
+        { id: 'pool:3p', label: 'Claude / GPT', quota: 0, mood: 'empty', windows: [{ id: 'five', left: 0, mood: 'empty' }, { id: 'week', left: 0, mood: 'empty' }] },
       ],
     }, 'Claude / GPT 用完但 Gemini 还有 85% 时桌宠整体不误判为 0% / empty');
     // Gemini 也偏紧（10%）且 Claude / GPT 用完（0%）→ 整体 tight
@@ -1824,6 +1826,8 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     assert.equal(model.DESK_PET_DEFAULTS.deskPetPrivacy, false, '手动隐私捂眼默认关闭');
     assert.deepEqual(model.normalizeDeskPet({ deskPetDesk: false, deskPetPrivacy: true }), { deskPetDesk: false, deskPetPrivacy: true });
     assert.deepEqual(model.normalizeDeskPet({ deskPetDesk: 'yes', deskPetPrivacy: 'yes' }), { deskPetDesk: true, deskPetPrivacy: false });
+    assert.equal(model.DESK_PET_DEFAULTS.deskPetAdminInput, false, '管理员监听默认关闭');
+    assert.deepEqual(model.normalizeDeskPet({ deskPetAdminInput: 'yes' }), { deskPetAdminInput: false });
 
     // 2. Windows 辅助进程事件解析与键位映射
     const input = require('../build/main/desk-pet-input');
@@ -5902,6 +5906,86 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
         assert.deepEqual(legacyView.resolveBridgeSequence('07', '01'), []);
         assert.deepEqual(legacyView.resolveBridgeSequence('01', '18'), []);
 
+        // 4f) 片段切换不突变：旧画面定格到新片段首帧就绪再叠化；淡入从就绪算起；放不了片段的贴边动作按原生时长
+        {
+          const fv = new L2D.Live2dView(null);
+          fv.canvas = { width: 288, height: 224 };
+          let copies = 0;
+          fv.gl = new Proxy({ isContextLost: () => false, copyTexImage2D: () => { copies++; }, createTexture: () => ({}) }, { get: (t, k) => (k in t ? t[k] : () => undefined) });
+          fv.model = brModel;
+          fv.ctrl = new L2D.Live2dController(brModel, { config: { model: '', mode: 'full', eyeBlink: true, breath: true }, expressions: {}, motions: {} });
+          fv.status = 'ready';
+          const captured = [];
+          fv._renderPass = () => { captured.push({ clip: fv._clipPlay?.action || '', laptop: fv._workLaptopActive }); return true; };
+          fv._drawFade = () => undefined;
+          for (const [k, d, ex] of [['think', 4324, { loop: true }], ['thinkOut', 1400, {}], ['celebrate', 2600, {}], ['warmup', 3567, {}]]) fv.actionClips.set(k, mkClip(k, d, ex));
+          let tf = 9e6;
+          const go = (ms, o) => { tf += ms; fv.step(tf, o); fv.render('all'); };
+          const slow = (k) => { const c = fv.actionClips.get(k); c.video.readyState = 1; c.ready = false; c.tex = null; c.hasFrame = false; return c; };
+
+          // think 还没解出首帧就结束思考：没有旧纹理可垫，仍要定格旧画面，不能露出站姿底模
+          fv._poseAnchor = '08';
+          go(0, { state: 'work', phase: 'thinking', tasks: 1 });
+          Object.assign(fv.actionClips.get('think'), { tex: null, hasFrame: false });
+          const out = slow('thinkOut');
+          copies = 0; captured.length = 0;
+          go(16, { state: 'idle' });
+          assert.equal(fv.activeClipInfo()?.action, 'thinkOut');
+          assert.equal(copies, 1, '切换时拷一次旧画面');
+          assert.equal(captured[0].clip, 'think', '拷的是切换前的画面');
+          assert.equal(fv._fade.at, -1, '新片段没就绪：旧画面保持不透明');
+          go(400, { state: 'idle' });
+          assert.equal(fv._fade.at, -1);
+          assert.equal(copies, 1, '等待期间不重复拷');
+          assert.equal(fv.isClipPending(), true, '片段加载期间动作计时不走');
+          out.video.readyState = 4;
+          go(16, { state: 'idle' });
+          assert.equal(fv._fade.at, tf, '首帧就绪才开始淡出');
+          assert.equal(fv.isBlending(), true, '叠化期间不降帧');
+          go(150, { state: 'idle' });
+          assert.equal(fv._fade, null, '叠化结束即释放');
+
+          // 从站姿入场的片段加载了 300ms：淡入从就绪算起，不从 0 直接跳到 1
+          fv.resetTransitions(); go(600, { state: 'idle' });
+          const wu = slow('warmup');
+          go(16, { state: 'idle', action: 'warmup', actionSerial: 41 });
+          go(300, { state: 'idle', action: 'warmup', actionSerial: 41 });
+          assert.equal(fv.activeClipInfo().mix, 0);
+          wu.video.readyState = 4;
+          go(16, { state: 'idle', action: 'warmup', actionSerial: 41 });
+          assert.ok(fv.activeClipInfo().mix < 0.1, '就绪第一帧从接近 0 开始淡入');
+          go(40, { state: 'idle', action: 'warmup', actionSerial: 41 });
+          assert.ok(fv.activeClipInfo().mix > 0.2 && fv.activeClipInfo().mix < 0.8);
+          go(60, { state: 'idle', action: 'warmup', actionSerial: 41 });
+          assert.equal(fv.activeClipInfo().mix, 1);
+
+          // 拖起来：片段正满屏，切回底模前也要拷旧画面
+          copies = 0;
+          go(16, { state: 'idle', action: 'drag', actionSerial: 42 });
+          assert.equal(fv.activeClipInfo(), null);
+          assert.equal(copies, 1);
+          // 减少动态效果：不叠化
+          fv._fade = null; copies = 0;
+          go(16, { state: 'idle', action: 'warmup', actionSerial: 43, reducedMotion: true });
+          go(16, { state: 'idle', reducedMotion: true });
+          assert.equal(copies, 0);
+
+          // 左右屏边的工作态：反应片段放完、动作还没清掉时，底模保持正面，不提前切回门框探头
+          fv.resetTransitions(); fv._workLaptopActive = true;
+          fv.actionClips.set('work1', mkClip('work1', 6000, { loop: true }));
+          const side = { state: 'work', phase: 'tool', tasks: 1, miniEdge: 'left', action: 'celebrate', actionSerial: 44 };
+          go(100, side); go(2700, side); go(16, side);
+          assert.equal(fv.activeClipInfo()?.exited, true);
+          assert.equal(fv.ctrl.miniEdge, '', '放完后不闪门框姿势');
+
+          assert.equal(fv.playsActionClip('celebrate', '', false), true);
+          assert.equal(fv.playsActionClip('celebrate', 'bottom', true), false, '贴底边的庆祝走原生动作');
+          assert.equal(fv.playsActionClip('celebrate', 'left', true), true);
+          fv._workLaptopActive = false;
+          assert.equal(fv.playsActionClip('celebrate', 'left', false), false);
+          assert.equal(fv.playsActionClip('celebrate', 'top', true), false);
+        }
+
         // 5) 双膝追击/摸胸/拉链自动桥梁 & desk-pet / pet-engine 新接线断言
         brView._poseAnchor = '01'; brView._clearTransitions(); brView._pauseActiveClip();
         tb += 100; brView.step(tb, { state: 'idle', action: 'kneeDropL', actionSerial: 920 });
@@ -6144,6 +6228,18 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
         assert.ok(dpSrcBatch6.includes("live2dView.hasActionClip?.('workError')") && dpSrcBatch6.includes("live2dView.hasActionClip?.('workWait')"), 'desk-pet.js 接入 workError 红叉牌与 workWait 黄问号牌告警');
         assert.ok(dpSrcBatch6.includes('kneeDropLToApologize') && dpSrcBatch6.includes('chestGuardToEndure'), 'desk-pet.js 接入双膝追击与两段摸胸专用过渡桥梁');
         assert.ok(dpSrcBatch6.includes('function wantsBottomWorkLayout') && dpSrcBatch6.includes('function wantsSideWorkLayout') && dpSrcBatch6.includes("'work1', 'work2', 'think'") && dpSrcBatch6.includes('function runWithSleepOutWake'), 'desk-pet.js 具备底边与左右屏边工作态布局切换及深睡唤醒无缝 sleepOut 接线');
+        // 贴边滑动和叠化期间按设置的帧率；放原生动作时不套用片段时长
+        {
+          const tuneBox = { view: { pet: 'p', mode: 'work', mini: { edge: 'bottom' } }, ctl: {}, pack: { live2d: {}, kind: 'live2d' }, themeView: { ready: false }, live2dView: { ready: true, hasActionClip: () => false, actionClipDurations: () => ({ celebrate: 2600, headPat: 3500, chestEndure: 3300 }), playsActionClip: (k) => k === 'headPat' }, edgeOf: () => tuneBox.view.mini?.edge || '', custom: () => true, reduced: { matches: false }, Pet: globalThis.PulsePet || Pet, LIVE2D_FIDGET_CLIPS: [], NATIVE_REACTIONS: [], Theme: {}, Number, Object, Math, Infinity, Boolean };
+          require('node:vm').runInNewContext(extractFnSrc(dpSrcBatch6, 'tune') + '\ntune();', tuneBox);
+          assert.deepEqual(Object.keys(tuneBox.ctl.dur).sort(), ['chestEndure', 'headPat'], '没有内置时长的动作仍用片段时长，否则动作不会结束');
+          tuneBox.view.mini = null;
+          require('node:vm').runInNewContext('tune();', tuneBox);
+          assert.equal(tuneBox.ctl.dur.celebrate, 27, '离开屏边恢复片段时长');
+          const fpsBox = { view: { mini: { edge: 'bottom' } }, ctl: { stateOf: () => 'idle' }, dragging: false, press: null, hovering: false, peeking: false, glideUntil: 1000, cursorAt: -1e9, CURSOR_ACTIVE_MS: 1500, petFps: 60, REST_FPS: 15, SLEEP_FPS: 10, MINI_WORK_FPS: 24, WORK_PASSIVE_FPS: 30, desk: null, live2dView: { isBlending: () => false }, ctx: () => ({}), Math, Date };
+          require('node:vm').runInNewContext(extractFnSrc(dpSrcBatch6, 'wantFps') + '\nr = [wantFps(900), wantFps(1100)]; live2dView.isBlending = () => true; r.push(wantFps(1100));', fpsBox);
+          assert.deepEqual([...fpsBox.r], [60, 15, 60]);
+        }
         assert.ok(dpSrcBatch6.includes('function workFidgetCandidates') && dpSrcBatch6.includes('function stepWorkFidget'), 'desk-pet.js 具备持续工作态摸鱼彩蛋候选筛选与调度函数');
 
         // 方案 A：持续工作态摸鱼彩蛋（work1/work2/think + keepsWorkLaptop=true 直达过渡，45~90s 低频轮换触发并全程保留悬空笔电）
@@ -6520,6 +6616,112 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     });
     view._articulatedHandsReady = true; oCtrl.deskBlend = 1;
     view._artFrameCache = { now: 123, hs: 1, left: mkHand(), right: mkHand() };
+    // 捂眼：键盘保持原样不写字，手臂有抬起过程，不一帧换掉
+    {
+      const deskSrc = fs.readFileSync(path.join(__dirname, '../renderer/pet-desk.js'), 'utf8');
+      assert.ok(!/隐私保护中|Privacy Mode/.test(deskSrc), '键盘上不写字');
+      let prevLift = L2D.coverLift(0);
+      assert.deepEqual([prevLift.hands, prevLift.cover, prevLift.under], [1, 0, 1]);
+      for (let k = 1; k <= 20; k++) {
+        const c = L2D.coverLift(k / 20);
+        assert.ok(Math.max(c.under, c.cover, c.hands) > 0.99, '任何时候都有一组完整的手臂');
+        assert.ok(c.scaleY >= prevLift.scaleY && Math.abs(c.cover - prevLift.cover) < 0.35 && Math.abs(c.hands - prevLift.hands) < 0.35);
+        prevLift = c;
+      }
+      assert.deepEqual([prevLift.hands, prevLift.cover, prevLift.under, prevLift.scaleY], [0, 1, 0, 1]);
+
+      // 图层识别：拳头贴图不算手臂；捂眼手臂画在 cover 通道，不进 front
+      const ids = ['body', 'deskL', 'deskR', 'fist', 'hover', 'coverL', 'coverR'];
+      const vals = { fingerL: 0, fingerR: 0, privacy: 0 };
+      const box = (lo, hi) => new Float32Array([0, lo, 1, hi]);
+      const d = { count: 7, opacities: new Float32Array(7), vertexPositions: [box(0, 9), box(2, 6), box(2, 6), box(0, 2), box(0, 2), box(-1, 8), box(1, 8)] };
+      const cv = new L2D.Live2dView(null);
+      cv.model = { drawables: d, update() { const p = vals.privacy >= 0.5, h = vals.fingerL > 0; d.opacities.set([1, p ? 0 : 1, p ? 0 : 1, p || h ? 0 : 1, !p && h ? 1 : 0, p ? 1 : 0, p ? 1 : 0]); } };
+      cv.ctrl = { slots: { privacy: [0] }, frontMask: new Uint8Array([0, 1, 1, 1, 1, 1, 1]), privacy: 0, deskPose: 1, _setRaw: (k, v) => { vals[k] = v; } };
+      cv._fingerStickerMask = new Uint8Array([0, 0, 0, 0, 1, 0, 0]);
+      cv._detectCoverArms();
+      assert.deepEqual(ids.filter((_, i) => cv._coverArms.kind[i] === 1), ['coverL', 'coverR']);
+      assert.deepEqual(ids.filter((_, i) => cv._coverArms.kind[i] === 2), ['deskL', 'deskR']);
+      assert.equal(cv._coverArms.elbow, 1, '手肘取较高的底边，不被连着的衣摆带低');
+      assert.equal(cv.ctrl.coverArms, true);
+      assert.equal(cv._coverState(), null, '没捂眼时不介入');
+      cv.ctrl.privacy = 0.5;
+      assert.ok(cv._coverState());
+      cv.ready || Object.defineProperty(cv, 'ready', { value: true });
+      cv.hasArticulatedHands = () => false;
+      assert.equal(cv.resolveKeyContacts(null, null).keys.size, 0, '手没放回键盘前不亮键');
+      cv.ctrl.deskPose = 0;
+      assert.equal(cv._coverState(), null, '站着时不叠出桌前的手臂');
+
+      const runCover = (coverArms) => {
+        const c = new L2D.Live2dController(makeCoverModel(), { config: { model: '', mode: 'full', eyeBlink: false }, expressions: {}, motions: {} });
+        c.coverArms = coverArms;
+        return c;
+      };
+      function makeCoverModel() {
+        const pids = ['ParamPrivacy', 'ParamAngleX', 'ParamDeskMode', 'ParamDeskBlend'];
+        return { parameters: { count: 4, ids: pids, values: new Float32Array(4), minimumValues: new Float32Array([0, -30, 0, 0]), maximumValues: new Float32Array([1, 30, 1, 1]), defaultValues: new Float32Array(4) }, parts: { count: 0, ids: [], opacities: new Float32Array(0) }, drawables: { count: 0, ids: [] }, update() {} };
+      }
+      const dk = new globalThis.PulsePetDesk.DeskState();
+      const c = runCover(true);
+      let tc = 5e6;
+      const go = (n) => { const out = []; for (let i = 0; i < n; i++) { tc += 16; dk.step(tc, false); c.step(tc, { state: 'idle', desk: dk }); out.push(c.privacy); } return out; };
+      go(80);
+      assert.ok(c.deskPose >= 0.5, '前提：已经坐到桌前');
+      dk.setPassword(true, tc);
+      const up = go(24);
+      assert.ok(up.every((v, i) => v - (i ? up[i - 1] : 0) <= 0.06), '抬手逐帧推进');
+      assert.equal(up.at(-1), 1);
+      dk.setPassword(false, tc);
+      const down = go(18);
+      assert.ok(down.every((v, i) => (i ? down[i - 1] : 1) - v <= 0.08));
+      assert.equal(down.at(-1), 0);
+    }
+
+    // 打字时手指不能像被拉长：五指待命时半伸展，单指按下只多伸一点；修饰键组合才放宽
+    {
+      const lay = new L2D.Live2dView(null);
+      lay.hasArticulatedHands = () => true;
+      lay._renderTransform = () => ({});
+      lay._sampleWristAnchor = () => ({ wx: 200, wy: 180, cuffW: 18, alpha: 1 });
+      lay.config = { deskScale: 1.38 };
+      const names = ['thumb', 'index', 'middle', 'ring', 'pinky'];
+      const lengths = (pressed, key = '', gameMode = false) => {
+        const fingers = Object.fromEntries(names.map(n => [n, { press: pressed.includes(n) ? 1 : 0, sympathy: 0, hasTip: true, tipX: 200, tipY: pressed.includes(n) ? 230 : 195, key: n === 'pinky' ? key : '' }]));
+        lay.ctrl = { config: {}, artHands: { right: { active: true, mode: 'kb', gameMode, mousePt: null, fingers } } };
+        const j = lay._computeArtHandLayout({ now: 1, reducedMotion: true }).right.joints;
+        return Object.fromEntries(names.map(n => [n, Math.hypot(j[n].tipX - j[n].kx, j[n].tipY - j[n].ky)]));
+      };
+      const rest = lengths([]);
+      for (const n of names) {
+        for (const game of [false, true]) {
+          const down = lengths([n], '', game);
+          assert.ok(down[n] / rest[n] <= 1.2, `${n} 单按只略伸（实得 ${(down[n] / rest[n]).toFixed(2)} 倍）`);
+          if (n === 'middle') assert.ok(down.ring < rest.ring && down.index < rest.index, '旁边的手指略抬');
+        }
+      }
+      assert.ok(Math.min(rest.index, rest.middle, rest.ring) > 7, '待命时手指展开，不蜷成拳头');
+      assert.ok(lengths(['pinky', 'middle'], '⇧').middle > lengths(['middle']).middle + 0.5, 'Shift 组合要跨排，放宽伸展');
+      assert.ok(lengths(['ring', 'middle'], '', true).middle > lengths(['middle'], '', true).middle + 0.5, '游戏多键同按放宽伸展');
+
+      // 握鼠标时手顺着前臂向外斜，鼠标转同样角度，按键照样点得准；离鼠标远了不斜
+      for (const [side, sign] of [['left', 1], ['right', -1]]) {
+        const mouseHand = (dx, press, grip = 1) => {
+          const pt = { x: 150, y: 195 };
+          lay._sampleWristAnchor = () => ({ wx: pt.x + dx, wy: 186, cuffW: 18, alpha: 1 });
+          const fingers = Object.fromEntries(names.map(n => [n, { press: n === press ? 1 : 0, sympathy: 0, hasTip: true, tipX: 150, tipY: 200, key: '' }]));
+          lay.ctrl = { config: {}, artHands: { [side]: { active: true, mode: 'mouse', gameMode: false, mousePt: pt, gripPt: pt, grip, fingers } } };
+          const opts = { now: 1, reducedMotion: true, mouse: { angle: sign * L2D.MOUSE_GRIP_RAD, rx: 17, ry: 20.5 } };
+          return { h: lay._computeArtHandLayout(opts)[side], c: lay.resolveKeyContacts(null, null, opts) };
+        };
+        assert.ok(Math.abs(mouseHand(0, '').h.gripAngle - sign * L2D.MOUSE_GRIP_RAD) < 1e-9, `${side} 手向外斜，和鼠标同角度`);
+        assert.deepEqual([mouseHand(0, 'index').c.mouseLeft, mouseHand(0, 'index').c.mouseRight], [1, 0], '食指点左键');
+        assert.deepEqual([mouseHand(0, 'middle').c.mouseLeft, mouseHand(0, 'middle').c.mouseRight], [0, 1], '中指点右键');
+        assert.equal(Math.abs(mouseHand(40, '').h.gripAngle), 0, '离鼠标远时不斜');
+        assert.equal(mouseHand(0, '', 0).h.gripAngle, 0, '刚切过来从 0 开始过渡');
+      }
+    }
+
     for (const mode of ['glove', 'fingerless', 'bare', 'paw']) {
       fills.length = 0;
       view.config = { handStyle: { mode, wristBand: { color: '#111827', accent: '#2563eb' }, palette: { skin: '#fce1ca', pad: '#f4a6b8' } } };

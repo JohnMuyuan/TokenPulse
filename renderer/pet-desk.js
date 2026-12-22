@@ -247,7 +247,6 @@
         mouseLeft: '#47d6a0', mouseRight: '#ff8254',
         wheelWell: '#232833', wheel: '#7d879b', mouseLabel: 'rgba(92, 100, 114, 0.52)',
         floatSide: '#141923', floatTop: '#222938', floatStroke: 'rgba(71, 214, 160, 0.75)', floatText: '#f4f7fb',
-        privacyFill: 'rgba(14, 19, 32, 0.95)', privacyStroke: 'rgba(244, 114, 182, 0.75)', privacyText: '#fdf2f8',
         aiBg: 'rgba(26, 32, 44, 0.94)', aiStroke: 'rgba(148, 163, 184, 0.45)', aiAccent: '#47d6a0', aiWarn: '#f0b85a', aiDot: '#cbd5e1',
         glow: '#47d6a0',
       };
@@ -263,7 +262,6 @@
       mouseLeft: '#26b984', mouseRight: '#ff7b47',
       wheelWell: '#353a46', wheel: '#8b92a1', mouseLabel: 'rgba(92, 100, 114, 0.48)',
       floatSide: '#c6ccd6', floatTop: '#ffffff', floatStroke: 'rgba(38, 185, 132, 0.65)', floatText: '#1a202c',
-      privacyFill: 'rgba(18, 24, 38, 0.94)', privacyStroke: 'rgba(244, 114, 182, 0.72)', privacyText: '#fff1f7',
       aiBg: 'rgba(255, 255, 255, 0.95)', aiStroke: 'rgba(71, 85, 105, 0.32)', aiAccent: '#1d9b6e', aiWarn: '#d98e2b', aiDot: '#64748b',
       glow: '#26b984',
     };
@@ -1154,89 +1152,24 @@
       }
     }
 
-    if (state.coverT > 0.01) {
-      const coverEase = smoothstep(0, 1, state.coverT);
-      const labelAlpha = smoothstep(0.30, 0.95, state.coverT);
-      ctx.save();
-      ctx.globalAlpha *= coverEase;
-      // 完整齐平覆盖键盘主体梯形，杜绝半截白键帽露边且绝不越界切到鼠标
-      ctx.fillStyle = dp.privacyFill;
-      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
-      ctx.fill();
-
-      // 顶部柔和磨砂反光条
-      ctx.save();
-      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW, KB.botHalfW, halfH, cornerR);
-      ctx.clip();
-      const sheen = ctx.createLinearGradient(KB.cx, cy - halfH, KB.cx, cy + 2);
-      sheen.addColorStop(0, 'rgba(255, 255, 255, 0.10)');
-      sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = sheen;
-      ctx.fillRect(KB.cx - KB.botHalfW, cy - halfH, KB.botHalfW * 2, halfH + 2);
-      ctx.restore();
-
-      ctx.strokeStyle = dp.privacyStroke;
-      ctx.lineWidth = 1.45;
-      trapezoidPath(ctx, KB.cx, cy, KB.topHalfW - 0.6, KB.botHalfW - 0.6, halfH - 0.6, Math.max(2, cornerR - 0.6));
-      ctx.stroke();
-
-      // 矢量小锁图标 + 居中粗体文案随暗幕缓入（2x 与 1x 均清晰锐利，无单帧闪跳）
-      if (labelAlpha > 0.01) {
-        ctx.save();
-        ctx.globalAlpha *= labelAlpha;
-        const label = en ? 'Privacy Mode' : '隐私保护中';
-        const fontSize = en ? 11.5 : 12.5;
-        ctx.font = `700 ${fontSize}px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif`;
-        const tw = ctx.measureText(label).width;
-        const iconW = 9.5;
-        const gap = 5.0;
-        const startX = KB.cx - (iconW + gap + tw) / 2;
-        const lockCx = startX + iconW / 2;
-        const lockCy = cy + 0.4;
-
-        ctx.strokeStyle = dp.privacyText;
-        ctx.lineWidth = 1.55;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.arc(lockCx, lockCy - 2.2, 2.5, Math.PI, 0);
-        ctx.stroke();
-
-        ctx.fillStyle = dp.privacyText;
-        roundRect(ctx, lockCx - 4.0, lockCy - 1.8, 8.0, 6.2, 1.5);
-        ctx.fill();
-
-        ctx.fillStyle = dp.privacyFill;
-        ctx.beginPath();
-        ctx.arc(lockCx, lockCy + 1.2, 1.0, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = dp.privacyText;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, startX + iconW + gap, cy + 0.8);
-        ctx.restore();
-      }
-      ctx.restore();
-    }
-
     ctx.restore();
   }
 
-  function mouseSurface(state, effects, now, reducedMotion) {
+  function mouseSurface(state, effects, now, reducedMotion, tilt = 0) {
     const hoverY = deskHover(effects, now, reducedMotion, 0.7);
     return {
       hoverY,
       travel: hoverY + (reducedMotion ? 0 : state.kbBounce * 1.4),
-      angle: reducedMotion ? 0.04 : 0.04 + (state.smx - 0.5) * 0.08,
+      angle: tilt + (reducedMotion ? 0.04 : 0.04 + (state.smx - 0.5) * 0.08),
       rx: effects.magicMouse ? 15.2 : MOUSE.rx,
       ry: effects.magicMouse ? 20.6 : MOUSE.ry,
     };
   }
 
-  function drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, mousePressOverride = null) {
+  function drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, mousePressOverride = null, tilt = 0) {
     const { dp, effects, images } = resolved;
     const hue = reducedMotion ? 190 : (now * 0.085) % 360;
-    const { travel, angle, rx, ry, hoverY } = mouseSurface(state, effects, now, reducedMotion);
+    const { travel, angle, rx, ry, hoverY } = mouseSurface(state, effects, now, reducedMotion, tilt);
     const glowRgb = parseColor(dp.glow) || [34, 211, 238];
 
     const mp = state.mousePos();
@@ -2087,6 +2020,8 @@
         ctx.fillRect(0, cut, LW, LH - cut);
         ctx.restore();
       }
+      // 捂眼时手臂抬在键盘后面
+      if (live2dView.renderCoverArms?.()) ctx.drawImage(live2dView.canvas, 0, 0, LW, LH);
     } else if (drawPuppetBack) {
       puppet.paintBack(ctx, petDesk, getCustomImage, onImageLoad);
     }
@@ -2101,12 +2036,14 @@
       ? Math.min(Number.isFinite(rawSlide) ? clamp(rawSlide, 0, 1) : 1, ctrlBlend)
       : deskSlide;
     const slide = resolveDeskSlide(effDeskSlide);
+    // 十指手握鼠标时顺着前臂斜放，鼠标跟着斜；没人握的时候也保持这个角度
+    const mouseTilt = fitted ? (state.mouseSide === 'left' ? 1 : -1) * (root.PulsePetLive2d?.MOUSE_GRIP_RAD || 0) : 0;
     // Live2D 真 10 指关节手套启用时，先用同帧精确指尖坐标判定物理触键，确保“手指真正按到键帽才点亮”，彻底杜绝隔空打字
-    const artContacts = (live2dSplit && live2dView?.ready && typeof live2dView.resolveKeyContacts === 'function' && live2dView.hasArticulatedHands())
+    const artContacts = (live2dSplit && live2dView?.ready && typeof live2dView.resolveKeyContacts === 'function')
       ? live2dView.resolveKeyContacts(petDesk, state, {
         now, reducedMotion,
         keyboardY: kbScale * keyboardTravel(state, resolved.effects, now, reducedMotion),
-        mouse: mouseSurface(state, resolved.effects, now, reducedMotion),
+        mouse: mouseSurface(state, resolved.effects, now, reducedMotion, mouseTilt),
         keySink: kbScale * (resolved.effects.slimKeys ? 1.6 : 2.4),
       })
       : null;
@@ -2120,7 +2057,7 @@
       }
       if (hasKbTransform) applyKbTransform();
       drawKeyboard(ctx, state, resolved, en, now, reducedMotion, onImageLoad, artContacts?.keys || null);
-      drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, artContacts);
+      drawMouse(ctx, state, resolved, now, reducedMotion, onImageLoad, artContacts, mouseTilt);
       ctx.restore();
     }
 

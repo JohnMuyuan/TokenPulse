@@ -60,11 +60,13 @@ export type DeskPetPrefs = {
   deskPetDeskStyle: string;
   /** 隐私捂眼模式：手动让桌宠捂住眼睛、不显示真实按键字母（兜底终端等系统未标记为密码框的场景）。默认关。 */
   deskPetPrivacy: boolean;
+  /** 前台是管理员权限的程序（原神等）时也响应键鼠：监听进程以管理员身份运行。默认关。 */
+  deskPetAdminInput: boolean;
   /** 每只自定义宠物当前穿戴的服装 ID 映射（pet-xxxxxxxx -> outfitId）；缺省或空表示默认外观。 */
   deskPetOutfits: Record<string, string>;
 };
 export const PET_FPS = [30, 60, 120] as const;
-export const DESK_PET_DEFAULTS: DeskPetPrefs = { deskPet: false, deskPetKind: "squirrel", deskPetScale: 2, deskPetOpacity: 100, deskPetOnTop: true, deskPetAccount: "", deskPetFidget: true, deskPetBadge: true, deskPetPos: null, deskPetMini: false, deskPetEdge: "right", deskPetSound: true, deskPetVolume: 70, deskPetMute: [], deskPetAsk: true, deskPetFps: 30, deskPetDesk: true, deskPetDeskStyle: "white", deskPetPrivacy: false, deskPetOutfits: {} };
+export const DESK_PET_DEFAULTS: DeskPetPrefs = { deskPet: false, deskPetKind: "squirrel", deskPetScale: 2, deskPetOpacity: 100, deskPetOnTop: true, deskPetAccount: "", deskPetFidget: true, deskPetBadge: true, deskPetPos: null, deskPetMini: false, deskPetEdge: "right", deskPetSound: true, deskPetVolume: 70, deskPetMute: [], deskPetAsk: true, deskPetFps: 30, deskPetDesk: true, deskPetDeskStyle: "white", deskPetPrivacy: false, deskPetAdminInput: false, deskPetOutfits: {} };
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 export const PACK_ID = /^pet-[a-f0-9]{8}$/;
@@ -104,6 +106,7 @@ export function normalizeDeskPet(patch: Record<string, unknown>): Partial<DeskPe
   if ("deskPetDesk" in patch) out.deskPetDesk = patch.deskPetDesk !== false;
   if ("deskPetDeskStyle" in patch) { const style = patch.deskPetDeskStyle; out.deskPetDeskStyle = typeof style === "string" && ((DESK_STYLES as readonly string[]).includes(style) || DESK_PACK_ID.test(style)) ? style : DESK_PET_DEFAULTS.deskPetDeskStyle; }
   if ("deskPetPrivacy" in patch) out.deskPetPrivacy = patch.deskPetPrivacy === true;
+  if ("deskPetAdminInput" in patch) out.deskPetAdminInput = patch.deskPetAdminInput === true;
   if ("deskPetOutfits" in patch) {
     const raw = patch.deskPetOutfits && typeof patch.deskPetOutfits === "object" && !Array.isArray(patch.deskPetOutfits)
       ? patch.deskPetOutfits as Record<string, unknown>
@@ -153,8 +156,10 @@ export type PetAccount = {
   pools?: PetQuotaPool[];
 };
 export type PetMood = "ok" | "tight" | "empty";
-export type PetQuotaPoolSummary = { id: string; label: string; quota: number; mood: PetMood };
-export type PetQuota = { quota: number | null; mood: PetMood; account: string; accountId: string; pools?: PetQuotaPoolSummary[] };
+/** 一个额度窗口还剩多少（百分比）和它自己的松紧。 */
+export type PetWindowLeft = { id: "five" | "week"; left: number; mood: PetMood };
+export type PetQuotaPoolSummary = { id: string; label: string; quota: number; mood: PetMood; windows: PetWindowLeft[] };
+export type PetQuota = { quota: number | null; mood: PetMood; account: string; accountId: string; windows?: PetWindowLeft[]; pools?: PetQuotaPoolSummary[] };
 export const accountKey = (account: Pick<PetAccount, "key" | "accountId" | "kind">) => account.key || account.accountId || account.kind;
 
 /**
@@ -174,6 +179,17 @@ export function pickPetAccount(accounts: PetAccount[], pick: string, using: PetU
   const ofKind = (kind: PetAccountKind) => list.find((item) => item.kind === kind && !!using.current[kind] && item.accountId === using.current[kind]) ?? list.find((item) => item.kind === kind);
   for (const kind of using.kinds) { const hit = ofKind(kind); if (hit) return hit; }
   return list[0] ? ofKind(list[0].kind) : undefined;
+}
+
+/** 5 小时、周额度各剩多少；账号没有的那个窗口不出现。 */
+function windowsLeft(five: PetQuotaWindow | null, week: PetQuotaWindow | null): PetWindowLeft[] {
+  const out: PetWindowLeft[] = [];
+  for (const [id, item] of [["five", five], ["week", week]] as const) {
+    if (!item) continue;
+    const left = Math.round(100 - clamp(item.used, 0, 100));
+    out.push({ id, left, mood: left <= 0 ? "empty" : item.pressure === "high" || left < 15 ? "tight" : "ok" });
+  }
+  return out;
 }
 
 function summarizeWindows(five: PetQuotaWindow | null, week: PetQuotaWindow | null): { quota: number; mood: PetMood } | null {
@@ -196,7 +212,7 @@ export function petQuota(snapshot: { accounts?: PetAccount[] } | null, pick: str
     const pools: PetQuotaPoolSummary[] = [];
     for (const pool of rawPools) {
       const summary = summarizeWindows(pool.five, pool.week);
-      if (summary) pools.push({ id: pool.id, label: pool.label, quota: summary.quota, mood: summary.mood });
+      if (summary) pools.push({ id: pool.id, label: pool.label, quota: summary.quota, mood: summary.mood, windows: windowsLeft(pool.five, pool.week) });
     }
     if (pools.length > 1) {
       const quota = Math.max(...pools.map((item) => item.quota));
@@ -210,7 +226,7 @@ export function petQuota(snapshot: { accounts?: PetAccount[] } | null, pick: str
   }
   const summary = summarizeWindows(account.five, account.week);
   if (!summary) return { quota: null, mood: "ok", account: "", accountId: "" };
-  return { quota: summary.quota, mood: summary.mood, account: title(account), accountId: accountKey(account) };
+  return { quota: summary.quota, mood: summary.mood, account: title(account), accountId: accountKey(account), windows: windowsLeft(account.five, account.week) };
 }
 
 /** 电脑这么久没人动、也没有任务在跑：宠物去睡觉。 */
@@ -382,6 +398,9 @@ export function bubbleBounds(pet: Rect, sprite: { width: number; height: number 
   const x = Math.round(clamp(left + sprite.width * 0.1 - sideWidth, work.x + M, work.x + work.width - sideWidth - M));
   return { x, y, width: sideWidth, height: sideHeight, side: "right", at };
 }
+
+/** 问题卡片窗口最高多少：屏幕可用高度的七成，最多 640。再长就在卡片里滚动。 */
+export const askMaxHeight = (work: Rect) => Math.max(200, Math.min(640, Math.round(work.height * 0.7)));
 
 /**
  * 问题卡片（Agent 在问你）放在哪：屏幕可用区域的右下角。会挡住宠物（avoid，宠物画出来的那块）就挪到宠物头顶，

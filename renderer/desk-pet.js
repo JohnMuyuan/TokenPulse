@@ -42,7 +42,7 @@
   let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '', loadedOutfitId = '';
   /** xf：极简模式下舞台的变换（轴 o、变换的逆矩阵），判断鼠标位置时用；平时是 null。 */
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null, customProfile = null, miniPetRect = null, bottomWorkBadgeLeft = false, sideWorkLayoutActive = false;
-  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', themeMetrics = null, lastCursorIn = null;
+  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', badgeTooWide = '', themeMetrics = null, lastCursorIn = null;
   const desk = Desk ? new Desk.DeskState() : null;
   const puppet = Puppet ? new Puppet.PuppetState() : null;
   const live2dView = Live2d && live2dCanvas ? new Live2d.Live2dView(live2dCanvas) : null;
@@ -51,6 +51,9 @@
   let spin = new Pet.Spin(), pressX = 0, pressY = 0, chestYieldUntil = 0, zipperYieldUntil = 0;
   /** 双膝跪地最高优先级锁定（仅点跪姿低位头顶原谅可解除）与单膝双击 2 秒追击窗口。 */
   let kneelLocked = false, kneeDropSide = '', kneeDropUntil = 0;
+  /** 贴边时舞台换位置有 .28 秒的滑动（desk-pet.css）：滑动期间按设置的帧率推进，待机的低帧率只有四五步，看着就是跳。 */
+  const GLIDE_MS = 340;
+  let stagePlace = '', glideUntil = 0;
   /** 主题包：进入干活时抽一次，一个档位有好几个动画时挑哪个（同一段干活里不换）；极简模式探出来的时间（mini-peek 放够了换 mini-peek-hold）。 */
   let workSeed = 0, peekAt = 0, workFidgetNextAt = 0, workFidgetIdx = 0;
 
@@ -374,7 +377,10 @@
     const l2dFidgetList = [...l2dClipFidgets, ...l2dBaseFidgets];
     const clipDurs = {};
     if (!theme && live2dView?.ready && typeof live2dView.actionClipDurations === 'function') {
+      const edge = view ? edgeOf() : '';
       for (const [k, ms] of Object.entries(live2dView.actionClipDurations())) {
+        // 贴边时有些动作不放片段、走模型原生动作：按原生时长算，用片段时长会在半路切断
+        if (edge && Pet.durOf('squirrel', k) && !live2dView.playsActionClip(k, edge, view.mode === 'work')) continue;
         if (Number.isFinite(ms) && ms > 0) clipDurs[k] = Math.max(6, Math.ceil(ms / 100) + 1);
       }
       if (live2dView.hasActionClip?.('kneelApologize')) clipDurs.kneelApologize = Infinity;
@@ -601,6 +607,7 @@
     hint.style.bottom = Math.round(Pet.H * scale) + (compact ? 3 : 2) + 'px';
     if (!mini) {
       xf = null;
+      stagePlace = '';
       miniPetRect = null;
       bottomWorkBadgeLeft = false;
       sideWorkLayoutActive = false;
@@ -710,6 +717,8 @@
     }
     xf = { o, inverse: (transform ? new DOMMatrix(transform) : new DOMMatrix()).inverse() };
     miniPetRect = petRect;
+    const place = `${Math.round(left)}|${top == null ? '' : Math.round(top)}|${transform}`;
+    if (place !== stagePlace) { stagePlace = place; glideUntil = Date.now() + GLIDE_MS; }
     stage.style.transformOrigin = `${o.x}px ${o.y}px`;
     stage.style.left = Math.round(left) + 'px';
     stage.style.top = top == null ? '' : Math.round(top) + 'px';
@@ -720,6 +729,7 @@
     if (badge && badge.parentElement !== document.body) document.body.appendChild(badge);
     positionMiniBadge();
     ensureFrameCap();
+    retuneFrameCap();
   }
   /** 极简模式下探出来；ms 毫秒后自己缩回去（气泡开着，或非底边时鼠标还在上面就不缩）。不给 ms 等鼠标移开或气泡关闭。 */
   function peek(on, ms = 0) {
@@ -1362,9 +1372,52 @@
     return pool.label || pool.id;
   }
 
+  const windowLabel = id => id === 'five' ? L('5 小时', '5h') : L('周', 'Week');
+  const span = (className, text) => { const node = document.createElement('span'); node.className = className; if (text != null) node.textContent = text; return node; };
+
+  /** Live2D 宠物放得够大：标签上 5 小时和周额度分开写。 */
+  function wantsWindowBadge() {
+    return !!pack?.live2d && !!live2dView?.ready && Pet.W * scale >= 180;
+  }
+
+  /** 5 小时、周各写一格；多个额度池（Antigravity）每池一组。返回 false = 没有数据或放不下，用原来的简写。 */
+  function renderWindowBadge(pools, sub) {
+    const groups = pools ? pools.map(p => ({ id: p.id, name: shortPoolBadgeLabel(p), windows: p.windows || [] })) : [{ id: '', name: '', windows: view.windows || [] }];
+    if (!groups.some(group => group.windows.length)) return false;
+    const sig = `windows|${scale}|${view.mini ? 1 : 0}|${JSON.stringify(groups)}|${view.tasks || 0}+${sub}`;
+    if (sig === lastBadgeSig) return true;
+    if (sig === badgeTooWide) return false;
+    const list = span('dp-pool-list');
+    for (const group of groups) {
+      const box = span('dp-win-group');
+      if (group.id) box.dataset.pool = group.id;
+      if (group.name) box.append(span('dp-pool-name', group.name));
+      for (const item of group.windows) {
+        const row = span('dp-win ' + (item.mood === 'empty' || item.mood === 'tight' ? item.mood : 'ok'));
+        row.dataset.window = item.id;
+        row.append(span('dp-win-name', windowLabel(item.id)));
+        if (!pools) {
+          const bar = document.createElement('progress');
+          bar.className = 'dp-bar'; bar.max = 100; bar.value = item.left;
+          bar.setAttribute('aria-label', `${windowLabel(item.id)} ${item.left}%`);
+          row.append(bar);
+        }
+        row.append(span('dp-pool-pct', `${item.left}%`));
+        box.append(row);
+      }
+      list.append(box);
+    }
+    badge.className = 'dp-badge multi windows' + (pools ? ' pools' : '') + (view.tasks ? ' has-tasks' : '');
+    badge.replaceChildren(list, ...(view.tasks ? [span('dp-pool-tasks', `${view.tasks}${sub ? `+${sub}` : ''}`)] : []));
+    if (badge.scrollWidth > badge.clientWidth + 1) { badgeTooWide = sig; lastBadgeSig = ''; return false; }
+    lastBadgeSig = sig;
+    return true;
+  }
+
   function renderBadge() {
     const sub = view.subagents || 0;
     const pools = Array.isArray(view.pools) && view.pools.length > 1 ? view.pools : null;
+    if (wantsWindowBadge() && renderWindowBadge(pools, sub)) return;
     if (pools) {
       const sig = 'multi|' + pools.map(p => `${p.id}:${p.label}:${p.quota}:${p.mood}`).join(',') + '|' + (view.tasks || 0) + '+' + sub;
       if (sig === lastBadgeSig) return;
@@ -1418,8 +1471,10 @@
     const pools = Array.isArray(view.pools) && view.pools.length > 1 ? view.pools : null;
     const left = pools
       ? pools.map(p => `${p.label} ${p.quota}%`).join(' · ')
+      : view.windows?.length > 1 ? view.windows.map(w => `${windowLabel(w.id)} ${w.left}%`).join(' · ')
       : view.quota == null ? L('还没有额度数据', 'No quota data yet') : L(`剩余 ${view.quota}%`, `${view.quota}% left`);
-    const quota = (view.account ? view.account + ' ' : '') + left;
+    // 两个窗口都有时先写额度：账号名长，放前面会把数字挤掉
+    const quota = !pools && view.windows?.length > 1 ? left + (view.account ? ' · ' + view.account : '') : (view.account ? view.account + ' ' : '') + left;
     if (view.mode === 'work') {
       const sub = view.subagents || 0;
       const asking = view.asking || 0, waiting = Math.max(0, (view.waiting || 0) - asking);
@@ -1454,6 +1509,7 @@
       ctl = new Pet.Controller(BUILT_IN.includes(view.pet) ? view.pet : 'squirrel'); ctl.idleSec = idleSec; shownKey = '';
       tune();
     }
+    if (wasEdge !== edgeOf() || (view.mini && wasWork !== (view.mode === 'work'))) tune();
     if (changedScale) size();
     else syncCanvasBuffers();
     if (view.mode === 'work' && !wasWork) workSeed = Math.floor(Math.random() * 1000);
@@ -2152,7 +2208,7 @@
   }
   /** 现在该按每秒几帧推进：交互/键鼠打字时按设置满帧；空闲/打盹/贴边被动工作自动降帧省 CPU/GPU。 */
   function wantFps(now = Date.now()) {
-    if (!view || !ctl || dragging || press || ctl.action || hovering || peeking || now - cursorAt < CURSOR_ACTIVE_MS) return petFps;
+    if (!view || !ctl || dragging || press || ctl.action || hovering || peeking || now < glideUntil || live2dView?.isBlending?.() || now - cursorAt < CURSOR_ACTIVE_MS) return petFps;
     if (desk && view.desk === true && !view.mini && (desk.isUserActive(now) || desk.covering)) return petFps;
     const state = ctl.stateOf(ctx(now));
     if (state === 'sleep' || state === 'doze') return Math.min(petFps, SLEEP_FPS);
