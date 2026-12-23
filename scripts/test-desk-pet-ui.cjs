@@ -4,7 +4,7 @@
  * 宠物和对话气泡窗口放到屏幕外面（TOKENPULSE_DESK_PET_OFFSCREEN），测试时不在用户眼前闪。
  */
 const assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-const { app, BrowserWindow, dialog, screen } = require('electron');
+const { app, BrowserWindow, dialog, powerMonitor, screen } = require('electron');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenpulse-desk-pet-ui-'));
 assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
 const home = path.join(root, 'home');
@@ -92,6 +92,27 @@ app.whenReady().then(async () => {
         await until(async () => !(await hovering()), '光标出了窗口：补上漏掉的离开');
       } finally { screen.getCursorScreenPoint = realPoint; }
       console.log('PASS desk pet UI: without the forwarding mouse hook, the main-process cursor poll still tells pet pixels from transparent ones');
+    }
+
+    // 锁屏后没收到解锁事件（远程控制之后锁屏再解开）：光标没动时照样暂停，光标一动就恢复，宠物重新抓得住
+    {
+      const realPoint = screen.getCursorScreenPoint, b = pet.getBounds();
+      let at = { x: 0, y: 0 };
+      screen.getCursorScreenPoint = () => ({ ...at });
+      try {
+        const hovering = () => js("document.body.classList.contains('hover')");
+        powerMonitor.emit('lock-screen');
+        await delay(2200);
+        const spot = await petPixel(), on = { x: Math.round(b.x + spot.x), y: Math.round(b.y + spot.y) };
+        at = on;
+        await delay(700);
+        assert.equal(await hovering(), false, '锁屏中、光标没在动：保持暂停');
+        at = { x: on.x + 1, y: on.y };
+        await until(hovering, '没有解锁事件，光标一动就恢复、能抓住宠物', 3000);
+        at = { x: b.x - 400, y: b.y - 400 };
+        await until(async () => !(await hovering()), '恢复后照常判断离开');
+      } finally { screen.getCursorScreenPoint = realPoint; powerMonitor.emit('unlock-screen'); }
+      console.log('PASS desk pet UI: after a lock whose unlock event never arrives, cursor movement brings the pet back so it can be grabbed again');
     }
 
     // 拖动：光标停住、鼠标没松开时，宠物也要停住。屏幕缩放 150% 时反复 setBounds(getBounds()) 窗口会一像素一像素长大，
@@ -1510,6 +1531,23 @@ app.whenReady().then(async () => {
           const swBadge = await badgeMetrics();
           assert.ok(!swBadge.hidden && swBadge.inBody && swBadge.a === 1 && swBadge.b === 0, `贴${edge}边工作态胶囊 0° 水平可见：${JSON.stringify(swBadge)}`);
           assert.ok(swBadge.left >= 3 && swBadge.right <= swBadge.w - 3 && swBadge.top >= 1 && swBadge.bottom <= swBadge.h - 1 && swBadge.bottom <= swRect.top + 2, `贴${edge}边工作态胶囊稳居舞台上方零遮挡零裁边：badge=${JSON.stringify(swBadge)} stage=${JSON.stringify(swRect)}`);
+
+          // 双额度池 + 两个窗口：标签横成一行留在舞台上方，不能竖排压到头；悬停时让给提示条
+          const win = (five, week) => [{ id: 'five', left: five, mood: 'ok' }, { id: 'week', left: week, mood: 'ok' }];
+          const poolView = { ...sideBase, mode: 'work', phase: 'tool', tasks: 1, subagents: 0, mini: petModel.miniPose(edge), pools: [{ id: 'pool:gemini', label: 'Gemini', quota: 85, mood: 'ok', windows: win(100, 85) }, { id: 'pool:3p', label: 'Claude / GPT', quota: 96, mood: 'ok', windows: win(100, 96) }] };
+          for (const scale of [4, 2]) {
+            await mjs(`window.tokenpulse.writePrefs({ deskPetScale: ${scale} })`);
+            const want = petModel.petWindowSize(scale);
+            await until(() => { const b = pet.getBounds(); return b.width === want.width && b.height === want.height; }, `贴${edge}边切换到 ${scale}×`);
+            pet.webContents.send('desk-pet-state', { ...poolView, scale });
+            await until(() => js("document.getElementById('dp-stage').dataset.sideWork === '1' && document.querySelectorAll('#dp-badge [data-pool]').length === 2"), `贴${edge}边 ${scale}× 双额度标签`);
+            await delay(360);
+            const poolRect = await stageBounds(), poolBadge = await badgeMetrics();
+            assert.ok(poolBadge.bottom <= poolRect.top && poolBadge.top >= 1 && poolBadge.left >= 3 && poolBadge.right <= poolBadge.w - 3, `贴${edge}边 ${scale}× 双额度标签在头顶上方、不裁边：badge=${JSON.stringify(poolBadge)} stage=${JSON.stringify(poolRect)}`);
+            await js("document.body.classList.add('hover')");
+            await until(() => js("getComputedStyle(document.getElementById('dp-badge')).opacity === '0'"), `贴${edge}边悬停时标签让给提示条`, 2000);
+            await js("document.body.classList.remove('hover')");
+          }
 
           // 多任务 work2 与思考 think
           pet.webContents.send('desk-pet-state', { ...sideBase, mode: 'work', phase: 'tool', tasks: 2, subagents: 1, mini: petModel.miniPose(edge) });

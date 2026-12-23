@@ -9,7 +9,7 @@ import { accountSpeed, speedSeries } from "../core/pass-speed";
 import { copyShareCard, renderShareCard, saveShareCard, shareMilestones, shareMonth, shareWeek } from "./share";
 import { maybeWeeklySummary } from "../core/weekly-summary";
 import { destroyTrayPanel, hideTrayPanel, pushTrayPanel, resizeTrayPanel, setupTrayPanel, toggleTrayPanel, trayPanelData, type TrayPanelAgent } from "./tray-panel";
-import { deskPetAdminInput, deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, notifyDeskPetPack, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
+import { deskPetAdminInput, deskPetAskAction, deskPetAskData, deskPetBubbleAction, deskPetBubbleData, deskPetClick, deskPetDrag, deskPetHead, deskPetHit, deskPetMenu, deskPetReady, deskPetSnapshotChanged, deskPetView, deskPetWindows, destroyDeskPet, notifyDeskPetLive2dCore, notifyDeskPetPack, resetDeskPetPosition, resizeDeskPetAsk, resizeDeskPetBubble, setupDeskPet, syncDeskPet } from "./desk-pet";
 import { importPetSound, listPetSounds, petSoundData, removePetSound } from "../core/pet-sound-file";
 import { accountKey, DESK_PET_OUTFITS_ENABLED, normalizeDeskPet, parseGrip } from "../core/desk-pet-model";
 import { importLive2dCore, importPetOutfit, importPetPack, listPetOutfits, listPetPacks, live2dCoreStatus, petLive2dClip, petLive2dCoreScript, petLive2dData, petPackImages, removeLive2dCore, removePetOutfit, removePetPack } from "../core/pet-pack";
@@ -1603,6 +1603,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("desk-pet:ready", () => deskPetReady());
     ipcMain.on("desk-pet:hit", (_event, on: unknown) => deskPetHit(on === true));
     ipcMain.on("desk-pet:drag", (_event, phase: unknown, grip: unknown) => { if (phase === "start" || phase === "end") deskPetDrag(phase, parseGrip(grip)); });
+    ipcMain.on("desk-pet:head", (_event, x: unknown, y: unknown) => deskPetHead(x, y));
     ipcMain.on("desk-pet:click", () => deskPetClick());
     ipcMain.on("desk-pet:menu", () => deskPetMenu());
     ipcMain.handle("desk-pet:bubble-data", () => deskPetBubbleData());

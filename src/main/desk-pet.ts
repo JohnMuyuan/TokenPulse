@@ -17,6 +17,7 @@
  *   不抢焦点（你多半正在终端里打字），挡住宠物时挪到宠物头顶。回答还是在终端里：TokenPulse 只读会话文件，不往 CLI 里写东西。
  */
 import { BrowserWindow, Menu, powerMonitor, screen } from "electron";
+import { log } from "../core/app-log";
 import fs from "node:fs";
 import path from "node:path";
 import type { Snapshot } from "../core/report";
@@ -103,6 +104,11 @@ let watchers: fs.FSWatcher[] = [], soonTimer: NodeJS.Timeout | null = null, scan
 /** 仅针对当前活跃 Antigravity 会话动态挂接的非递归 swarm/subagents 监听器，替代对整个 brain/（数万文件）的递归监听。 */
 const activeBrainWatchers = new Map<string, fs.FSWatcher>();
 let screenPaused = false;
+/** 锁屏后隔这么久才开始看光标（等系统切到锁屏桌面），之后多久看一次。 */
+const PAUSE_GRACE_MS = 1500, PAUSE_PROBE_MS = 250;
+let pausedAt = 0, probedAt = 0, pausedCursor: { x: number; y: number } | null = null;
+/** 宠物头顶在宠物窗口里的位置（宠物窗口摆好后报上来）；倒挂时没有。 */
+let petHead: { x: number; y: number } | null = null;
 let lastView = "", lastCursor = "", lastQuota: { id: string; quota: number; mood: PetMood } | null = null, lastKind = "", lastDeskStyle = "", lastMode: "idle" | "work" | "sleep" | "" = "";
 /** 最近一次有任务的是哪家（任务做完十分钟后不在 activity 里了，靠它记住「最近用的」）。 */
 let lastUsedKind: PetAccountKind | null = null;
@@ -231,21 +237,38 @@ export function setupDeskPet(next: Options) {
     screen.on("display-removed", replace);
     screen.on("display-metrics-changed", replace);
     // 锁屏/休眠时暂停桌宠动画与高频光标轮询，醒来/解锁后立刻恢复并置顶
-    const pauseScreen = () => {
-      screenPaused = true;
-      if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", true);
-    };
-    const resumeScreen = () => {
-      screenPaused = false;
-      if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", false);
-      keepOnTop();
-    };
-    powerMonitor.on("lock-screen", pauseScreen);
-    powerMonitor.on("suspend", pauseScreen);
-    powerMonitor.on("resume", resumeScreen);
-    powerMonitor.on("unlock-screen", resumeScreen);
+    powerMonitor.on("lock-screen", () => pauseScreen("锁屏"));
+    powerMonitor.on("suspend", () => pauseScreen("休眠"));
+    powerMonitor.on("resume", () => resumeScreen("休眠恢复"));
+    powerMonitor.on("unlock-screen", () => resumeScreen("解锁"));
   }
   syncDeskPet();
+}
+
+function pauseScreen(why: string) {
+  log.info("pet", `桌宠暂停：${why}`);
+  screenPaused = true; pausedAt = Date.now(); pausedCursor = null;
+  if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", true);
+}
+function resumeScreen(why: string) {
+  if (screenPaused) log.info("pet", `桌宠恢复：${why}`);
+  screenPaused = false; pausedCursor = null;
+  if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", false);
+  keepOnTop();
+}
+/**
+ * 解锁事件不一定收得到（远程控制之后锁屏再解开会这样），只等它的话宠物一直点击穿透、拖不动。
+ * 锁着的时候程序读不到光标移动，所以暂停期间看到光标在动，就是已经回到桌面了。
+ * 不用 powerMonitor.getSystemIdleState：它和解锁事件是同一个来源，漏了事件会一直报 locked。
+ */
+function probePaused(now: number) {
+  if (now - pausedAt < PAUSE_GRACE_MS || now - probedAt < PAUSE_PROBE_MS) return;
+  probedAt = now;
+  const point = screen.getCursorScreenPoint();
+  // 读不到光标时给的是 (0, 0)
+  if (!point.x && !point.y) { pausedCursor = null; return; }
+  if (pausedCursor && (pausedCursor.x !== point.x || pausedCursor.y !== point.y)) { resumeScreen("没等到解锁事件，但光标在动"); return; }
+  pausedCursor = { x: point.x, y: point.y };
 }
 
 function workAreaFor(anchor: { x: number; y: number } | null) {
@@ -276,6 +299,7 @@ function createPet() {
     webPreferences: { preload: options.preload, contextIsolation: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false },
   });
   pet = next;
+  petHead = null;
   interactive = false;
   menuOpen = false;
   next.setIgnoreMouseEvents(true);
@@ -417,8 +441,9 @@ function startTimers() {
   // 光标在窗口外停住 >400ms 降频至 ~48ms，停住 >2s 进一步降频至 ~128ms，静止且未到空闲秒检时跳过窗口几何与屏幕查询。
   let tick = 0, movedAt = 0, idleAt = 0, lastInside = false;
   cursorTimer = setInterval(() => {
-    if (screenPaused || !pet || pet.isDestroyed() || !pet.isVisible() || drag) return;
     const now = Date.now();
+    if (screenPaused) { probePaused(now); return; }
+    if (!pet || pet.isDestroyed() || !pet.isVisible() || drag) return;
     if (!lastInside) {
       const stillMs = now - movedAt;
       if (stillMs > 2000 && ++tick % 8) return;
@@ -676,6 +701,12 @@ export function deskPetHit(on: boolean) {
   pet.setIgnoreMouseEvents(!on);
 }
 
+/** 宠物窗口摆好后报头顶在窗口里的位置，气泡的尾巴照它停在头顶上方。 */
+export function deskPetHead(x: unknown, y: unknown) {
+  petHead = typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  if (bubbleVisible() && !drag && !flyTimer) placeBubble();
+}
+
 const GRIP_MS = 180;
 
 export function deskPetDrag(phase: "start" | "end", grip: PetGrip | null = null) {
@@ -891,7 +922,7 @@ function placeBubble() {
   // 极简模式：宠物只露出一截，气泡对着露出来的那截（气泡按「宠物画在 bounds 的底边中间」摆）
   const box = prefs?.deskPetMini ? miniSpriteBox(prefs.deskPetEdge, real, work, sprite) : null;
   const bounds = box ? { x: box.x + Math.round((box.width - real.width) / 2), y: box.y + box.height - real.height, width: real.width, height: real.height } : real;
-  const place = bubbleBounds(bounds, sprite, bubbleBox, work);
+  const place = bubbleBounds(bounds, sprite, bubbleBox, work, petHead && { x: real.x + petHead.x, y: real.y + petHead.y });
   const moved = !bubblePlace || bubblePlace.side !== place.side || bubblePlace.at !== place.at;
   bubblePlace = place;
   bubble.setBounds(OFFSCREEN() ? { x: -20000, y: -21000, width: place.width, height: place.height } : { x: place.x, y: place.y, width: place.width, height: place.height });

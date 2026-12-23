@@ -720,6 +720,10 @@ check('desk pet: questions the agent is waiting on — Claude AskUserQuestion / 
     const sprite = { width: 144, height: 112 }, box = { width: 236, height: 130 };
     // 气泡外沿每边 6 像素（描边和投影），尾巴那一边再加 12
     assert.deepEqual(model.bubbleBounds(home, sprite, box, work), { x: 1664, y: 787, width: 248, height: 154, side: 'down', at: 124 }, '默认在宠物头顶，尾巴朝下指着宠物中间');
+    // 知道头顶在哪：尾巴尖（窗口底边往上 6 像素）停在头顶上方 3 像素；头比平时的位置低就还放原处
+    const head = model.bubbleBounds(home, sprite, box, work, { x: 1790, y: home.y + 34 });
+    assert.deepEqual([head.side, head.y + head.height - model.BUBBLE_EDGE, head.x + head.at], ['down', home.y + 34 - 3, 1790], '尾巴停在头顶上方、对着头');
+    assert.equal(model.bubbleBounds(home, sprite, box, work, { x: 1788, y: home.y + 90 }).y, 787, '头低的宠物不往下挪');
     const edge = model.bubbleBounds({ x: 1680, y: 600, width: 240, height: 142 }, sprite, box, work);
     assert.deepEqual([edge.x, edge.side, edge.at], [1668, 'down', 132], '贴着屏幕右边：气泡收进屏幕，尾巴还是对着宠物');
     const top = model.bubbleBounds({ x: 900, y: 0, width: 240, height: 142 }, sprite, box, work);

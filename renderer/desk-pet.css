@@ -73,7 +73,9 @@ body.dragging .dp-hint, body.talking .dp-hint { opacity: 0; }
 }
 :root[data-theme="dark"] .dp-badge { box-shadow: 0 2px 8px -2px #000a; }
 body:not(.mini).hover:not(.dragging):not(.talking) .dp-badge,
-body:not(.mini).talking .dp-badge { opacity: 0; }
+body:not(.mini).talking .dp-badge,
+body.mini[data-badge="row"].hover:not(.dragging) .dp-badge,
+body.mini[data-badge="row"].talking .dp-badge { opacity: 0; }
 .dp-badge.tight { color: var(--dp-warn); }
 .dp-badge.empty { color: var(--dp-danger); }
 .dp-badge.multi {
@@ -130,25 +132,26 @@ body[data-compact="1"]:not(.mini) .dp-badge.multi { padding: 1px 6px; gap: 4px; 
 body[data-compact="1"]:not(.mini) .dp-pool-row { font-size: 9px; }
 body[data-compact="1"]:not(.mini) .dp-pool-tasks { font-size: 9px; }
 
-/* 极简贴边模式：状态胶囊独立挂在 body 下保持 0° 水平，由 desk-pet.js 贴在宠物一侧并严格夹在窗口边界内，不倾斜、不裁角、不压五官 */
+/* 极简贴边模式：状态胶囊独立挂在 body 下保持 0° 水平，由 desk-pet.js 摆位、收在窗口里。
+   默认竖排放在宠物旁边；旁边放不下或展开工作时 body[data-badge="row"]：横成一行放到头外侧，和提示条同一处，悬停时让给提示条 */
 body.mini .dp-badge {
   left: 4px; right: auto; top: 4px; bottom: auto;
-  max-width: calc(100vw - 8px); transform: none;
+  width: max-content; max-width: calc(100vw - 8px); transform: none;
   transition: opacity .15s, left .28s cubic-bezier(.3, 1.4, .6, 1), top .28s cubic-bezier(.3, 1.4, .6, 1);
 }
 body.mini.dragging .dp-badge { transition: none; }
-body.mini .dp-badge.multi { padding: 2px 6px; border-radius: 8px; gap: 4px; line-height: 12px; }
-body.mini .dp-pool-list { display: grid; gap: 1px; }
-body.mini .dp-pool-row { display: grid; grid-template-columns: 32px 24px; gap: 2px; font-size: 9px; }
-body.mini .dp-pool-row + .dp-pool-row { padding-left: 0; border-left: 0; }
-body.mini .dp-badge.multi .dp-bar { display: none; }
-body.mini .dp-pool-tasks { padding-left: 4px; font-size: 9px; }
+body.mini:not([data-badge="row"]) .dp-badge.multi { padding: 2px 6px; border-radius: 8px; gap: 4px; line-height: 12px; }
+body.mini:not([data-badge="row"]) .dp-pool-list { display: grid; gap: 1px; }
+body.mini:not([data-badge="row"]) .dp-pool-row { display: grid; grid-template-columns: 32px 24px; gap: 2px; font-size: 9px; }
+body.mini:not([data-badge="row"]) .dp-pool-row + .dp-pool-row { padding-left: 0; border-left: 0; }
+body.mini:not([data-badge="row"]) .dp-badge.multi .dp-bar { display: none; }
+body.mini:not([data-badge="row"]) .dp-pool-tasks { padding-left: 4px; font-size: 9px; }
 /* 贴边时标签在宠物旁边，地方窄：一行一个窗口 */
-body.mini .dp-badge.windows { padding: 3px 7px; gap: 6px; }
-body.mini .dp-badge.windows .dp-win-group { display: grid; justify-items: stretch; gap: 1px; }
-body.mini .dp-badge.windows .dp-pool-list { gap: 3px; }
-body.mini .dp-badge.windows .dp-win-group + .dp-win-group { padding-left: 0; padding-top: 3px; border-left: 0; border-top: 1px solid var(--dp-line); }
-body.mini .dp-badge.windows .dp-win { justify-content: space-between; gap: 6px; font-size: 10px; line-height: 13px; }
+body.mini:not([data-badge="row"]) .dp-badge.windows { padding: 3px 7px; gap: 6px; }
+body.mini:not([data-badge="row"]) .dp-badge.windows .dp-win-group { display: grid; justify-items: stretch; gap: 1px; }
+body.mini:not([data-badge="row"]) .dp-badge.windows .dp-pool-list { gap: 3px; }
+body.mini:not([data-badge="row"]) .dp-badge.windows .dp-win-group + .dp-win-group { padding-left: 0; padding-top: 3px; border-left: 0; border-top: 1px solid var(--dp-line); }
+body.mini:not([data-badge="row"]) .dp-badge.windows .dp-win { justify-content: space-between; gap: 6px; font-size: 10px; line-height: 13px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dp-hint, .dp-badge, body.mini .dp-badge, body.mini .dp-stage, body.mini[data-edge="top"] .dp-stage { transition: none; animation: none; }

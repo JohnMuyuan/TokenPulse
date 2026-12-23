@@ -42,7 +42,7 @@
   let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '', loadedOutfitId = '';
   /** xf：极简模式下舞台的变换（轴 o、变换的逆矩阵），判断鼠标位置时用；平时是 null。 */
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null, customProfile = null, miniPetRect = null, bottomWorkBadgeLeft = false, sideWorkLayoutActive = false;
-  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', badgeTooWide = '', themeMetrics = null, lastCursorIn = null;
+  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', badgeTooWide = '', badgeRow = false, lastHead = '', themeMetrics = null, lastCursorIn = null;
   const desk = Desk ? new Desk.DeskState() : null;
   const puppet = Puppet ? new Puppet.PuppetState() : null;
   const live2dView = Live2d && live2dCanvas ? new Live2d.Live2dView(live2dCanvas) : null;
@@ -547,32 +547,36 @@
     return width / 2 * cos + height * sin;
   }
 
-  /** 极简贴边模式下把状态胶囊独立摆在宠物一侧（0° 水平、不压五官、严格夹在窗口安全边界 [4..W-4]×[2..H-2] 内）。 */
+  /** 贴边标签的两种样子：竖排放在宠物旁边，或横成一行放在头外侧的空地。 */
+  function setBadgeRow(on) {
+    badgeRow = on;
+    document.body.dataset.badge = on ? 'row' : '';
+    renderBadge();
+  }
+  /**
+   * 贴边时把标签摆在宠物旁边（水平、不出窗口）。旁边放不下，或贴左右边展开工作时，横成一行放到头顶（贴上边倒挂着，头在下面，就放头的下面）。
+   * 每次都先按竖排量，内容变短了会自己回到旁边。
+   */
   function positionMiniBadge() {
     if (!badge || !view?.mini || badge.hidden) return;
     const edge = edgeOf();
     const W = window.innerWidth, H = window.innerHeight;
     const padX = 4, padY = 2, gap = scale <= 1.25 ? 6 : 8;
-    const bw = badge.offsetWidth || 68, bh = badge.offsetHeight || 20;
     const pr = miniPetRect || { x0: W / 2 - 20, y0: 0, x1: W / 2 + 20, y1: H };
+    const onLeft = edge === 'right' || (edge === 'bottom' && bottomWorkBadgeLeft);
+    const room = (onLeft ? pr.x0 : W - pr.x1) - gap - padX;
+    setBadgeRow(sideWorkLayoutActive);
+    if (!badgeRow && badge.offsetWidth > room) setBadgeRow(true);
+    const bw = badge.offsetWidth || 68, bh = badge.offsetHeight || 20;
     let bx, by;
-    if (sideWorkLayoutActive) {
-      const sw = Pet.W * scale, sh = Pet.H * scale;
-      const stageLeft = edge === 'left' ? 0 : Math.max(0, W - sw);
-      bx = stageLeft + sw / 2 - bw / 2;
-      by = Math.max(padY, H - sh - bh - 4);
-    } else if (edge === 'left') {
-      bx = pr.x1 + gap;
-      by = H - bh - (scale <= 1.25 ? 4 : 6);
-    } else if (edge === 'right') {
-      bx = pr.x0 - gap - bw;
-      by = H - bh - (scale <= 1.25 ? 4 : 6);
-    } else if (edge === 'top') {
-      bx = pr.x1 + gap;
-      by = 4;
+    if (badgeRow) {
+      const sw = Pet.W * scale;
+      const middle = sideWorkLayoutActive ? (edge === 'left' ? 0 : Math.max(0, W - sw)) + sw / 2 : (pr.x0 + pr.x1) / 2;
+      bx = middle - bw / 2;
+      by = edge === 'top' ? pr.y1 + 4 : (edge === 'bottom' ? pr.y0 : H - Pet.H * scale) - bh - 4;
     } else {
-      bx = bottomWorkBadgeLeft ? (pr.x0 - gap - bw) : (pr.x1 + gap);
-      by = H - bh - (scale <= 1.25 ? 4 : 6);
+      bx = onLeft ? pr.x0 - gap - bw : pr.x1 + gap;
+      by = edge === 'top' ? 4 : H - bh - (scale <= 1.25 ? 4 : 6);
     }
     bx = Math.round(Math.max(padX, Math.min(W - bw - padX, bx)));
     by = Math.round(Math.max(padY, Math.min(H - bh - padY, by)));
@@ -580,6 +584,18 @@
     badge.style.top = by + 'px';
     badge.style.right = 'auto';
     badge.style.bottom = 'auto';
+  }
+
+  /** 告诉主进程头顶在窗口里的哪儿（往上多让一格，头发会轻轻晃）：气泡的尾巴停在它上面。贴上边倒挂着，没有头顶。 */
+  function reportHead() {
+    if (!view) return;
+    const edge = edgeOf(), pr = view?.mini ? miniPetRect : null;
+    const x = pr ? (pr.x0 + pr.x1) / 2 : window.innerWidth / 2;
+    const y = edge === 'bottom' && pr ? pr.y0 - scale : window.innerHeight - (Pet.H - bodyBox()[1] + 1) * scale;
+    const head = edge === 'top' ? [null, null] : [Math.round(x), Math.round(y)];
+    if (head.join() === lastHead) return;
+    lastHead = head.join();
+    api.head?.(...head);
   }
 
   /**
@@ -611,10 +627,13 @@
       miniPetRect = null;
       bottomWorkBadgeLeft = false;
       sideWorkLayoutActive = false;
+      badgeRow = false;
+      document.body.dataset.badge = '';
       stage.dataset.sideWork = '';
       if (badge && badge.parentElement !== stage) stage.appendChild(badge);
       if (badge) { badge.style.left = ''; badge.style.right = ''; badge.style.top = ''; badge.style.bottom = ''; }
       stage.style.left = ''; stage.style.top = ''; stage.style.bottom = ''; stage.style.transform = ''; stage.style.transformOrigin = '';
+      reportHead();
       return;
     }
     const W = window.innerWidth, H = window.innerHeight, pose = peeking ? mini.peek : mini.tuck;
@@ -728,6 +747,7 @@
     stage.dataset.sideWork = sideWorkLayoutActive ? '1' : '';
     if (badge && badge.parentElement !== document.body) document.body.appendChild(badge);
     positionMiniBadge();
+    reportHead();
     ensureFrameCap();
     retuneFrameCap();
   }
@@ -1384,7 +1404,7 @@
   function renderWindowBadge(pools, sub) {
     const groups = pools ? pools.map(p => ({ id: p.id, name: shortPoolBadgeLabel(p), windows: p.windows || [] })) : [{ id: '', name: '', windows: view.windows || [] }];
     if (!groups.some(group => group.windows.length)) return false;
-    const sig = `windows|${scale}|${view.mini ? 1 : 0}|${JSON.stringify(groups)}|${view.tasks || 0}+${sub}`;
+    const sig = `windows|${scale}|${view.mini ? (badgeRow ? 'row' : 'side') : ''}|${JSON.stringify(groups)}|${view.tasks || 0}+${sub}`;
     if (sig === lastBadgeSig) return true;
     if (sig === badgeTooWide) return false;
     const list = span('dp-pool-list');
@@ -2256,6 +2276,8 @@
   api.onPaused?.((paused) => {
     if (screenPaused === Boolean(paused)) return;
     screenPaused = Boolean(paused);
+    // 锁屏时正抓着：松手那一下收不到，先放下
+    if (screenPaused) release(false);
     syncHiddenOrPaused();
   });
   // 系统「减弱动态效果」实时切换时，立即定格或恢复静态关键姿态与限帧循环

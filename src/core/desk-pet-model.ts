@@ -378,13 +378,15 @@ export type BubblePlace = Rect & { side: "down" | "left" | "right"; at: number }
 /**
  * 对话气泡放在哪：box 是气泡本身（不含描边、尾巴）的大小。默认在宠物头顶，尾巴朝下指着宠物；
  * 上面放不下（宠物贴着屏幕顶）就放到右边，右边也放不下放左边，尾巴朝宠物。
+ * head 是宠物头顶在屏幕上的位置（宠物窗口报的）：有的话尾巴停在头顶上方，不压到头发、耳朵。
  * side 是尾巴长在气泡的哪条边上（气泡在宠物右边时尾巴在左边）；at 是尾巴在窗口里的位置（down 时是 x，left / right 时是 y）。
  */
-export function bubbleBounds(pet: Rect, sprite: { width: number; height: number }, box: { width: number; height: number }, work: Rect): BubblePlace {
+export function bubbleBounds(pet: Rect, sprite: { width: number; height: number }, box: { width: number; height: number }, work: Rect, head: { x: number; y: number } | null = null): BubblePlace {
   const M = 4;
-  const left = pet.x + (pet.width - sprite.width) / 2, right = left + sprite.width, top = pet.y + pet.height - sprite.height, center = left + sprite.width / 2;
+  const left = pet.x + (pet.width - sprite.width) / 2, right = left + sprite.width, top = pet.y + pet.height - sprite.height, center = head ? head.x : left + sprite.width / 2;
   const width = Math.min(box.width + BUBBLE_EDGE * 2, work.width - M * 2), height = Math.min(box.height + BUBBLE_EDGE * 2 + BUBBLE_TAIL, work.height - M * 2);
-  const tipY = top + Math.round(sprite.height * 0.15);
+  // 窗口底边在尾巴尖下面 BUBBLE_EDGE 像素；尾巴尖离头顶留 3 像素
+  const usual = top + Math.round(sprite.height * 0.15), tipY = head ? Math.min(usual, Math.round(head.y) + BUBBLE_EDGE - 3) : usual;
   if (tipY - height >= work.y + M) {
     const x = Math.round(clamp(center - width / 2, work.x + M, work.x + work.width - width - M));
     return { x, y: Math.round(tipY - height), width, height, side: "down", at: Math.round(clamp(center - x, BUBBLE_EDGE + 12, width - BUBBLE_EDGE - 12)) };

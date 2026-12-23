@@ -157,6 +157,7 @@ contextBridge.exposeInMainWorld("tokenpulse", {
     hit: (on: boolean) => ipcRenderer.send("desk-pet:hit", on === true),
     /** grip：拖动开始时宠物想被拎着的地方（舞台里的比例坐标 0..1，可略超出），没有就按住哪里拎哪里。 */
     drag: (phase: "start" | "end", grip?: { x: number; y: number } | null) => ipcRenderer.send("desk-pet:drag", phase, grip ?? null),
+    head: (x: number | null, y: number | null) => ipcRenderer.send("desk-pet:head", x, y),
     click: () => ipcRenderer.send("desk-pet:click"),
     menu: () => ipcRenderer.send("desk-pet:menu"),
     onState: (handler: (view: unknown) => void) => { const listener = (_event: unknown, view: unknown) => handler(view); ipcRenderer.on("desk-pet-state", listener); return () => ipcRenderer.off("desk-pet-state", listener); },
