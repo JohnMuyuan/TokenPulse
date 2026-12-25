@@ -42,7 +42,7 @@
   let view = null, pack = null, deskPack = null, ctl = null, grid = null, scale = 2, pixel = 2, lastDpr = window.devicePixelRatio || 1, hovering = false, shownKey = '', loadedOutfitId = '';
   /** xf：极简模式下舞台的变换（轴 o、变换的逆矩阵），判断鼠标位置时用；平时是 null。 */
   let press = null, dragging = false, idleSec = 0, landTimer = 0, tuckTimer = 0, tapTimer = 0, peeking = false, peekUntil = 0, xf = null, customBox = null, customProfile = null, miniPetRect = null, bottomWorkBadgeLeft = false, sideWorkLayoutActive = false;
-  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', badgeTooWide = '', badgeRow = false, lastHead = '', themeMetrics = null, lastCursorIn = null;
+  let customColor = '', crabHint = false, deskTimer = 0, lastDeskPaintAt = 0, lastDeskSig = '', lastBadgeSig = '', badgeTooWide = '', badgeRow = false, lastHead = '', themeMetrics = null, lastCursorIn = null, lastCursorRel = null;
   const desk = Desk ? new Desk.DeskState() : null;
   const puppet = Puppet ? new Puppet.PuppetState() : null;
   const live2dView = Live2d && live2dCanvas ? new Live2d.Live2dView(live2dCanvas) : null;
@@ -1577,9 +1577,8 @@
       if (custom()) {
         const gx = lx / scale, gy = ly / scale;
         if (kneelLocked) {
-          return gx >= 19.5 && gx <= 52.5 && gy >= 5.5 && gy <= 55.5;
-        }
-        if (customProfile?.length) {
+          if (gx >= 19.5 && gx <= 52.5 && gy >= 5.5 && gy <= 55.5) return true;
+        } else if (customProfile?.length) {
           const pad = 1.5;
           const liveActHit = live2dView?.ready ? (live2dView.activeClipInfo?.()?.action || '') : '';
           const lapRight = Boolean(live2dView?.ready && (
@@ -1594,12 +1593,11 @@
               if (gx >= seg.x0 - pad && gx <= maxX) return true;
             }
           }
-          return false;
+        } else {
+          const [bx0, by0, bx1, by1] = bodyBox();
+          if (gx >= bx0 - 1 && gx <= bx1 + 1 && gy >= by0 - 1 && gy <= by1 + 1) return true;
         }
-        const [bx0, by0, bx1, by1] = bodyBox();
-        return gx >= bx0 - 1 && gx <= bx1 + 1 && gy >= by0 - 1 && gy <= by1 + 1;
-      }
-      if (grid) {
+      } else if (grid) {
         const gx = Math.floor(lx / scale), gy = Math.floor(ly / scale);
         for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
           const cx = gx + dx, cy = gy + dy;
@@ -1634,11 +1632,15 @@
     }
   }
 
-  document.addEventListener('mousemove', event => { lastCursorIn = { x: event.clientX, y: event.clientY }; if (!dragging) setHover(hitAt(event.clientX, event.clientY)); });
+  document.addEventListener('mousemove', event => {
+    lastCursorIn = { x: event.clientX, y: event.clientY };
+    if (press && !(event.buttons & 1)) release(false);
+    if (!dragging && !press) setHover(hitAt(event.clientX, event.clientY));
+  });
   document.addEventListener('mouseleave', () => { lastCursorIn = null; if (!dragging && !press) setHover(false); });
   stage.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !hitAt(event.clientX, event.clientY)) return;
-    press = { x: event.screenX, y: event.screenY };
+    press = { x: event.screenX, y: event.screenY, at: Date.now(), rx: lastCursorRel?.x ?? null, ry: lastCursorRel?.y ?? null, upTimer: 0 };
     pressX = event.clientX;
     pressY = event.clientY;
     try { stage.setPointerCapture(event.pointerId); } catch { /* 指针已经不在了：照样按普通点击处理 */ }
@@ -1661,6 +1663,7 @@
   });
   function release(clicked) {
     if (!press) return;
+    clearTimeout(press.upTimer);
     press = null;
     if (dragging) {
       dragging = false;
@@ -2020,6 +2023,9 @@
   stage.addEventListener('pointerup', () => release(true));
   stage.addEventListener('lostpointercapture', () => release(false));
   stage.addEventListener('pointercancel', () => release(false));
+  window.addEventListener('pointerup', () => { if (press) release(false); });
+  window.addEventListener('pointercancel', () => { if (press) release(false); });
+  window.addEventListener('blur', () => { if (press) release(false); });
   // 兜底：窗口里任何东西都不走浏览器自带的拖放
   document.addEventListener('dragstart', event => event.preventDefault());
   document.addEventListener('contextmenu', event => { event.preventDefault(); if (hitAt(event.clientX, event.clientY)) api.menu(); });
@@ -2040,7 +2046,7 @@
     }
     loadLive2dForPack(pack);
   });
-  window.addEventListener('beforeunload', () => { live2dView?.dispose(); });
+  window.addEventListener('beforeunload', () => { clearTimeout(press?.upTimer); live2dView?.dispose(); });
   api.onCursor(rel => {
     // 鼠标在动：眼睛要跟着转，空闲降下来的帧率马上回到设置值
     cursorAt = Date.now();
@@ -2049,8 +2055,17 @@
     // 光标已经出了窗口范围（cx 为空）而还挂着 hover：漏掉的 mouseleave，补上；
     // Raw Input 相对位移事件（raw: true）不含窗口内坐标，绝不能拿来清除 hover / 切回点击穿透！
     if (rel.raw !== true) {
+      lastCursorRel = { x: rel.x, y: rel.y };
       if (rel.cx != null) lastCursorIn = { x: rel.cx, y: rel.cy };
       else lastCursorIn = null;
+      // 按下后如果松手/失捕事件被全屏窗口或系统吞掉，窗口会卡在点击穿透态；
+      // 未进入拖拽却已远离按下点（超过 5px 拖拽门槛两倍以上）或移出窗口后超时未拖起，立即释放残留 press 恢复悬停。
+      if (press && !dragging) {
+        const movedFar = rel.cx != null
+          ? Math.hypot(rel.cx - pressX, rel.cy - pressY) >= 12
+          : (press.rx != null ? Math.hypot(rel.x - press.rx, rel.y - press.ry) >= 12 : Date.now() - press.at >= 200);
+        if (movedFar) release(false);
+      }
       if (!dragging && !press) {
         if (rel.cx != null) setHover(hitAt(rel.cx, rel.cy));
         else if (hovering) setHover(false);
@@ -2105,7 +2120,20 @@
     if (event.type === 'password') dirty = desk.setPassword(event.active, now);
     else if (event.type === 'key') dirty = desk.onKey(event, now);
     else if (event.type === 'keyup') dirty = desk.onKeyUp(event, now);
-    else if (event.type === 'mouse') dirty = desk.onMouseButton(event.left, event.right, now);
+    else if (event.type === 'mouse') {
+      // 硬件左键已松开却迟迟未收到窗口 pointerup（如松手落在全屏游戏上）：延迟兜底释放，避免抢跑正常单击
+      if (press) {
+        if (!event.left) {
+          const stale = press;
+          clearTimeout(stale.upTimer);
+          stale.upTimer = setTimeout(() => { if (press === stale) release(false); }, 120);
+        } else if (press.upTimer) {
+          clearTimeout(press.upTimer);
+          press.upTimer = 0;
+        }
+      }
+      dirty = desk.onMouseButton(event.left, event.right, now);
+    }
     if (view && ctl) {
       // 任何真实键盘/鼠标点击（包括密码框期间的打字与进入密码框）都刷新活跃计时、延后并立刻打断随机待机动画
       if (!kneelLocked && (event.type === 'key' || (event.type === 'mouse' && (event.left || event.right)) || (event.type === 'password' && event.active))) {

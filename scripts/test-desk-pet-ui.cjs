@@ -115,6 +115,32 @@ app.whenReady().then(async () => {
       console.log('PASS desk pet UI: after a lock whose unlock event never arrives, cursor movement brings the pet back so it can be grabbed again');
     }
 
+    // 按住鼠标时抖出宠物轮廓不得切回点击穿透；即使松手事件被其他窗口吞掉，移动光标或收到硬件左键松开后也能自愈
+    {
+      const realPoint = screen.getCursorScreenPoint, b = pet.getBounds();
+      const spot = await petPixel();
+      let at = { x: Math.round(b.x + spot.x), y: Math.round(b.y + spot.y) };
+      screen.getCursorScreenPoint = () => ({ ...at });
+      try {
+        const hovering = () => js("document.body.classList.contains('hover')");
+        await until(hovering, '先移到宠物身上');
+        await js(`(() => { const s = document.getElementById('dp-stage'); s.dispatchEvent(new PointerEvent('pointerdown', { clientX: ${spot.x}, clientY: ${spot.y}, screenX: ${at.x}, screenY: ${at.y}, button: 0, buttons: 1, pointerId: 31, bubbles: true })); document.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 2, buttons: 1, bubbles: true })); })()`);
+        assert.equal(await hovering(), true, '按住左键移出轮廓时不得切回点击穿透');
+        // 故意不派发 pointerup（模拟全屏窗口吞掉松手）：主进程光标轮询发现已远离按下点且未拖起，应自动清掉残留 press
+        at = { x: b.x - 120, y: b.y - 120 };
+        await until(async () => !(await hovering()), '漏掉松手后光标移远：自动清掉残留 press 并恢复透明穿透', 2000);
+        const spot2 = await petPixel();
+        at = { x: Math.round(b.x + spot2.x), y: Math.round(b.y + spot2.y) };
+        await until(hovering, '自愈后再移回宠物身上：照常可抓住', 2000);
+        // 硬件左键松开（desk-pet-input）同样可兜底释放未收到 pointerup 的残留 press
+        await js(`(() => { const s = document.getElementById('dp-stage'); s.dispatchEvent(new PointerEvent('pointerdown', { clientX: ${spot2.x}, clientY: ${spot2.y}, screenX: ${at.x}, screenY: ${at.y}, button: 0, buttons: 1, pointerId: 32, bubbles: true })); })()`);
+        pet.webContents.send('desk-pet-input', { type: 'mouse', left: false, right: false });
+        await delay(200);
+        assert.equal(await hover(2, 2), false, '硬件左键松开兜底释放后，移到透明角落恢复穿透');
+      } finally { screen.getCursorScreenPoint = realPoint; }
+      console.log('PASS desk pet UI: holding the mouse near the pet edge never locks click-through, and a swallowed pointerup self-heals on cursor move or hardware mouse-up');
+    }
+
     // 拖动：光标停住、鼠标没松开时，宠物也要停住。屏幕缩放 150% 时反复 setBounds(getBounds()) 窗口会一像素一像素长大，
     // 宠物画在底边中间，看起来就是自己在漂。光标是假的（测试时不动真鼠标），位置挑在屏幕外
     const realCursor = screen.getCursorScreenPoint;
@@ -1065,6 +1091,13 @@ app.whenReady().then(async () => {
         await until(() => js("window.__petDesk.state().visible === true && window.__petDesk.state().image === 'idle'"), '旧图片宠物开启桌面显示 idle');
         assert.equal(await js('window.__petDesk.state().hands'), false, '未提供手图的自定义图片宠物默认不画游离假爪');
         assert.equal(await js('window.__petDesk.state().customHands'), false);
+        // 自定义宠物开启键鼠桌面时，点在人物轮廓外缘的桌面区域（deskHitBox）也应命中，不能被 customProfile 提前 return false 截断
+        assert.equal(await js(`(() => {
+          const s = document.getElementById('dp-stage').getBoundingClientRect();
+          const x = s.left + 6 * 2, y = s.top + 48 * 2;
+          document.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y, bubbles: true }));
+          return document.body.classList.contains('hover');
+        })()`), true, '自定义宠物开启桌面时点击桌面边缘区域也能命中');
 
         const ocDir = path.join(root, 'oc-layered-pet');
         fs.mkdirSync(ocDir, { recursive: true });

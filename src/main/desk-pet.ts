@@ -252,7 +252,7 @@ function pauseScreen(why: string) {
 }
 function resumeScreen(why: string) {
   if (screenPaused) log.info("pet", `桌宠恢复：${why}`);
-  screenPaused = false; pausedCursor = null;
+  screenPaused = false; pausedCursor = null; lastCursor = "";
   if (pet && !pet.isDestroyed()) pet.webContents.send("desk-pet-paused", false);
   keepOnTop();
 }
